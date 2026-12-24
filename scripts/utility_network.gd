@@ -25,6 +25,7 @@ var water_reserve:Dictionary={}
 var sewage_treatment:Dictionary={}
 var outfall_load:Dictionary={}
 var polluted_groups:Dictionary={}
+var air_pollution_sites:Array=[]
 var manual_water_group:Array[int]=[]
 
 func _root(i:int)->int:
@@ -56,7 +57,7 @@ func _add(group:String,value:int)->void:
 
 func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true)->void:
 	capacity=Vector3i.ZERO;used=Vector3i.ZERO;components.clear();remaining.clear();road_service.clear();manual_service.clear();zone_service.clear();pipe_power.clear();parents.clear();road_water_group.clear();pipe_groups.clear()
-	facility_state.clear();pollution_sites.clear();water_reserve.clear();sewage_treatment.clear();outfall_load.clear();polluted_groups.clear();manual_water_group.clear()
+	facility_state.clear();pollution_sites.clear();water_reserve.clear();sewage_treatment.clear();outfall_load.clear();polluted_groups.clear();manual_water_group.clear();air_pollution_sites.clear()
 	wind_factor=clampf(0.74+0.18*sin((float(day)*24+hour)*0.27)+0.08*sin(hour*0.93),0.48,1.0)
 	var count:=roads.size()
 	var pipe_paths:Array=[]
@@ -98,6 +99,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		if int(s.component)<0:continue
 		if kind!="power":capacity.z+=cap
 		_add("e%d"%s.component,cap);s.active=true;s.output=cap;s.reason="运行中"
+		if kind=="diesel":air_pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z})
 	# Legacy supply remains compatible. A new intake can supply 180 alone, or up to
 	# 360 when a powered pressure station on the SAME system unlocks its reserve.
 	for phase in [0,1]:
@@ -180,6 +182,13 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			var delta:float=float(buildings[i].z)-float(source.z)
 			if delta>0 and delta<minf(310.0,65.0+float(source.amount)*2.2):
 				polluted_groups[int(s.water_group)]=true;s.polluted=true;break
+
+# Simple local pollution exposure, not a fluid-dynamics/dispersion model.
+func air_pollution_at(p:Vector2)->float:
+	var exposure:=0.0
+	for source in air_pollution_sites:
+		exposure+=clampf(1.0-p.distance_to(Vector2(source.x,source.z))/200.0,0,1)
+	return clampf(exposure,0,1)
 
 func polluted_road(road:int)->bool:
 	return road>=0 and road<road_water_group.size() and polluted_groups.has(road_water_group[road])

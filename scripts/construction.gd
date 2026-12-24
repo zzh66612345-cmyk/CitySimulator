@@ -223,6 +223,7 @@ func tap(p:Vector2)->void:
 				status="%s · 水%s 污水%s 电%s"%[_building_name(b.kind),"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]
 				if UTILITIES.SOURCE_CAP.has(b.kind):status=_facility_status(idx)
 				elif utilities.polluted_manual(idx):status+=" · 水质污染"
+				if not FACILITIES.has(b.kind) and utilities.air_pollution_at(_point(b))>0.35:status+=" · 空气污染"
 				changed.emit()
 				return
 		return
@@ -299,7 +300,7 @@ func _facility_status(index:int)->String:
 		if kind=="outfall":label+=" · 排放 %d"%int(state.get("discharge",0))
 		if bool(state.get("polluted",false)):label+=" · 水源受污染"
 		if kind=="wind":label+=" · 风力 %d%%"%roundi(utilities.wind_factor*100)
-		if kind=="diesel":label+=" · 燃料 35/小时"
+		if kind=="diesel":label+=" · 燃料 35/小时 · 空气污染"
 	return label
 
 func is_road_tool()->bool:

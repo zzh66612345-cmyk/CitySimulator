@@ -1052,6 +1052,15 @@ func _test_v08_facilities()->void:
 	assert(c.sewage_capacity==220)
 	assert(c.place_building(Vector2(1040,105),"house"))
 	assert(c.utilities.manual_service[-1]==[true,true,true] and c.utilities.pollution_sites.size()==1)
+	assert(c.utilities.air_pollution_at(Vector2(1040,105))>0.0)
+	# Verify a real operating upstream outfall contaminates a nearby downstream intake.
+	var old_outfall:Dictionary=c.buildings[4].duplicate(true)
+	var upstream:Dictionary=c._shore_location(Vector2(terrain.river_x(145)+terrain.river_width(145),145),"outfall")
+	c.buildings[4].x=upstream.point.x;c.buildings[4].z=upstream.point.y
+	c._calculate_water()
+	assert(c.utilities.facility_state[0].get("polluted",false))
+	c.buildings[4]=old_outfall;c._calculate_water()
+	assert(not c.utilities.facility_state[0].get("polluted",false))
 	assert(c.place_building(Vector2(1155,75),"recycling"))
 	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty())
 	assert(c.demography.accessible_capacity==12)
