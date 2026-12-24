@@ -1,5 +1,15 @@
 extends SceneTree
 func _initialize()->void:call_deferred("_verify")
+# JSON parses numbers as floats, while the restored fiscal counters are typed ints.
+func _same_fiscal(a:Dictionary,b:Dictionary)->bool:
+	for k in ["last_slot","ledger_day","unpaid"]:
+		if int(a.get(k,-1))!=int(b.get(k,-1)):return false
+	for bucket in ["rates","last","today","yesterday"]:
+		var x:Dictionary=a.get(bucket,{});var y:Dictionary=b.get(bucket,{})
+		if x.size()!=y.size():return false
+		for k in y:
+			if not x.has(k) or absf(float(x[k])-float(y[k]))>0.00001:return false
+	return true
 func _verify()->void:
 	var manager:=root.get_node_or_null("UpdateManager")
 	if manager==null:push_error("Missing UpdateManager");quit(1);return
@@ -35,8 +45,10 @@ func _verify()->void:
 	for id in plots:
 		if not new_city.development.plots.has(id) or absf(float(new_city.development.plots[id].progress)-float(plots[id].progress))>0.00001:
 			push_error("Construction progress changed on upgrade");quit(8);return
-	if new_city.demography.total!=expected_people or new_city.network.gateways.size()!=2 or new_city.economy.snapshot()!=old_save.construction.economy or new_city.time_speed!=int(old_save.construction.time_speed):
+	if new_city.demography.total!=expected_people or new_city.network.gateways.size()!=2:
 		push_error("Old residents or gateways lost");quit(9);return
+	if not _same_fiscal(new_city.economy.snapshot(),old_save.construction.economy) or new_city.time_speed!=int(old_save.construction.time_speed):
+		push_error("Old fiscal state or time speed changed: %s vs %s"%[new_city.economy.snapshot(),old_save.construction.economy]);quit(11);return
 	for car in new_city.cars:
 		if not car.local and not str(new_city.roads[new_city.network.edges[car.edge].road].kind).begins_with("highway"):
 			push_error("Background traffic entered urban roads");quit(10);return
