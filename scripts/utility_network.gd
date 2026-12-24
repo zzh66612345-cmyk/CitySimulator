@@ -92,7 +92,8 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var road:int=int(z.road)
 		if road<0 or road>=count:
 			zone_service[id]=[false,false,false];continue
-		var demand:=4 if z.kind=="res_low" else (12 if z.kind=="res_high" else (6 if z.kind=="com_low" else 15))
+		var cell_count:int=z.get("cells",[id]).size()
+		var demand:=maxi(2,roundi(float(cell_count)*(2.5 if z.kind=="res_low" else (7.0 if z.kind=="res_high" else (3.5 if z.kind=="com_low" else 8.0)))))
 		zone_service[id]=_allocate(road_water_group[road],network.component(road),Vector3i(demand,demand,maxi(3,demand/2)))
 
 func _allocate(water:int,component:int,demand:Vector3i)->Array:

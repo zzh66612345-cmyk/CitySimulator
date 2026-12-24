@@ -2,6 +2,9 @@ extends Camera3D
 signal map_tapped(position: Vector2)
 signal road_pointer(phase:String,position:Vector2)
 var road_edit:=false
+var navigation:=false
+var single_dragging:=false
+var last_touch:=Vector2.ZERO
 var view_mode:="auto"
 var multi_gesture:=false
 var touch_start := Vector2.ZERO
@@ -51,18 +54,66 @@ func cycle_view()->String:
 	update_pose()
 	return view_mode
 
-func pan(delta: Vector2) -> void:
-	var scale := distance * 0.00165 * 720.0 / maxf(get_viewport().get_visible_rect().size.y,1.0)
-	var right := Vector3(cos(yaw),0,-sin(yaw))
-	var forward := Vector3(sin(yaw),0,cos(yaw))
-	focus += (-right*delta.x-forward*delta.y)*scale
+func _plane(screen:Vector2,height:float):
+	var origin:=project_ray_origin(screen)
+	var ray:=project_ray_normal(screen)
+	if ray.y>=-0.025:return null
+	var t:=(height-origin.y)/ray.y
+	if t<0:return null
+	return origin+ray*t
+
+func pan(delta:Vector2)->void:
+	var center:=get_viewport().get_visible_rect().size*0.5
+	pan_between(center,center+delta)
+
+func pan_between(from:Vector2,to:Vector2)->void:
+	var previous=_plane(from,focus.y)
+	var next=_plane(to,focus.y)
+	if previous is Vector3 and next is Vector3:
+		var shift:Vector3=previous-next
+		# At the horizon cap a single event to avoid teleporting across the map.
+		var limit:=maxf(8.0,distance*0.38)
+		if shift.length()>limit:shift=shift.normalized()*limit
+		focus+=Vector3(shift.x,0,shift.z)
+	else:
+		var right:=Vector3(cos(yaw),0,-sin(yaw))
+		var forward:=Vector3(sin(yaw),0,cos(yaw))
+		var delta:=to-from
+		focus+=(-right*delta.x-forward*delta.y)*distance*0.0014
 	update_pose()
 
-# Continue captured drags/releases even when the finger crosses the toolbar.
+func _zoom_rotate(old_center:Vector2,new_center:Vector2,ratio:float,angle:float)->void:
+	var height:=focus.y
+	var anchor=_plane(old_center,height)
+	distance=clampf(distance*clampf(ratio,0.65,1.55),55,8500)
+	yaw=wrapf(yaw-angle,-PI,PI)
+	update_pose()
+	var moved=_plane(new_center,height)
+	if anchor is Vector3 and moved is Vector3:
+		var shift:Vector3=anchor-moved
+		focus+=Vector3(shift.x,0,shift.z)
+		update_pose()
+
+func set_navigation(enabled:bool)->void:
+	if navigation==enabled:return
+	cancel_gesture()
+	navigation=enabled
+
+func cancel_gesture()->void:
+	if road_edit and (not touches.is_empty() or drag_button!=0):road_pointer.emit("abort",last_touch)
+	touches.clear();drag_button=0;tap_allowed=false;multi_gesture=false;single_dragging=false;mouse_tap=false
+
+func _editing()->bool:
+	return road_edit and not navigation
+
+# Capture the entire gesture after a map touch, including a second finger
+# over the HUD, drag across UI and releases outside the map.
 func _input(event:InputEvent)->void:
 	if not active:return
 	var captured:=false
-	if event is InputEventScreenDrag or (event is InputEventScreenTouch and not event.pressed):
+	if event is InputEventScreenTouch:
+		captured=touches.has(event.index) or (event.pressed and not touches.is_empty())
+	elif event is InputEventScreenDrag:
 		captured=touches.has(event.index)
 	elif not OS.has_feature("mobile") and drag_button!=0:
 		captured=event is InputEventMouseMotion or (event is InputEventMouseButton and not event.pressed and event.button_index==drag_button)
@@ -70,85 +121,75 @@ func _input(event:InputEvent)->void:
 		_unhandled_input(event)
 		get_viewport().set_input_as_handled()
 
-func _unhandled_input(event: InputEvent) -> void:
-	if not active:
-		return
+func _unhandled_input(event:InputEvent)->void:
+	if not active:return
 	if event is InputEventScreenTouch:
+		last_touch=event.position
 		if event.pressed:
 			if touches.is_empty():
-				touch_start=event.position
-				tap_allowed=true
-				multi_gesture=false
-				if road_edit:road_pointer.emit("down",event.position)
+				touch_start=event.position;tap_allowed=true;multi_gesture=false;single_dragging=false
+				if _editing():road_pointer.emit("down",event.position)
 			else:
-				tap_allowed=false
-				multi_gesture=true
-				if road_edit:road_pointer.emit("abort",event.position)
-			touches[event.index] = event.position
-		else:
-			var tap:=tap_allowed and touches.size()==1 and touches.has(event.index) and touch_start.distance_to(event.position)<12
-			var route_end:=road_edit and not multi_gesture and touches.has(event.index) and touches.size()==1
+				tap_allowed=false;multi_gesture=true;single_dragging=true
+				if _editing():road_pointer.emit("abort",event.position)
+			touches[event.index]=event.position
+		elif touches.has(event.index):
+			var tap:=tap_allowed and touches.size()==1 and touch_start.distance_to(event.position)<10.0
+			var route_end:=_editing() and not multi_gesture and touches.size()==1
 			touches.erase(event.index)
-			if route_end:
-				road_pointer.emit("up",event.position)
-			elif tap and not multi_gesture and not road_edit:
-				map_tapped.emit(event.position)
+			if event.canceled:
+				if _editing():road_pointer.emit("abort",event.position)
+			elif route_end:road_pointer.emit("up",event.position)
+			elif tap and not multi_gesture and not road_edit:map_tapped.emit(event.position)
 			tap_allowed=false
+			if touches.is_empty():multi_gesture=false;single_dragging=false
 		return
 	if event is InputEventScreenDrag:
-		if not touches.has(event.index):
-			return
-		if touch_start.distance_to(event.position)>12.0:
-			tap_allowed=false
-		var old: Vector2 = touches[event.index]
-		touches[event.index] = event.position
+		if not touches.has(event.index):return
+		last_touch=event.position
+		var old:Vector2=touches[event.index]
+		touches[event.index]=event.position
+		if touch_start.distance_to(event.position)>10.0:tap_allowed=false
 		if touches.size()==1:
-			if road_edit and not multi_gesture:
-				road_pointer.emit("move",event.position)
+			if _editing() and not multi_gesture:
+				if old.distance_to(event.position)>=0.6:road_pointer.emit("move",event.position)
 			else:
-				pan(event.position-old)
+				if not single_dragging and touch_start.distance_to(event.position)>9.0:
+					single_dragging=true
+					pan_between(touch_start,event.position)
+				elif single_dragging:pan_between(old,event.position)
 		elif touches.size()==2:
-			var keys := touches.keys()
-			var other: Vector2 = touches[keys[1] if keys[0]==event.index else keys[0]]
-			var old_vector: Vector2 = old-other
-			var new_vector: Vector2 = event.position-other
-			var old_length := old_vector.length()
-			var new_length := new_vector.length()
-			if old_length>10.0 and new_length>10.0:
-				distance *= old_length/new_length
-				yaw -= old_vector.angle_to(new_vector)
-				pan((event.position-old)*0.5)
-				update_pose()
+			var keys:=touches.keys()
+			var other:Vector2=touches[keys[1] if keys[0]==event.index else keys[0]]
+			var ov:=old-other;var nv:Vector2=event.position-other
+			if ov.length()>18.0 and nv.length()>18.0:
+				var angle:=ov.angle_to(nv)
+				if absf(angle)<0.004:angle=0.0
+				_zoom_rotate((old+other)*0.5,(event.position+other)*0.5,ov.length()/nv.length(),angle)
+			else:pan_between((old+other)*0.5,(event.position+other)*0.5)
 		return
-	if OS.has_feature("mobile"):
-		return
+	if OS.has_feature("mobile"):return
 	if event is InputEventMouseButton:
-		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
-			distance *= 0.86
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
-			distance *= 1.16
-		elif event.button_index == MOUSE_BUTTON_LEFT or event.button_index == MOUSE_BUTTON_RIGHT:
+		if event.button_index==MOUSE_BUTTON_WHEEL_UP and event.pressed:
+			_zoom_rotate(event.position,event.position,0.86,0)
+		elif event.button_index==MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
+			_zoom_rotate(event.position,event.position,1.16,0)
+		elif event.button_index in [MOUSE_BUTTON_LEFT,MOUSE_BUTTON_RIGHT]:
 			if event.button_index==MOUSE_BUTTON_LEFT:
 				if event.pressed:
-					mouse_start=event.position
-					mouse_tap=true
-					if road_edit:road_pointer.emit("down",event.position)
-				elif road_edit:
-					road_pointer.emit("up",event.position)
-				elif mouse_tap and mouse_start.distance_to(event.position)<8:
-					map_tapped.emit(event.position)
-			drag_button = event.button_index if event.pressed else 0
-		update_pose()
+					mouse_start=event.position;mouse_tap=true
+					if _editing():road_pointer.emit("down",event.position)
+				elif _editing():road_pointer.emit("up",event.position)
+				elif mouse_tap and mouse_start.distance_to(event.position)<8 and not road_edit:map_tapped.emit(event.position)
+			drag_button=event.button_index if event.pressed else 0
 	elif event is InputEventMouseMotion:
-		if drag_button == MOUSE_BUTTON_LEFT:
-			if mouse_start.distance_to(event.position)>8:
-				mouse_tap=false
-			if road_edit:road_pointer.emit("move",event.position)
-			else:pan(event.relative)
-		elif drag_button == MOUSE_BUTTON_RIGHT:
-			yaw -= event.relative.x*0.006
-			view_mode="manual"
-			pitch += event.relative.y*0.004
+		if drag_button==MOUSE_BUTTON_LEFT:
+			if mouse_start.distance_to(event.position)>8:mouse_tap=false
+			if _editing():road_pointer.emit("move",event.position)
+			elif not mouse_tap:pan_between(event.position-event.relative,event.position)
+		elif drag_button==MOUSE_BUTTON_RIGHT:
+			yaw-=event.relative.x*0.006
+			view_mode="manual";pitch+=event.relative.y*0.004
 			update_pose()
 
 func snapshot() -> Dictionary:

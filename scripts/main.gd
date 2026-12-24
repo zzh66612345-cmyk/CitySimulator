@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.5"
+const VERSION := "0.6"
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -29,6 +29,8 @@ var status_pill:PanelContainer
 var road_measure:PanelContainer
 var measure_label:Label
 var view_button:Button
+var move_button:Button
+var autosave_elapsed:=0.0
 var straight_button:Button
 var curve_button:Button
 var city_status: Label
@@ -254,10 +256,10 @@ func _new_dialog(width: float,height: float) -> VBoxContainer:
 	current_dialog.mouse_filter=Control.MOUSE_FILTER_STOP
 	root.add_child(current_dialog)
 	if is_instance_valid(camera):
+		camera.cancel_gesture()
 		camera.active=false
-		camera.touches.clear()
-		camera.drag_button=0
-		if is_instance_valid(construction):construction.road_pointer_abort()
+		if is_instance_valid(construction):
+			construction.road_pointer_abort();construction.zone_abort();construction.simulation_paused=true
 	_shade(current_dialog,Color(0.01,0.04,0.07,0.67))
 	var p := _centered_panel(width,height)
 	current_dialog.add_child(p)
@@ -272,7 +274,8 @@ func close_dialog() -> void:
 		current_dialog=null
 	if is_instance_valid(camera):
 		camera.active=true
-		camera.touches.clear()
+		camera.cancel_gesture()
+		if is_instance_valid(construction):construction.simulation_paused=false
 
 func choose_map() -> void:
 	var col := _new_dialog(470,270)
@@ -294,6 +297,7 @@ func choose_map() -> void:
 func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 	_clear()
 	scene_mode="game"
+	autosave_elapsed=0.0
 	Engine.max_fps=60
 	_lighting()
 	terrain=TERRAIN.new()
@@ -414,6 +418,11 @@ func _build_measure()->void:
 	root.add_child(road_measure)
 
 func _process(_delta:float)->void:
+	if scene_mode=="game" and is_instance_valid(construction) and not construction.simulation_paused:
+		autosave_elapsed+=_delta
+		if autosave_elapsed>=15.0:
+			autosave_elapsed=0.0
+			save_game(true)
 	if not is_instance_valid(road_measure) or not is_instance_valid(construction) or not is_instance_valid(camera):return
 	var visible:bool=construction.is_road_tool() and construction.draft_path.size()>1 and not is_instance_valid(current_dialog)
 	road_measure.visible=visible
@@ -430,6 +439,8 @@ func _process(_delta:float)->void:
 
 func _select_category(id:String)->void:
 	selected_category=id
+	if is_instance_valid(camera):camera.set_navigation(false)
+	move_button=null
 	tool_row.visible=id!="browse"
 	toolbar_panel.offset_top=-150 if id!="browse" else -88
 	status_pill.visible=id!="browse"
@@ -477,6 +488,12 @@ func _select_category(id:String)->void:
 		for b in [cancel_road,confirm_road]:
 			b.custom_minimum_size=Vector2(52,40);b.add_theme_font_size_override("font_size",21)
 			b.add_theme_stylebox_override("normal",style_action(b==confirm_road));tool_row.add_child(b)
+	if id in ["road","building"]:
+		move_button=_button("移动",func():
+			camera.set_navigation(not camera.navigation)
+			_refresh_construction())
+		move_button.toggle_mode=true;move_button.custom_minimum_size=Vector2(65,40)
+		move_button.add_theme_font_size_override("font_size",16);tool_row.add_child(move_button)
 	# Keep previous default two-lane construction so existing touch workflows still apply.
 	if id=="road":
 		construction.select_tool("road_small")
@@ -500,13 +517,17 @@ func _highlight_tool()->void:
 func _refresh_construction()->void:
 	if not is_instance_valid(construction) or not is_instance_valid(city_status) or not is_instance_valid(tool_status):
 		return
-	city_status.text="资金 %d  ·  住宅容量 %d\n水 %d/%d  污水 %d/%d  电 %d/%d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity]
+	city_status.text="资金 %d  ·  住宅容量 %d\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d  ·  待建 %d  ·  完工 %d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
 	city_hud.reset_size()
 	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
 	if construction.is_road_tool() and construction.draft_path.size()>1:
 		tool_status.text="预计 %d  ·  %s"%[int(construction.draft_result.get("cost",0)),"确认或取消" if construction.draft_result.get("ok",false) else construction.draft_result.get("reason","")]
 	camera.set_road_edit(construction.is_road_tool() or construction.is_zone_tool())
+	if is_instance_valid(move_button):
+		move_button.set_pressed_no_signal(camera.navigation)
+		move_button.disabled=not camera.road_edit
+		if camera.navigation:tool_status.text="移动模式 · 再点移动恢复建设"
 	if selected_category=="building" and is_instance_valid(brush_button):
 		brush_button.set_pressed_no_signal(construction.zone_mode=="brush")
 		fill_button.set_pressed_no_signal(construction.zone_mode=="fill")
@@ -550,11 +571,11 @@ func _on_map_tap(screen:Vector2)->void:
 		if construction.history.size()!=before:
 			save_game()
 
-func save_game() -> bool:
+func save_game(quiet:bool=false) -> bool:
 	if not is_instance_valid(camera):
 		return false
-	var ok := _write_json(SAVE_PATH,{"schema":3,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
-	if ok:
+	var ok := _write_json(SAVE_PATH,{"schema":4,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
+	if ok and not quiet:
 		_log("游戏已保存")
 	return ok
 
@@ -719,7 +740,11 @@ func _update_test() -> void:
 
 func _notification(what: int) -> void:
 	if what==NOTIFICATION_APPLICATION_PAUSED and is_instance_valid(camera):
+		camera.cancel_gesture()
+		if is_instance_valid(construction):construction.simulation_paused=true
 		save_game()
+	if what==NOTIFICATION_APPLICATION_RESUMED and is_instance_valid(construction):
+		construction.simulation_paused=is_instance_valid(current_dialog)
 	if what==NOTIFICATION_WM_GO_BACK_REQUEST:
 		if is_instance_valid(current_dialog):
 			close_dialog()
@@ -819,10 +844,29 @@ func _self_test() -> void:
 		if cell.road==one_id:target=cell
 	assert(not target.is_empty())
 	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
-	assert(construction.zones.size()==1)
+	assert(construction.zones.size()==1 and construction.development.plots.is_empty())
 	construction.set_zone_mode("fill");construction.select_tool("res_high")
 	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
 	assert(construction.zones.size()>1)
+	assert(construction.development.plots.size()>1 and construction.development.plots.size()<construction.zones.size())
+	for plot in construction.development.plots.values():
+		assert(plot.cells.size()>=4 and str(plot.cells[0]).ends_with(":0"))
+		assert(construction.development.stage(plot)==0)
+	construction.advance_development(0.55)
+	assert(construction.development.active>0 and construction.development.active<=10)
+	construction.advance_development(10.0)
+	var old_plot:Dictionary=construction.development.snapshot()
+	assert(save_game())
+	show_menu();load_game()
+	assert(construction.development.plots.size()==old_plot.plots.size())
+	for id in old_plot.plots:
+		assert(construction.development.plots.has(id))
+		assert(construction.development.plots[id].cells==old_plot.plots[id].cells)
+		assert(absf(float(construction.development.plots[id].progress)-float(old_plot.plots[id].progress))<0.00001)
+		assert(construction.development.plots[id].started==old_plot.plots[id].started)
+	for i in range(12):construction.advance_development(50.0)
+	assert(construction.development.queued==0 and construction.development.active==0 and construction.development.finished>0)
+	assert(construction.population>12)
 	construction.undo()
 	assert(construction.zones.size()==1)
 	assert(save_game())
@@ -833,7 +877,29 @@ func _self_test() -> void:
 	assert(construction.utilities.road_service[one_id][2])
 	assert(not construction.utilities.road_service[0][2])
 	assert(construction.network.signals.size()>0)
-
+	_select_category("road")
+	camera.focus=Vector3(1350,0,-200);camera.distance=260;camera.update_pose()
+	var touch:=InputEventScreenTouch.new();touch.index=0;touch.pressed=true;touch.position=Vector2(500,300)
+	camera._unhandled_input(touch)
+	var second:=InputEventScreenTouch.new();second.index=1;second.pressed=true;second.position=Vector2(700,300)
+	camera._unhandled_input(second)
+	assert(construction.draft_start==null and not construction.pointer_active)
+	var pinch:=InputEventScreenDrag.new();pinch.index=1;pinch.position=Vector2(760,300)
+	var previous_distance:float=camera.distance
+	camera._unhandled_input(pinch)
+	assert(camera.distance<previous_distance)
+	second.pressed=false;second.position=pinch.position;camera._unhandled_input(second)
+	touch.pressed=false;camera._unhandled_input(touch)
+	assert(camera.touches.is_empty() and construction.draft_start==null)
+	camera.set_navigation(true)
+	var prior_focus:Vector3=camera.focus
+	touch.pressed=true;camera._unhandled_input(touch)
+	var drag:=InputEventScreenDrag.new();drag.index=0;drag.position=touch.position+Vector2(70,40)
+	camera._unhandled_input(drag)
+	touch.pressed=false;touch.position=drag.position;camera._unhandled_input(touch)
+	assert(camera.focus.distance_to(prior_focus)>1 and construction.draft_start==null)
+	_select_category("browse")
+	print("CITY_DEVELOPMENT_TOUCH_OK")
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -887,13 +953,30 @@ func _preview() -> void:
 	for cell in construction.zone_cells:
 		if int(cell.road)==1 and int(cell.side)==1:
 			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	construction.select_tool("com_low")
+	for cell in construction.zone_cells:
+		if int(cell.road)==0 and int(cell.side)==1 and int(cell.row)==0:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	construction.select_tool("com_high")
+	for cell in construction.zone_cells:
+		if int(cell.road)==3 and int(cell.side)==-1 and int(cell.row)==0:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
 	camera.focus=Vector3(830,0,-25);camera.distance=520;camera.view_mode="auto";camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-zoning.png")
 	_select_category("browse")
 	camera.distance=420;camera.update_pose()
+	construction.advance_development(0.55)
+	construction.advance_development(12.0)
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-construction.png")
+	for i in range(20):construction.advance_development(55.0)
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-zoned-city.png")
+	camera.focus=Vector3(840,0,-127);camera.distance=105;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-models-close.png")
+	camera.focus=Vector3(830,0,-25);camera.distance=420;camera.update_pose()
 	_select_category("water")
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-utilities.png")

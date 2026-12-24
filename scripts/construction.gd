@@ -6,6 +6,7 @@ const GRID_SIZE:=10.0
 const LOTS=preload("res://scripts/road_lots.gd")
 const NETWORK=preload("res://scripts/city_network.gd")
 const UTILITIES=preload("res://scripts/utility_network.gd")
+const DEVELOPMENT=preload("res://scripts/development.gd")
 const ZONE_MODELS=preload("res://scripts/zone_models.gd")
 const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"zone_erase":Color("#d8c8aa")}
 const START_FUNDS:=250000
@@ -67,6 +68,12 @@ var preview_lot_material:=ShaderMaterial.new()
 var network:=NETWORK.new()
 var utilities:=UTILITIES.new()
 var zone_models:=ZONE_MODELS.new()
+var development:=DEVELOPMENT.new()
+var migrating_zones:=false
+var development_clock:=0.0
+var simulation_paused:=false
+var zone_buckets:Dictionary={}
+var pointer_before:Dictionary={}
 var zones:Dictionary={}
 var zone_cells:Array=[]
 var zone_pending:Dictionary={}
@@ -75,6 +82,9 @@ var zone_active:=false
 var zone_last:Variant=null
 var selection_builder:=LOTS.new()
 var zone_visual:Node3D
+var finished_visual:Node3D
+var site_visual:Node3D
+var inspected_plot:=""
 var traffic_visual:Node3D
 var signal_heads:Array=[]
 var cars:Array=[]
@@ -91,6 +101,8 @@ func _ready()->void:
 	info_visual=Node3D.new();add_child(info_visual)
 	draft_visual=Node3D.new();add_child(draft_visual)
 	zone_visual=Node3D.new();add_child(zone_visual)
+	finished_visual=Node3D.new();zone_visual.add_child(finished_visual)
+	site_visual=Node3D.new();zone_visual.add_child(site_visual)
 	traffic_visual=Node3D.new();add_child(traffic_visual)
 	zone_models.terrain=terrain
 	traffic_rng.seed=51296
@@ -140,6 +152,7 @@ func _snap(p:Vector2,water:bool)->Vector2:
 
 func select_tool(id:String)->void:
 	tool=id
+	inspected_plot=""
 	zone_pending.clear();zone_active=false;zone_last=null
 	zone_visual.visible=not is_zone_tool()
 	clear_draft(false)
@@ -166,12 +179,12 @@ func cancel()->void:
 
 func tap(p:Vector2)->void:
 	if tool=="browse":
-		for id in zones:
-			var z:Dictionary=zones[id]
-			if p.distance_to(Vector2(z.x,z.z))<float(z.size)*0.65:
-				var service:Array=utilities.zone_service.get(id,[false,false,false])
-				var label:String={"res_low":"低密度住宅","res_high":"高密度住宅","com_low":"低密度商业","com_high":"高密度商业"}.get(z.kind,"分区")
-				_set_status("%s · 水%s 污水%s 电%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]);return
+		var plot:Dictionary=development.hit(p)
+		if not plot.is_empty():
+			inspected_plot=str(plot.cells[0])
+			_inspect_plot()
+			return
+		inspected_plot=""
 		for b in buildings:
 			if _point(b).distance_to(p)<=float(b.radius)+8:
 				var idx:=buildings.find(b)
@@ -208,6 +221,17 @@ func tap(p:Vector2)->void:
 		return
 	place_building(_snap_build_lot(p,tool),tool)
 
+func _inspect_plot()->void:
+	var plot:Dictionary=development.plots.get(inspected_plot,{})
+	if plot.is_empty():inspected_plot="";return
+	var label:String={"res_low":"低密度住宅","res_high":"高密度住宅","com_low":"低密度商业","com_high":"高密度商业"}.get(plot.kind,"分区")
+	var stage:int=development.stage(plot)
+	if stage<4:
+		_set_status("%s · %s %d%% · %d 格"%[label,["待开工","基础施工","主体施工","装修工程","已完工"][stage],roundi(float(plot.progress)*100),plot.cells.size()])
+	else:
+		var service:Array=utilities.zone_service.get(inspected_plot,[false,false,false])
+		_set_status("%s · 已完工 · 水%s 污水%s 电%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"])
+
 func _set_status(s:String)->void:
 	status=s;changed.emit()
 
@@ -238,10 +262,17 @@ func set_zone_mode(mode:String)->void:
 	zone_pending.clear();zone_active=false;zone_mode=mode
 	_set_status("点击或拖动选择单个地块" if mode=="brush" else "点击涂满同侧连通地块")
 
+func _zone_key(p:Vector2)->Vector2i:
+	return Vector2i(floori(p.x/24.0),floori(p.y/24.0))
+
 func _zone_at(p:Vector2)->Dictionary:
 	var best:Dictionary={}
 	var distance:=INF
-	for cell in zone_cells:
+	var key:=_zone_key(p)
+	var candidates:Array=[]
+	for x in range(-1,2):
+		for y in range(-1,2):candidates.append_array(zone_buckets.get(key+Vector2i(x,y),[]))
+	for cell in candidates:
 		var center:Vector2=cell.center
 		var d:=p.distance_to(center)
 		if d<distance and d<float(cell.size)*0.83 and Geometry2D.is_point_in_polygon(p,PackedVector2Array(cell.corners)):
@@ -310,9 +341,15 @@ func zone_pointer_up(p:Vector2)->void:
 			zones[id]={"kind":tool,"x":c.center.x,"z":c.center.y,"size":c.size,"rotation":c.rotation,"road":c.road}
 	zone_pending.clear()
 	if old.is_empty():return
-	history.append({"kind":"zone","old":old})
+	var prior_plots:Dictionary={}
+	for id in development.plots:
+		var plot:Dictionary=development.plots[id]
+		for cell in plot.cells:
+			if old.has(cell):
+				prior_plots[id]=plot.duplicate(true);break
+	history.append({"kind":"zone","old":old,"prior_plots":prior_plots})
 	_rebuild()
-	_set_status("已调整 %d 个地块"%old.size())
+	_set_status("已规划 %d 格 · 建筑将分批开工"%old.size())
 
 func zone_abort()->void:
 	zone_pending.clear();zone_active=false;zone_last=null
@@ -325,7 +362,7 @@ func set_road_mode(mode:String)->void:
 
 func clear_draft(notify:bool=true)->void:
 	draft_start=null;draft_end=null;draft_control=null;draft_path.clear();draft_result={}
-	pointer_active=false;pointer_bending=false
+	pointer_active=false;pointer_bending=false;pointer_before.clear()
 	draft_angle=0;draft_angle_name="方位角"
 	draft_lot_count=0
 	if is_instance_valid(draft_grid):
@@ -337,6 +374,7 @@ func clear_draft(notify:bool=true)->void:
 
 func road_pointer_down(p:Vector2)->void:
 	if not is_road_tool():return
+	pointer_before={"start":draft_start,"end":draft_end,"control":draft_control}
 	pointer_active=true
 	pointer_bending=road_mode=="curve" and draft_end!=null
 	if draft_start==null:
@@ -365,11 +403,15 @@ func road_pointer_up(p:Vector2)->void:
 	if draft_start!=null and (draft_end!=null or Vector2(draft_start).distance_to(p)>8.0):
 		road_pointer_move(p)
 	pointer_active=false
-	pointer_bending=false
+	pointer_bending=false;pointer_before.clear()
 
 func road_pointer_abort()->void:
-	pointer_active=false
-	pointer_bending=false
+	if pointer_active and not pointer_before.is_empty():
+		if pointer_before.start==null:clear_draft(false)
+		else:
+			draft_start=pointer_before.start;draft_end=pointer_before.end;draft_control=pointer_before.control
+			if draft_end!=null:_update_draft()
+	pointer_active=false;pointer_bending=false;pointer_before.clear()
 
 func _update_draft()->void:
 	if draft_start==null or draft_end==null:return
@@ -450,7 +492,7 @@ func _update_committed_grid()->void:
 	if not is_instance_valid(committed_grid):return
 	committed_grid.visible=is_road_tool() or is_zone_tool()
 	if not committed_grid.visible:
-		zone_cells.clear();committed_grid.mesh=null;committed_lot_count=0;return
+		zone_cells.clear();zone_buckets.clear();committed_grid.mesh=null;committed_lot_count=0;return
 	lot_builder.prepare(roads)
 	lot_builder.zone_colors.clear()
 	for id in zones:lot_builder.zone_colors[id]=ZONE_TYPES.get(zones[id].kind,Color.WHITE)
@@ -458,6 +500,11 @@ func _update_committed_grid()->void:
 	for i in range(roads.size()):
 		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings,str(roads[i].kind))
 	zone_cells=lot_builder.cells.duplicate(true)
+	zone_buckets.clear()
+	for cell in zone_cells:
+		var key:=_zone_key(cell.center)
+		if not zone_buckets.has(key):zone_buckets[key]=[]
+		zone_buckets[key].append(cell)
 	committed_lot_count=lot_builder.cell_count
 	committed_grid.mesh=lot_builder.mesh()
 
@@ -638,6 +685,11 @@ func undo()->void:
 		_set_status("没有可撤销的建设");return
 	var action=history.pop_back()
 	if action is Dictionary and action.get("kind","")=="zone":
+		for id in development.plots.keys():
+			for cell in development.plots[id].cells:
+				if action.old.has(cell):
+					development.plots.erase(id);break
+		for id in action.get("prior_plots",{}):development.plots[id]=action.prior_plots[id]
 		for id in action.old:
 			if action.old[id]==null:zones.erase(id)
 			else:zones[id]=action.old[id]
@@ -652,7 +704,7 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true)}
+	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot()}
 
 func restore(data:Dictionary)->void:
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
@@ -661,10 +713,13 @@ func restore(data:Dictionary)->void:
 	buildings=data.get("buildings",[]) if data.get("buildings",[]) is Array else []
 	history=data.get("history",[]) if data.get("history",[]) is Array else []
 	zones=data.get("zones",{}) if data.get("zones",{}) is Dictionary else {}
+	migrating_zones=not data.has("development") and not zones.is_empty()
+	development.restore(data.get("development",{}))
 	_rebuild()
 
 func _calculate_water()->void:
-	utilities.rebuild(network,roads,pipes,buildings,zones,BUILD_TYPES)
+	var completed:=development.completed_plots()
+	utilities.rebuild(network,roads,pipes,buildings,completed,BUILD_TYPES)
 	water_capacity=utilities.capacity.x;water_used=utilities.used.x
 	sewage_capacity=utilities.capacity.y;sewage_used=utilities.used.y
 	electricity_capacity=utilities.capacity.z;electricity_used=utilities.used.z
@@ -677,12 +732,12 @@ func _calculate_water()->void:
 		if UTILITIES.SOURCE_CAP.has(b.kind):continue
 		if service[0]:watered+=1
 		population+=int(BUILD_TYPES.get(b.kind,{"population":0}).population)
-	for id in zones:
-		var z:Dictionary=zones[id]
+	for id in completed:
+		var z:Dictionary=completed[id]
 		var service:Array=utilities.zone_service.get(id,[false,false,false])
 		if service[0]:watered+=1
-		if z.kind=="res_low":population+=6
-		elif z.kind=="res_high":population+=30
+		if z.kind=="res_low":population+=maxi(4,roundi(float(z.cells.size())*3.5))
+		elif z.kind=="res_high":population+=roundi(float(z.cells.size())*16.0)
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -899,7 +954,7 @@ func _draw_intersection(node_id:int)->void:
 
 func _spawn_traffic()->void:
 	if network.edges.is_empty():return
-	var count:=mini(36,maxi(1,roads.size()*2+zones.size()/24))
+	var count:=mini(36,maxi(1,roads.size()*2+development.finished/8))
 	for i in range(count):
 		var edge_id:=traffic_rng.randi_range(0,network.edges.size()-1)
 		var edge:Dictionary=network.edges[edge_id]
@@ -909,7 +964,34 @@ func _spawn_traffic()->void:
 		_box(body,Vector3(0,1.17,0.18),Vector3(1.45,0.45,1.95),Color("#708b94"))
 		cars.append({"edge":edge_id,"distance":float(edge.length)*traffic_rng.randf_range(0.10,0.85),"body":body})
 
+func advance_development(seconds:float)->void:
+	var completed:=development.advance(seconds)
+	if completed:_calculate_water()
+	if development.render_changed:
+		_redraw_development(completed)
+		changed.emit()
+	if not inspected_plot.is_empty():_inspect_plot()
+
+func _redraw_development(redraw_complete:bool=true)->void:
+	# Ongoing construction does not recreate the completed city every tick.
+	var staged:Dictionary={}
+	for id in development.plots:
+		if development.stage(development.plots[id])<4:staged[id]=development.plots[id]
+	for node in site_visual.get_children():
+		site_visual.remove_child(node);node.queue_free()
+	zone_models.draw(site_visual,staged,development)
+	if redraw_complete:
+		for node in finished_visual.get_children():
+			finished_visual.remove_child(node);node.queue_free()
+		zone_models.draw(finished_visual,development.completed_plots(),development)
+	zone_visual.visible=not is_zone_tool()
+
 func _process(delta:float)->void:
+	if simulation_paused:return
+	development_clock+=minf(delta,0.25)
+	if development_clock>=0.55:
+		var seconds:=development_clock;development_clock=0.0
+		if development.active>0 or development.queued>0:advance_development(seconds)
 	if network.edges.is_empty():return
 	traffic_clock+=minf(delta,0.1)
 	for head in signal_heads:
@@ -1083,11 +1165,12 @@ func _building_draw(d:Dictionary,index:int)->void:
 		_box(info_visual,Vector3(p.x,deck+(18 if kind!="factory" else 28),p.y),Vector3(4,3,4),marker_color)
 
 func _rebuild()->void:
-	for parent in [visual,pipe_visual,info_visual,zone_visual,traffic_visual]:
+	for parent in [visual,pipe_visual,info_visual,traffic_visual]:
 		for node in parent.get_children():
 			parent.remove_child(node);node.queue_free()
 	_find_junctions()
 	network.rebuild(roads,junctions)
+	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
 	_calculate_water()
 	signal_heads.clear();cars.clear()
 	for road in roads:_road_draw(road)
@@ -1101,8 +1184,7 @@ func _rebuild()->void:
 		_ribbon(pipe_visual,_vec(d.a),_vec(d.b),4.2,Color("#4adac9") if powered_pipes[j] else Color("#8daab3"),0,1.9,false,true)
 	for j in range(buildings.size()):_building_draw(buildings[j],j)
 	pipe_visual.visible=show_water;info_visual.visible=show_water
-	zone_models.draw(zone_visual,zones)
-	zone_visual.visible=not is_zone_tool()
+	_redraw_development()
 	var all_buildings:=buildings.duplicate()
 	for z in zones.values():all_buildings.append({"x":z.x,"z":z.z,"radius":float(z.size)*0.5})
 	terrain.clear_construction(roads,all_buildings)

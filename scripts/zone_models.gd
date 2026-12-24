@@ -1,71 +1,213 @@
 extends RefCounted
-## Instanced original building models, sized to each road-relative cell.
+## Original city architecture, metres rather than tile-sized copies. Instanced for mobile.
 var terrain:Node3D
 var batches:Dictionary={}
+const WALLS:=[Color("#d9cbb0"),Color("#d4d6d1"),Color("#bd9e84"),Color("#b1b9b7"),Color("#e1d6c4"),Color("#b7afa1")]
+const ROOFS:=[Color("#8a5344"),Color("#555f63"),Color("#906e55"),Color("#68635b"),Color("#a06b55"),Color("#4e595a")]
+const GLASS:=Color("#476a7c")
+const DARK:=Color("#40515b")
+const CONCRETE:=Color("#9b9c92")
+const LAWN:=Color("#78945a")
 
 func _add(key:String,color:Color,p:Vector3,size:Vector3,angle:float)->void:
-	var id:=key+color.to_html()
-	if not batches.has(id):batches[id]={"color":color,"transforms":[]}
-	batches[id].transforms.append(Transform3D(Basis(Vector3.UP,angle).scaled_local(size),p))
+	if minf(size.x,minf(size.y,size.z))<=0.015:return
+	var chunk:=Vector3(floorf(p.x/500.0)*500+250,0,floorf(p.z/500.0)*500+250)
+	var id:=key+color.to_html()+"@%d:%d"%[roundi(chunk.x),roundi(chunk.z)]
+	if not batches.has(id):batches[id]={"color":color,"transforms":[],"chunk":chunk}
+	batches[id].transforms.append(Transform3D(Basis(Vector3.UP,angle).scaled_local(size),p-chunk))
 
-func _part(zone:Dictionary,deck:float,offset:Vector3,size:Vector3,color:Color,key:String="box")->void:
-	var ang:float=zone.rotation;var center:=Vector3(float(zone.x),deck,float(zone.z))
-	var local:=Basis(Vector3.UP,ang)*offset
-	_add(key,color,center+local,size,ang)
+func _part(z:Dictionary,deck:float,offset:Vector3,size:Vector3,color:Color,key:String="box",turn:float=0.0)->void:
+	var ang:float=z.rotation
+	var center:=Vector3(float(z.x),deck,float(z.z))
+	_add(key,color,center+Basis(Vector3.UP,ang)*offset,size,ang+turn)
 
-func draw(parent:Node3D,zones:Dictionary)->void:
+func _deck(z:Dictionary)->float:
+	var w:float=z.width;var d:float=z.depth
+	var p:=Vector2(z.x,z.z)
+	var low:float=terrain.surface_height_at(p.x,p.y);var high:=low
+	for side in [Vector2(-1,-1),Vector2(1,-1),Vector2(1,1),Vector2(-1,1)]:
+		var q:Vector2=p+Vector2(side.x*w*0.45,side.y*d*0.45).rotated(-float(z.rotation))
+		var h:float=terrain.surface_height_at(q.x,q.y)
+		low=minf(low,h);high=maxf(high,h)
+	var deck:=high+0.16
+	var footing:=deck-low+0.25
+	var garden:=str(z.kind).begins_with("res") and not str(z.kind).ends_with("high")
+	_part(z,deck,Vector3(0,-footing*0.5,0),Vector3(w*0.93,footing,d*0.93),CONCRETE if not garden else LAWN)
+	return deck
+
+func _block(z:Dictionary,deck:float,center:Vector2,w:float,d:float,h:float,wall:Color,base:float=0)->void:
+	_part(z,deck,Vector3(center.x,base+h*0.5,center.y),Vector3(w,h,d),wall)
+	# Slightly darker plinth and parapet add readable massing at city-scale zoom.
+	_part(z,deck,Vector3(center.x,base+0.25,center.y),Vector3(w+0.12,0.5,d+0.12),Color("#888982"))
+	_part(z,deck,Vector3(center.x,base+h+0.15,center.y),Vector3(w+0.22,0.3,d+0.22),Color("#747f80"))
+
+func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:float=0.0,residential:bool=true)->void:
+	var floors:=clampi(floori(h/3.15),1,15)
+	var nx:=clampi(floori(w/3.0),1,7)
+	var nz:=clampi(floori(d/3.3),1,6)
+	for f in range(floors):
+		var y:=base+minf(h-0.70,float(f)*3.1+1.7)
+		for side in [-1.0,1.0]:
+			for i in range(nx):
+				var x:=c.x-w*0.5+w*(float(i)+0.5)/nx
+				_part(z,deck,Vector3(x,y,c.y+side*(d*0.5+0.035)),Vector3(minf(1.65,w/nx*0.67),1.25 if residential else 1.8,0.10),GLASS,"detail")
+				if residential and side>0 and f>0 and (i+f+int(z.variant))%3==0:
+					_part(z,deck,Vector3(x,y-0.83,c.y+d*0.5+0.52),Vector3(minf(2.3,w/nx*0.82),0.18,1.1),CONCRETE,"detail")
+					_part(z,deck,Vector3(x,y-0.33,c.y+d*0.5+1.02),Vector3(minf(2.3,w/nx*0.82),0.72,0.1),Color("#889da4"),"detail")
+			for i in range(nz):
+				var zz:=c.y-d*0.5+d*(float(i)+0.5)/nz
+				_part(z,deck,Vector3(c.x+side*(w*0.5+0.035),y,zz),Vector3(0.10,1.20 if residential else 1.8,minf(1.6,d/nz*0.7)),GLASS,"detail")
+
+func _entry(z:Dictionary,deck:float,w:float,d:float,center:Vector2=Vector2.ZERO)->void:
+	var front:float= center.y+d*0.5
+	_part(z,deck,Vector3(center.x,1.12,front+0.06),Vector3(minf(1.8,w*0.28),2.24,0.14),DARK)
+	_part(z,deck,Vector3(center.x,0.1,front+0.7),Vector3(minf(2.8,w*0.4),0.2,1.4),CONCRETE)
+	var path_len:=maxf(0.2,float(z.depth)*0.46-front-0.5)
+	_part(z,deck,Vector3(center.x,0.06,front+0.5+path_len*0.5),Vector3(1.55,0.12,path_len),Color("#bcb9a9"))
+
+func _shrub(z:Dictionary,deck:float,x:float,zz:float,s:float)->void:
+	_part(z,deck,Vector3(x,0.66*s,zz),Vector3(1.3*s,1.25*s,1.3*s),Color("#527745"),"sphere")
+
+func _house(z:Dictionary,deck:float)->void:
+	var v:int=z.variant
+	var pw:float=z.width;var pd:float=z.depth
+	var w:=minf(pw*0.74,21.0);var d:=minf(pd*0.58,15.5)
+	var center:=Vector2(0,-pd*0.03)
+	var h:=3.6+float(v%3)*2.65
+	var wall:Color=WALLS[v]
+	_block(z,deck,center,w,d,h,wall)
+	_windows(z,deck,center,w,d,h)
+	if v in [0,1,2,4]:
+		var roof_height:=minf(3.3,w*0.28+0.5)
+		_part(z,deck,Vector3(center.x,h+roof_height*0.5,center.y),Vector3(w+0.9,roof_height,d+0.9),ROOFS[v],"roof")
+		_part(z,deck,Vector3(w*0.24,h+roof_height*0.66,center.y-d*0.2),Vector3(0.8,2.4,0.8),Color("#936c59"))
+	else:
+		# Modern split-level home: a taller wing and flat overhanging roof.
+		var wing_w:=w*0.52
+		_block(z,deck,Vector2(-w*0.24,center.y-d*0.08),wing_w,d*0.80,2.8,wall.lightened(0.09),h)
+		_part(z,deck,Vector3(0,h+0.22,center.y),Vector3(w+0.65,0.44,d+0.65),ROOFS[v])
+	_entry(z,deck,w,d,center)
+	if pw>=17 and pd>=17:
+		# Separate garage / driveway with yard, rather than another tiny house.
+		var gx:=pw*0.32
+		var gz:=pd*0.24
+		var gw:=minf(3.5,pw*0.19)
+		_part(z,deck,Vector3(gx,1.4,gz),Vector3(gw,2.8,4.4),wall)
+		_part(z,deck,Vector3(gx,2.93,gz),Vector3(gw+0.25,0.26,4.6),ROOFS[v])
+		_part(z,deck,Vector3(gx,1.1,gz+2.24),Vector3(gw*0.78,2.15,0.1),Color("#777e7c"))
+		_part(z,deck,Vector3(gx,0.06,pd*0.40),Vector3(gw,0.12,pd*0.12),CONCRETE)
+	for side in [-1.0,1.0]:
+		_shrub(z,deck,side*pw*0.35,-pd*0.35,1.1)
+		if pd>16:_shrub(z,deck,side*pw*0.37,pd*0.37,0.82)
+	# Low hedge marks the rear boundary without blocking the road-facing driveway.
+	_part(z,deck,Vector3(0,0.43,-pd*0.43),Vector3(pw*0.83,0.86,0.7),Color("#597e48"))
+
+func _low_shop(z:Dictionary,deck:float)->void:
+	var v:int=z.variant
+	var pw:float=z.width;var pd:float=z.depth
+	var w:=pw*0.81;var d:=pd*0.54
+	var c:=Vector2(0,-pd*0.13);var h:=4.5+float(v%3)*2.6
+	_block(z,deck,c,w,d,h,WALLS[(v+2)%6])
+	_windows(z,deck,c,w,d,h,0,false)
+	var front:=c.y+d*0.5
+	_part(z,deck,Vector3(0,1.65,front+0.07),Vector3(w*0.89,2.9,0.16),GLASS)
+	var bays:=clampi(int(w/3),2,9)
+	for i in range(bays+1):
+		_part(z,deck,Vector3(-w*0.45+w*0.9*i/bays,1.64,front+0.17),Vector3(0.16,3.0,0.15),Color("#c8c8b8"))
+	_part(z,deck,Vector3(0,3.5,front+0.55),Vector3(w*0.97,0.4,1.25),ROOFS[v])
+	_part(z,deck,Vector3(0,3.93,front+0.09),Vector3(w*0.58,0.45,0.14),Color("#bdad85") if v%2==0 else Color("#668b95"))
+	_part(z,deck,Vector3(0,h+0.65,c.y-d*0.2),Vector3(w*0.24,1.1,d*0.30),Color("#939a97"))
+	# Front parking apron and painted bay markings.
+	if pd>=16:
+		var apron:=maxf(2.0,pd*0.44-front-0.7)
+		_part(z,deck,Vector3(0,0.055,front+0.7+apron*0.5),Vector3(pw*0.84,0.11,apron),Color("#727975"))
+		for i in range(maxi(1,bays-1)):
+			_part(z,deck,Vector3(-pw*0.37+pw*0.74*(i+0.5)/maxi(1,bays-1),0.13,front+0.7+apron*0.5),Vector3(0.11,0.025,apron*0.82),Color("#d4d6c6"))
+
+func _tower(z:Dictionary,deck:float,residential:bool)->void:
+	var v:int=z.variant;var pw:float=z.width;var pd:float=z.depth
+	var w:=pw*0.72;var d:=pd*0.66
+	var c:=Vector2(0,-pd*0.045)
+	var base:=3.4 if residential else 4.8
+	var floors:=clampi(roundi((pw*pd)/180.0)+v+3,5,14)
+	var h:=float(floors)*3.2
+	var wall:Color=WALLS[v] if residential else Color("#93aab1").lerp(Color("#708b9a"),float(v)*0.14)
+	_block(z,deck,c,w*1.15,d*1.12,base,Color("#a4a5a0"))
+	_windows(z,deck,c,w*1.15,d*1.12,base,0,false)
+	_block(z,deck,c,w,d,h,wall,base)
+	_windows(z,deck,c,w,d,h,base,residential)
+	if v%2==0:
+		# A contrasting service core creates different silhouettes across blocks.
+		var core_w:=w*0.25
+		_block(z,deck,Vector2(-w*0.38,c.y-d*0.08),core_w,d*0.85,h+2.5,Color("#8a989b"),base)
+	else:
+		_part(z,deck,Vector3(0,base+h+1.1,c.y-d*0.15),Vector3(w*0.53,2.1,d*0.43),Color("#9baba9"))
+	for side in [-1.0,1.0]:
+		_part(z,deck,Vector3(side*w*0.36,base+h+0.55,c.y+d*0.27),Vector3(w*0.16,0.9,d*0.23),Color("#687d82"))
+		if not residential:
+			_part(z,deck,Vector3(side*w*0.35,base+h*0.5,c.y+d*0.5+0.07),Vector3(0.20,h,0.22),Color("#d0d4ce"))
+		_shrub(z,deck,side*pw*0.36,pd*0.38,1.2)
+	_entry(z,deck,w*1.15,d*1.12,c)
+
+func _site(z:Dictionary,deck:float,stage:int)->void:
+	var w:float=z.width;var d:float=z.depth
+	var bw:=w*0.70;var bd:=d*0.65
+	_part(z,deck,Vector3(0,0.08,0),Vector3(w*0.86,0.16,d*0.86),Color("#a58e70"))
+	if stage==0:return # Reserved site, no completed building.
+	_part(z,deck,Vector3(0,0.32,-d*0.04),Vector3(bw,0.64,bd),Color("#a6a69e"))
+	for side in [-1.0,1.0]:
+		_part(z,deck,Vector3(side*w*0.43,0.75,0),Vector3(0.13,1.5,d*0.88),Color("#bba16c"))
+		_part(z,deck,Vector3(0,0.75,side*d*0.44),Vector3(w*0.86,1.5,0.13),Color("#bba16c"))
+	var target_h:=5.0+float(int(z.variant)%3)*2.0 if not str(z.kind).ends_with("high") else 20.0+float(z.variant)*3
+	var h:=target_h*0.58 if stage==2 else target_h*0.90
+	if stage>=2:
+		var floors:=clampi(int(h/3.1),1,12)
+		for f in range(floors+1):
+			_part(z,deck,Vector3(0,0.6+f*3.1,-d*0.04),Vector3(bw,0.23,bd),CONCRETE)
+		for x in [-0.43,0.0,0.43]:
+			for zz in [-0.43,0.43]:
+				_part(z,deck,Vector3(bw*x,h*0.5+0.55,-d*0.04+bd*zz),Vector3(0.42,h,0.42),Color("#939a96"))
+		if stage==3:
+			_part(z,deck,Vector3(0,h*0.37,-d*0.04),Vector3(bw*0.96,h*0.73,bd*0.95),WALLS[int(z.variant)])
+			_windows(z,deck,Vector2(0,-d*0.04),bw*0.96,bd*0.95,h*0.73)
+	# Yellow tower crane on larger construction sites; compact scaffolding on small sites.
+	var mast:=maxf(7.0,h+4.0)
+	var mx:float=-w*0.38;var mz:float=-d*0.30
+	_part(z,deck,Vector3(mx,mast*0.5,mz),Vector3(0.50,mast,0.5),Color("#d1a443"))
+	_part(z,deck,Vector3(mx+w*0.27,mast,mz),Vector3(w*0.82,0.36,0.42),Color("#d1a443"))
+	_part(z,deck,Vector3(mx+w*0.60,mast*0.75,mz),Vector3(0.08,mast*0.5,0.08),DARK)
+	_part(z,deck,Vector3(w*0.25,0.48,d*0.25),Vector3(2.1,0.96,2.0),Color("#bd8c45"))
+
+func draw(parent:Node3D,plots:Dictionary,development)->void:
 	batches.clear()
-	for id in zones:
-		var z:Dictionary=zones[id]
-		var s:float=z.size;var p:=Vector2(z.x,z.z)
-		var deck:float=terrain.surface_height_at(p.x,p.y)
-		var lo:=deck;var high:=deck
-		for side in [Vector2(-1,-1),Vector2(1,-1),Vector2(1,1),Vector2(-1,1)]:
-			var q:Vector2=p+(side*s*0.45).rotated(-float(z.rotation))
-			var y:float=terrain.surface_height_at(q.x,q.y)
-			lo=minf(lo,y);high=maxf(high,y)
-		deck=high+0.14
-		var footing_height:=deck-lo+0.35
-		_part(z,deck,Vector3(0,-footing_height*0.5,0),Vector3(s*0.90,footing_height,s*0.90),Color("#838d73") if str(z.kind).begins_with("res") else Color("#a5aaa3"))
-		var variant:=posmod(hash(str(id)),4)
-		var facade:Color=Color("#e0d4b9").lerp(Color("#a9bbbb"),float(variant)*0.19)
-		var width:=s*0.66
-		var depth:=s*0.64
-		var height:=4.0
-		match str(z.kind):
-			"res_low":height=4.4+variant*0.9
-			"res_high":height=20.0+variant*6.0;facade=Color("#c6cfd1").lerp(Color("#a9b2bf"),float(variant)*0.18);width=s*0.72
-			"com_low":height=5.7+variant*0.5;facade=Color("#a7c6c7");width=s*0.76
-			"com_high":height=23.0+variant*7.0;facade=Color("#7196a8").lerp(Color("#98b5c3"),float(variant)*0.18);width=s*0.74
-		_part(z,deck,Vector3(0,height*0.5,0),Vector3(width,height,depth),facade)
-		if z.kind=="res_low":
-			# low buildings have eaves, pitched roof and a clearly scaled entrance
-			_part(z,deck,Vector3(0,height+0.75,0),Vector3(width+0.7,1.7,depth+0.8),Color("#a2624c").lerp(Color("#64737a"),float(variant)*0.16),"roof")
-			_part(z,deck,Vector3(0,1.0,depth*0.5+0.05),Vector3(0.85,2.0,0.15),Color("#66584a"))
+	for id in plots:
+		var z:Dictionary=plots[id]
+		var deck:=_deck(z)
+		var stage:int=development.stage(z)
+		if stage<4:_site(z,deck,stage)
 		else:
-			_part(z,deck,Vector3(0,height+0.2,0),Vector3(width+0.35,0.40,depth+0.35),Color("#75828a"))
-			if z.kind in ["res_high","com_high"]:
-				_part(z,deck,Vector3(0,height+0.85,0),Vector3(width*0.5,1.2,depth*0.5),Color("#a0aaa9"))
-		var floors:=clampi(int(height/3.1),1,16)
-		for f in range(floors):
-			var level:=minf(height-0.7,2.1+f*3.05)
-			for side in [-1.0,1.0]:
-				_part(z,deck,Vector3(0,level,side*(depth*0.5+0.04)),Vector3(width*0.76,0.9,0.13),Color("#426572"))
-				_part(z,deck,Vector3(side*(width*0.5+0.04),level,0),Vector3(0.13,0.9,depth*0.70),Color("#54727e"))
-		if str(z.kind).begins_with("com"):
-			_part(z,deck,Vector3(0,1.5,depth*0.5+0.07),Vector3(width*0.87,2.6,0.13),Color("#315b6d"))
-			_part(z,deck,Vector3(0,3.15,depth*0.5+0.25),Vector3(width,0.28,0.65),Color("#d0a36a" if variant%2==0 else "#62a6b2"))
-	# One draw per material/primitive batch, not one node per window.
+			match str(z.kind):
+				"res_low":_house(z,deck)
+				"com_low":_low_shop(z,deck)
+				"res_high":_tower(z,deck,true)
+				"com_high":_tower(z,deck,false)
+	# Shared meshes + material batches, not individual nodes for every window.
 	for id in batches:
 		var b:Dictionary=batches[id]
 		var mesh:Mesh
 		if id.begins_with("roof"):
 			var roof:=PrismMesh.new();roof.size=Vector3.ONE;mesh=roof
+		elif id.begins_with("sphere"):
+			var ball:=SphereMesh.new();ball.radius=0.5;ball.height=1.0;ball.radial_segments=7;ball.rings=4;mesh=ball
 		else:
 			var box:=BoxMesh.new();box.size=Vector3.ONE;mesh=box
-		var material:=StandardMaterial3D.new();material.albedo_color=b.color;material.roughness=0.86
+		var material:=StandardMaterial3D.new();material.albedo_color=b.color;material.roughness=0.91
 		mesh.surface_set_material(0,material)
 		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.mesh=mesh;mm.instance_count=b.transforms.size()
 		for i in range(b.transforms.size()):mm.set_instance_transform(i,b.transforms[i])
 		var instance:=MultiMeshInstance3D.new();instance.multimesh=mm;instance.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		instance.position=b.chunk
+		if id.begins_with("detail") or id.begins_with("sphere"):
+			instance.visibility_range_end=1550.0
+			instance.visibility_range_end_margin=100.0
 		parent.add_child(instance)

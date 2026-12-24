@@ -291,49 +291,50 @@ func update_tree_lod(focus:Vector3,distance:float) -> void:
 			group.far.visible=not close
 			group.near.visible=close
 
+func _clear_key(p:Vector2)->Vector2i:
+	return Vector2i(floori(p.x/90.0),floori(p.y/90.0))
+
+func _insert_clear(buckets:Dictionary,entry:Dictionary,bounds:Rect2)->void:
+	var lo:=_clear_key(bounds.position);var hi:=_clear_key(bounds.end)
+	for x in range(lo.x,hi.x+1):
+		for y in range(lo.y,hi.y+1):
+			var key:=Vector2i(x,y)
+			if not buckets.has(key):buckets[key]=[]
+			buckets[key].append(entry)
+
+func _is_cleared(p:Vector2,buckets:Dictionary)->bool:
+	for e in buckets.get(_clear_key(p),[]):
+		if not e.bounds.has_point(p):continue
+		if e.has("b"):
+			if p.distance_to(Geometry2D.get_closest_point_to_segment(p,e.a,e.b))<float(e.r):return true
+		elif p.distance_to(e.a)<float(e.r):return true
+	return false
+
 func clear_construction(roads:Array,buildings:Array) -> void:
-	if roads.is_empty() and buildings.is_empty() and not had_clearance:
-		return
+	if roads.is_empty() and buildings.is_empty() and not had_clearance:return
 	had_clearance=not roads.is_empty() or not buildings.is_empty()
-	# Precompute path bounds; curved roads clear trees along the actual route.
-	var corridors:Array=[]
+	var buckets:Dictionary={}
 	for road in roads:
 		var points:Array=road.get("path",[road.a,road.b])
 		for k in range(points.size()-1):
 			var a:=Vector2(float(points[k][0]),float(points[k][1]))
 			var b:=Vector2(float(points[k+1][0]),float(points[k+1][1]))
 			var r:float=float(road.width)*0.5+5
-			corridors.append({"a":a,"b":b,"r":r,"bounds":Rect2(a,Vector2.ZERO).expand(b).grow(r)})
+			var bounds:=Rect2(a,Vector2.ZERO).expand(b).grow(r)
+			_insert_clear(buckets,{"a":a,"b":b,"r":r,"bounds":bounds},bounds)
+	for building in buildings:
+		var p:=Vector2(float(building.x),float(building.z))
+		var r:float=float(building.radius)+4
+		var bounds:=Rect2(p,Vector2.ZERO).grow(r)
+		_insert_clear(buckets,{"a":p,"r":r,"bounds":bounds},bounds)
 	for group in tree_groups:
 		for j in range(group.transforms.size()):
 			var tr:Transform3D=group.transforms[j]
-			var p:=Vector2(tr.origin.x,tr.origin.z)
-			var cleared:=false
-			for corridor in corridors:
-				if corridor.bounds.has_point(p) and p.distance_to(Geometry2D.get_closest_point_to_segment(p,corridor.a,corridor.b))<corridor.r:
-					cleared=true
-					break
-			if not cleared:
-				for building in buildings:
-					if p.distance_to(Vector2(float(building.x),float(building.z)))<float(building.radius)+4:
-						cleared=true
-						break
-			if cleared:
-				tr.origin.y=-500
+			if _is_cleared(Vector2(tr.origin.x,tr.origin.z),buckets):tr.origin.y=-500
 			group.far.multimesh.set_instance_transform(j,tr)
 			group.near.multimesh.set_instance_transform(j,tr)
-	# Keep small ground props out of placed buildings and road corridors.
 	for group in ground_groups:
 		for j in range(group.transforms.size()):
 			var tr:Transform3D=group.transforms[j]
-			var p:=Vector2(tr.origin.x,tr.origin.z)
-			var cleared:=false
-			for corridor in corridors:
-				if corridor.bounds.has_point(p) and p.distance_to(Geometry2D.get_closest_point_to_segment(p,corridor.a,corridor.b))<corridor.r:
-					cleared=true;break
-			if not cleared:
-				for building in buildings:
-					if p.distance_to(Vector2(float(building.x),float(building.z)))<float(building.radius)+4:
-						cleared=true;break
-			if cleared:tr.origin.y=-500
+			if _is_cleared(Vector2(tr.origin.x,tr.origin.z),buckets):tr.origin.y=-500
 			group.instance.multimesh.set_instance_transform(j,tr)
