@@ -163,6 +163,7 @@ func draw_frame(delta:float,camera,city,network,terrain,_elapsed:float,traffic_c
 	var visible_now:bool=is_instance_valid(camera) and camera.distance<=260.0
 	if refresh>=1.0 and visible_now:refresh=0.0;_select(camera,city,network)
 	box_cursor=0;round_cursor=0;limb_cursor=0
+	var displayed:=0
 	for agent in agents.values():
 		var r:Dictionary=agent.route;var p:Dictionary=agent.person;var points:Array=r.points
 		var speed:=0.95 if float(p.age)>65 or float(p.age)<12 else 1.4
@@ -182,6 +183,7 @@ func draw_frame(delta:float,camera,city,network,terrain,_elapsed:float,traffic_c
 			if forward and seg<points.size()-2:agent.segment=seg+1
 			elif not forward and seg>0:agent.segment=seg-1
 			else:agent.forward=not forward
-		if visible_now and box_cursor<box_batch.multimesh.instance_count-5:_character(p,pos,dir,terrain,float(agent.stride),walking)
+		if visible_now and displayed<PERSON_LIMIT:
+			_character(p,pos,dir,terrain,float(agent.stride),walking);displayed+=1
 	box_batch.multimesh.visible_instance_count=box_cursor;round_batch.multimesh.visible_instance_count=round_cursor;limb_batch.multimesh.visible_instance_count=limb_cursor
 	arrival_batch.multimesh.visible_instance_count=0

@@ -1216,13 +1216,14 @@ func _test_v08_facilities()->void:
 	assert(c.city_lights.pools.visible and c.city_lights.pools.get_child_count()>0)
 	c.update_night_lighting(0.0);assert(not c.city_lights.pools.visible)
 	var signal_network=c.NETWORK.new()
-	signal_network.rebuild([{"a":[-60,0],"b":[60,0],"kind":"road_small","width":12.0},{"a":[0,-60],"b":[0,60],"kind":"road_small","width":12.0}],[{"p":Vector2.ZERO,"width":12.0,"bridge":false}])
+	signal_network.rebuild([{"a":[-60,0],"b":[60,0],"kind":"road_small","width":12.0,"bridge":false},{"a":[0,-60],"b":[0,60],"kind":"road_small","width":12.0,"bridge":false}],[{"p":Vector2.ZERO,"width":12.0,"bridge":false}])
 	assert(signal_network.signals.size()==1 and signal_network.crosswalks.size()==4)
 	var node:int=signal_network.signals.keys()[0]
 	var direction:Vector2=signal_network.signals[node].axis
 	assert(signal_network.signal_state(node,direction,4.0)==2 and signal_network.signal_state(node,direction,10.0)==1)
 	assert(signal_network.signal_state(node,direction,15.0)==0 and signal_network.pedestrian_green(node,29.0))
 	assert(not signal_network.green(node,direction,29.0))
+	_test_v092_signal_motion(c,signal_network,node,direction)
 	print("CITY_V092_TRAFFIC_LIGHTING_OK")
 	c.update_night_lighting(1.0);assert(c.manual_lit_windows>0)
 	c.update_night_lighting(0.0)
@@ -1244,6 +1245,47 @@ func _test_v08_facilities()->void:
 	_select_category("browse")
 	print("CITY_V08_FACILITIES_OK")
 	print("CITY_V091_VISUALS_OK")
+
+func _test_v092_signal_motion(c,net,node:int,axis:Vector2)->void:
+	# Isolated controlled intersection: stop before stripe, wait for crossing,
+	# then turn with continuous positions. Keep the actual saved city intact.
+	var old_net=c.network;var old_roads:Array=c.roads;var old_cars:Array=c.cars
+	var old_owner:Dictionary=c.junction_owner;var old_agents:Dictionary=c.people.agents
+	var old_clock:float=c.traffic_clock;var old_finished:int=c.commuters_finished
+	c.network=net;c.roads=net.roads;c.cars=[];c.junction_owner={};c.people.agents={}
+	var incoming:=-1;var outgoing:=-1
+	for i in range(net.edges.size()):
+		var edge:Dictionary=net.edges[i];var d:Vector2=c._direction(i)
+		if int(edge.b)==node and absf(d.dot(axis))>0.9:incoming=i
+		if int(edge.a)==node and absf(d.dot(axis))<0.1:outgoing=i
+	assert(incoming>=0 and outgoing>=0)
+	var edge:Dictionary=net.edges[incoming]
+	var stop:float=float(edge.length)-net.stop_distance(node)
+	c._new_car(incoming,stop-8.0,[incoming,outgoing],0,true)
+	var motor:Dictionary=c.cars[0];motor.commute=-80;motor.destination=float(net.edges[outgoing].length)-8.0
+	c.traffic_clock=15.0
+	for i in range(100):c._advance_traffic(0.1)
+	assert(int(motor.edge)==incoming and float(motor.distance)<=stop+0.02 and float(motor.distance)>=stop-0.5)
+	# Even a green light is not enough while an actual pedestrian is crossing.
+	c.people.agents={"test":{"crossing":true,"route":{"node":node}}}
+	c.traffic_clock=4.0
+	for i in range(20):c._advance_traffic(0.1)
+	assert(float(motor.distance)<=stop+0.02)
+	c.people.agents={}
+	var turned:=false
+	var previous:Vector3=motor.body.position
+	for i in range(130):
+		c._advance_traffic(0.1)
+		if not is_instance_valid(motor.body):break
+		var p:Vector3=motor.body.position
+		assert(Vector2(previous.x,previous.z).distance_to(Vector2(p.x,p.z))<1.8)
+		previous=p
+		if int(motor.edge)==outgoing:turned=true
+		if turned:break
+	assert(turned)
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	c.network=old_net;c.roads=old_roads;c.cars=old_cars;c.junction_owner=old_owner
+	c.people.agents=old_agents;c.traffic_clock=old_clock;c.commuters_finished=old_finished
 
 func _verify_tool_images(ids:Array)->void:
 	for id in ids:
