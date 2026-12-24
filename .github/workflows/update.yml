@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.9.1'
-      GAME_VERSION_CODE: '11'
+      GAME_VERSION: '0.9.2'
+      GAME_VERSION_CODE: '12'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -44,6 +44,7 @@ jobs:
           grep -q CITY_V08_FACILITIES_OK build/test.log
           grep -q CITY_V09_ECONOMY_COMMUTE_OK build/test.log
           grep -q CITY_V091_VISUALS_OK build/test.log
+          grep -q CITY_V092_TRAFFIC_LIGHTING_OK build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
       - name: Pack and verify V0.1.1 compatibility
         run: |
@@ -66,18 +67,18 @@ jobs:
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.9 to V0.9.1 upgrade and old save
+      - name: Verify V0.9.1 to V0.9.2 upgrade and old save
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v09" bba5a551e330307c87305f4fe7ec4612020f5b56
+          git worktree add --detach "$RUNNER_TEMP/city-v09" d05e018dded5e130be06a58d65889a13d761ab3d
           godot --headless --path "$RUNNER_TEMP/city-v09" --editor --import --quit 2>&1 | tee build/v09-import.log
           mkdir -p "$RUNNER_TEMP/v09-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 10 0.9 "$RUNNER_TEMP/v09-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 11 0.9.1 "$RUNNER_TEMP/v09-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v10.json" "$RUNNER_TEMP/v09-pack/city-update-v10.pck" 2>&1 | tee build/install-v09.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.9' build/install-v09.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v11.json" "$RUNNER_TEMP/v09-pack/city-update-v11.pck" 2>&1 | tee build/install-v09.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.9.1' build/install-v09.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v11.json" "$PWD/build/city-update-v11.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v12.json" "$PWD/build/city-update-v12.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
       - name: Render preview
@@ -89,10 +90,10 @@ jobs:
           cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.9.1-Update
+          name: CitySimulator-V0.9.2-Update
           path: |
-            build/city-update-v11.json
-            build/city-update-v11.pck
+            build/city-update-v12.json
+            build/city-update-v12.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -112,10 +113,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.9.1-Update
+          name: CitySimulator-V0.9.2-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.9.1-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9.1)" --notes "污水负荷驱动三道动态排放、水面渐变扩散；道路自动路灯，已入住住宅供电后夜间窗灯；修正风机轴向；道路、水务、电力实际3D模型缩略图。保留 V0.9 存档，游戏内更新。" release/*
+          gh release create "v0.9.2-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9.2)" --notes "连续转弯、统一迁入通勤交通、车辆停线与信号相位、斑马线过街、横向红绿灯、夜间灯光及路面材质、建筑网格与贴地。保留旧存档，游戏内更新。" release/*

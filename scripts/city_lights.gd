@@ -10,15 +10,18 @@ var actual_lights:Array[OmniLight3D]=[]
 var batches:Dictionary={}
 var last_power:Array=[]
 var enabled_lamps:=0
+var pools:Node3D
+var pool_material:=ShaderMaterial.new()
 
 func _ready()->void:
+	pool_material.shader=preload("res://scripts/street_pool.gdshader")
 	lens_material.shader=NIGHT
 	lens_material.set_shader_parameter("off_color",Color("#8796a0"))
 	lens_material.set_shader_parameter("on_color",Color("#ffdfa0"))
 	for i in range(MAX_REAL_LIGHTS):
 		var light:=OmniLight3D.new()
-		light.light_color=Color("#ffdfae");light.light_energy=1.7;light.omni_range=19.0
-		light.omni_attenuation=1.55;light.shadow_enabled=false;light.hide()
+		light.light_color=Color("#ffdfae");light.light_energy=1.7;light.omni_range=24.0
+		light.omni_attenuation=0.8;light.shadow_enabled=false;light.hide()
 		add_child(light);actual_lights.append(light)
 
 func _part(chunk:Vector3,kind:String,pos:Vector3,basis:Basis,size:Vector3,road:int=-1)->void:
@@ -63,8 +66,8 @@ func rebuild(city)->void:
 						var end:=pos+Vector3(0,height,0)+Vector3(inward.x,0,inward.y)*arm_length
 						_part(chunk,"body",pos+Vector3(0,height,0)+Vector3(inward.x,0,inward.y)*arm_length*0.5,basis,Vector3(0.16,0.18,arm_length))
 						_part(chunk,"body",end,basis,Vector3(0.67,0.24,1.15))
-						_part(chunk,"lens",end-Vector3(0,0.13,0),basis,Vector3(0.53,0.055,0.89),r)
-						lamps.append({"road":r,"position":end-Vector3(0,0.30,0)})
+						_part(chunk,"lens",end-Vector3(0,0.10,0),basis,Vector3(0.71,0.12,1.09),r)
+						lamps.append({"road":r,"position":end-Vector3(0,0.30,0),"center":p+normal*float(side)*float(road.width)*0.12,"direction":dir,"width":float(road.width),"bridge":bool(road.bridge)})
 				station+=1;next+=spacing
 			distance+=length
 	for key in batches:
@@ -83,14 +86,39 @@ func rebuild(city)->void:
 		inst.visibility_range_end=2600;inst.visibility_range_end_margin=100;add_child(inst)
 		if b.kind=="lens":lenses.append({"mm":mm,"roads":b.roads})
 	batches.clear()
+	pools=Node3D.new();add_child(pools)
 	update(city,0.0)
+
+func _rebuild_pools(city,power:Array)->void:
+	if not is_instance_valid(pools):return
+	for child in pools.get_children():pools.remove_child(child);child.queue_free()
+	var chunks:Dictionary={}
+	for lamp in lamps:
+		if int(lamp.road)>=power.size() or not power[lamp.road]:continue
+		var p:Vector2=lamp.center;var dir:Vector2=lamp.direction;var side:=Vector2(-dir.y,dir.x)
+		var key:=Vector2i(floori(p.x/500),floori(p.y/500))
+		if not chunks.has(key):
+			var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);chunks[key]=st
+		var st:SurfaceTool=chunks[key]
+		for iz in range(5):
+			for ix in range(5):
+				for v in [Vector2(0,0),Vector2(0,1),Vector2(1,0),Vector2(1,0),Vector2(0,1),Vector2(1,1)]:
+					var uv:Vector2=(Vector2(ix,iz)+v)/5.0
+					var q:Vector2=p+dir*(uv.y-0.5)*26.0+side*(uv.x-0.5)*(float(lamp.width)*0.96)
+					st.set_uv(uv);st.add_vertex(Vector3(q.x,city._road_y(q,bool(lamp.bridge))+0.44,q.y))
+	for st in chunks.values():
+		var mesh:=MeshInstance3D.new();mesh.mesh=st.commit();mesh.material_override=pool_material;mesh.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mesh.visibility_range_end=1900;pools.add_child(mesh)
 
 func update(city,night:float)->void:
 	lens_material.set_shader_parameter("night",night)
+	pool_material.set_shader_parameter("night",night)
+	if is_instance_valid(pools):pools.visible=night>0.035
 	var power:Array=[]
 	for s in city.utilities.road_service:power.append(bool(s[2]))
 	if power!=last_power:
 		last_power=power.duplicate();enabled_lamps=0
+		_rebuild_pools(city,power)
 		for b in lenses:
 			for i in range(b.roads.size()):
 				var r:int=b.roads[i];var on:bool=r<power.size() and power[r]
@@ -104,4 +132,4 @@ func update(city,night:float)->void:
 		if lamp.road<power.size() and power[lamp.road] and d<240.0*240.0:near.append({"distance":d,"position":pos})
 	near.sort_custom(func(a,b):return a.distance<b.distance)
 	for i in range(mini(actual_lights.size(),near.size())):
-		var light:=actual_lights[i];light.position=near[i].position;light.light_energy=night*1.75;light.show()
+		var light:=actual_lights[i];light.position=near[i].position;light.light_energy=night*5.0;light.show()

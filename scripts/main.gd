@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.9.1"
+const VERSION := "0.9.2"
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
@@ -1190,9 +1190,40 @@ func _test_v08_facilities()->void:
 	c._tick_utilities()
 	assert(c.funds==before_fuel-int(upkeep.expenses))
 	c._tick_utilities();assert(c.funds==before_fuel-int(upkeep.expenses))
-	for i in range(48):c.demography.tick(3.1,c.development.plots)
+	# A household must actually reach its home, not be credited by a timer.
+	c.demography.tick(3.1,c.development.plots,false)
+	assert(c.demography.total==0 and not c.demography.pending.is_empty())
+	c._sync_local_traffic()
+	var migration:Dictionary={}
+	for car in c.cars:
+		if car.has("arrival"):migration=car;break
+	assert(not migration.is_empty())
+	var saved_position:Vector3=migration.body.position
+	c._rebuild()
+	assert(is_instance_valid(migration.body) and migration.body.position==saved_position)
+	var trip:Dictionary=migration.trip
+	for i in range(2200):
+		if float(trip.progress)>=1.0:break
+		c.traffic_clock+=0.15;c._advance_traffic(0.15)
+	assert(float(trip.progress)>=1.0 and c.demography.total==0)
+	c.demography.tick(0.1,c.development.plots,false)
 	assert(c.demography.total>0)
-	c._sync_local_traffic();assert(c.local_traffic_size>0)
+	for i in range(48):c.demography.tick(3.1,c.development.plots)
+	# Build tools expose only roadside lots; browsing hides them.
+	c.select_tool("house");assert(c.committed_grid.visible and c.committed_lot_count>0)
+	c.select_tool("browse");assert(not c.committed_grid.visible)
+	c.update_night_lighting(1.0)
+	assert(c.city_lights.pools.visible and c.city_lights.pools.get_child_count()>0)
+	c.update_night_lighting(0.0);assert(not c.city_lights.pools.visible)
+	var signal_network=c.NETWORK.new()
+	signal_network.rebuild([{"a":[-60,0],"b":[60,0],"kind":"road_small","width":12.0},{"a":[0,-60],"b":[0,60],"kind":"road_small","width":12.0}],[{"p":Vector2.ZERO,"width":12.0,"bridge":false}])
+	assert(signal_network.signals.size()==1 and signal_network.crosswalks.size()==4)
+	var node:int=signal_network.signals.keys()[0]
+	var direction:Vector2=signal_network.signals[node].axis
+	assert(signal_network.signal_state(node,direction,4.0)==2 and signal_network.signal_state(node,direction,10.0)==1)
+	assert(signal_network.signal_state(node,direction,15.0)==0 and signal_network.pedestrian_green(node,29.0))
+	assert(not signal_network.green(node,direction,29.0))
+	print("CITY_V092_TRAFFIC_LIGHTING_OK")
 	c.update_night_lighting(1.0);assert(c.manual_lit_windows>0)
 	c.update_night_lighting(0.0)
 	var saved_city:Dictionary=c.snapshot()

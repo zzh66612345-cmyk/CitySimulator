@@ -27,7 +27,10 @@ func _add(key:String,color:Color,p:Vector3,size:Vector3,angle:float)->void:
 func _part(z:Dictionary,deck:float,offset:Vector3,size:Vector3,color:Color,key:String="box",turn:float=0.0)->void:
 	var ang:float=z.rotation
 	var center:=Vector3(float(z.x),deck,float(z.z))
-	_add("window" if track_windows and not current_home.is_empty() and color==GLASS else key,color,center+Basis(Vector3.UP,ang)*offset,size,ang+turn)
+	var pos:=center+Basis(Vector3.UP,ang)*offset
+	if color in [LAWN,CONCRETE,Color("#bcb9a9")] and offset.y<=0.15 and size.y<0.30:pos.y=terrain.surface_height_at(pos.x,pos.z)+size.y*0.5+0.05
+	if key=="sphere" and offset.y<2.0:pos.y=terrain.surface_height_at(pos.x,pos.z)+size.y*0.48
+	_add("window" if track_windows and not current_home.is_empty() and color==GLASS else key,color,pos,size,ang+turn)
 
 func _deck(z:Dictionary)->float:
 	var w:float=z.width;var d:float=z.depth
@@ -39,11 +42,19 @@ func _deck(z:Dictionary)->float:
 		low=minf(low,h);high=maxf(high,h)
 	var deck:=high+0.16
 	var footing:=deck-low+0.25
-	var garden:=str(z.kind).begins_with("res") and not str(z.kind).ends_with("high")
-	_part(z,deck,Vector3(0,-footing*0.5,0),Vector3(w*0.93,footing,d*0.93),CONCRETE if not garden else LAWN)
+	if not track_windows:
+		_part(z,deck,Vector3(0,-footing*0.5,0),Vector3(w*0.93,footing,d*0.93),Color("#82775e"))
 	return deck
 
 func _block(z:Dictionary,deck:float,center:Vector2,w:float,d:float,h:float,wall:Color,base:float=0)->void:
+	if base==0.0:
+		var low:=deck
+		for sx in [-1.0,1.0]:
+			for sz in [-1.0,1.0]:
+				var q:=Vector2(z.x,z.z)+Vector2(center.x+float(sx)*w*0.5,center.y+float(sz)*d*0.5).rotated(-float(z.rotation))
+				low=minf(low,terrain.surface_height_at(q.x,q.y))
+		var depth:=deck-low+0.35
+		_part(z,deck,Vector3(center.x,-depth*0.5,center.y),Vector3(w+0.18,depth,d+0.18),Color("#777970"))
 	_part(z,deck,Vector3(center.x,base+h*0.5,center.y),Vector3(w,h,d),wall)
 	# Slightly darker plinth and parapet add readable massing at city-scale zoom.
 	_part(z,deck,Vector3(center.x,base+0.25,center.y),Vector3(w+0.12,0.5,d+0.12),Color("#888982"))

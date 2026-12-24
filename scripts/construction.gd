@@ -8,6 +8,7 @@ const NETWORK=preload("res://scripts/city_network.gd")
 const UTILITIES=preload("res://scripts/utility_network.gd")
 const ECONOMY=preload("res://scripts/economy.gd")
 const DEMOGRAPHY=preload("res://scripts/demography.gd")
+const VEHICLE_MODELS=preload("res://scripts/vehicle_models.gd")
 const PEOPLE=preload("res://scripts/people_view.gd")
 const DEVELOPMENT=preload("res://scripts/development.gd")
 const CITY_LIGHTS=preload("res://scripts/city_lights.gd")
@@ -137,6 +138,12 @@ var local_traffic_size:=0
 var traffic_batch:MultiMeshInstance3D
 var traffic_render_clock:=0.0
 var facility_markers:Dictionary={}
+var vehicle_batches:Dictionary={}
+var junction_owner:Dictionary={}
+var road_signature:=-1
+var through_routes_cache:Array=[]
+var through_target:=0
+var traffic_spawn_clock:=0.0
 
 
 func _ready()->void:
@@ -565,7 +572,7 @@ func _measure_angle(path:Array[Vector2])->void:
 
 func _update_committed_grid()->void:
 	if not is_instance_valid(committed_grid):return
-	committed_grid.visible=is_road_tool() or is_zone_tool()
+	committed_grid.visible=is_road_tool() or is_zone_tool() or BUILD_TYPES.has(tool)
 	if not committed_grid.visible:
 		zone_cells.clear();zone_buckets.clear();committed_grid.mesh=null;committed_lot_count=0;return
 	lot_builder.prepare(roads)
@@ -812,6 +819,7 @@ func snapshot()->Dictionary:
 	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"time_speed":time_speed}
 
 func restore(data:Dictionary)->void:
+	road_signature=-1
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
 	roads=data.get("roads",[]) if data.get("roads",[]) is Array else []
 	pipes=data.get("pipes",[]) if data.get("pipes",[]) is Array else []
@@ -1013,7 +1021,7 @@ func _road_draw(d:Dictionary)->void:
 	_path_band(visual,path,width-2.0*shoulder,Color("#353c43") if highway else Color("#3c4449"),0,0.13,bridge)
 	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
-		_path_band(visual,path,0.48,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
+		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false)
 	if kind=="road_one":
 		var distance:=0.0;var next:=13.0
 		for i in range(path.size()-1):
@@ -1022,20 +1030,20 @@ func _road_draw(d:Dictionary)->void:
 				var p:=a.lerp(b,(next-distance)/length)
 				if not _near_junction(p):
 					var dir:Vector2=(b-a).normalized();var right:=Vector2(-dir.y,dir.x)
-					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#fff2cd"),0,0.32,bridge,false,true)
+					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#d8ca98"),0,0.32,bridge,false,false)
 					for side in [-1.0,1.0]:
-						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#fff2cd"),0,0.32,bridge,false,true)
+						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#d8ca98"),0,0.32,bridge,false,false)
 				next+=26.0
 			distance+=length
 	elif lanes==4:
 		for side in [-1.0,1.0]:
-			_path_band(visual,path,0.48,Color("#eff0ed"),side*(lane_edge*0.52),0.31,bridge,true,true,true)
-			_path_band(visual,path,0.33,Color("#ffe18b"),side*0.42,0.29,bridge,true,true)
+			_path_band(visual,path,0.48,Color("#d8d6ce"),side*(lane_edge*0.52),0.31,bridge,true,false,true)
+			_path_band(visual,path,0.33,Color("#d5b65f"),side*0.42,0.29,bridge,true,false)
 	else:
-		_path_band(visual,path,0.56,Color("#ffe29a"),0,0.29,bridge,true,true,not highway)
+		_path_band(visual,path,0.56,Color("#d5b65f"),0,0.29,bridge,true,false,not highway)
 	if highway:
 		# Painted shoulder and median visually distinguish limited-access highways.
-		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,true)
+		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,false)
 	if bridge:
 		var last:=path[0]
 		for p in path:
@@ -1055,108 +1063,157 @@ func _draw_utility_road(i:int)->void:
 func _draw_intersection(node_id:int)->void:
 	var p:Vector2=network.nodes[node_id]
 	var data:Dictionary=network.signals[node_id]
-	var max_width:=0.0
-	for arm in data.arms:max_width=maxf(max_width,float(arm.width))
 	for arm in data.arms:
 		var direction:Vector2=arm.dir
 		var normal:=Vector2(-direction.y,direction.x)
-		var center:=p+direction*(max_width*0.53+3.0)
+		var center:=p+direction*float(data.setback)
 		var width:float=float(arm.width)-3.3
-		# Zebra crossing stripes span the driving surface, with paved shoulders.
 		var stripes:=maxi(3,floori(width/1.35))
 		for k in range(stripes):
 			var offset:float=(float(k)+0.5)*width/stripes-width*0.5
 			var q:=center+normal*offset
-			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#f5f3e8"),0,0.38,false,false,true)
+			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#dad8cf"),0,0.38,false,false,false)
+		var line:=center+direction*3.5
+		_path_band(visual,[line-normal*width*0.48,line],0.38,Color("#d4d1c6"),0,0.38,false)
 		var pos:=center+normal*(float(arm.width)*0.5-0.65)+direction*2.2
 		var h:=_road_y(pos,false)
-		_box(visual,Vector3(pos.x,h+1.85,pos.y),Vector3(0.25,3.7,0.25),Color("#78847f"))
-		var head:=_box(visual,Vector3(pos.x,h+3.6,pos.y),Vector3(0.62,1.4,0.62),Color("#293438"))
-		var red:=_box(visual,Vector3(pos.x,h+4.00,pos.y),Vector3(0.69,0.40,0.69),Color("#f75542"))
-		var green:=_box(visual,Vector3(pos.x,h+3.15,pos.y),Vector3(0.69,0.40,0.69),Color("#58e391"))
-		red.material_override=_mat(Color("#ff574b"),true);green.material_override=_mat(Color("#55e791"),true)
-		signal_heads.append({"node":node_id,"dir":direction,"red":red,"green":green})
+		var pole:=Node3D.new();visual.add_child(pole);pole.position=Vector3(pos.x,h,pos.y)
+		pole.rotation.y=atan2(direction.x,direction.y)
+		_box(pole,Vector3(0,2.65,0),Vector3(0.23,5.3,0.23),Color("#78847f"))
+		_box(pole,Vector3(-1.5,5.15,0),Vector3(3.1,0.18,0.18),Color("#78847f"))
+		_box(pole,Vector3(-2.4,5.0,0),Vector3(1.73,0.68,0.47),Color("#293438"))
+		var lamps:Array=[]
+		for k in range(3):
+			var lens:=MeshInstance3D.new();var disk:=CylinderMesh.new()
+			disk.top_radius=0.22;disk.bottom_radius=0.22;disk.height=0.09;disk.radial_segments=12
+			lens.mesh=disk;lens.rotation.x=PI*0.5;lens.position=Vector3(-2.97+k*0.57,5.0,0.28)
+			lens.material_override=_mat([Color("#ff574b"),Color("#ffc14d"),Color("#55e791")][k],true)
+			pole.add_child(lens);lamps.append(lens)
+		signal_heads.append({"node":node_id,"dir":direction,"red":lamps[0],"amber":lamps[1],"green":lamps[2]})
 
 func _new_car(edge_id:int,distance:float,route:Array,route_pos:int,local:bool)->void:
 	var body:=Node3D.new();traffic_visual.add_child(body)
 	var colors:=[Color("#d8dedc"),Color("#466c93"),Color("#ae654c"),Color("#d3ad66"),Color("#9ca7ad"),Color("#557063")]
 	var color:Color=colors[traffic_rng.randi_range(0,colors.size()-1)]
-	var car:={"edge":edge_id,"distance":distance,"body":body,"route":route,"route_pos":route_pos,"local":local,"lane":traffic_rng.randi_range(0,1),"color":color}
+	var car:={"edge":edge_id,"distance":distance,"body":body,"route":route,"route_pos":route_pos,"local":local,"lane":traffic_rng.randi_range(0,1),"color":color,"velocity":0.0 if local else float(network.edges[edge_id].speed),"turn":{},"reserved":-1,"scale":traffic_rng.randf_range(0.92,1.09)}
 	cars.append(car)
 	_position_car(car)
 
+func _make_vehicle_batch(mesh:Mesh,count:int)->MultiMeshInstance3D:
+	var mat:=StandardMaterial3D.new();mat.vertex_color_use_as_albedo=true;mat.roughness=0.68;mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+	mesh.surface_set_material(0,mat)
+	var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_colors=true;mm.mesh=mesh;mm.instance_count=count;mm.visible_instance_count=0
+	var inst:=MultiMeshInstance3D.new();inst.multimesh=mm;inst.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;traffic_visual.add_child(inst)
+	return inst
+
 func _prepare_traffic_batch()->void:
 	var mesh:=BoxMesh.new();mesh.size=Vector3.ONE
-	var mat:=StandardMaterial3D.new();mat.vertex_color_use_as_albedo=true;mat.roughness=0.8;mesh.surface_set_material(0,mat)
-	var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_colors=true;mm.mesh=mesh
-	mm.instance_count=60*11;mm.visible_instance_count=0
-	traffic_batch=MultiMeshInstance3D.new();traffic_batch.multimesh=mm
-	traffic_batch.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	traffic_visual.add_child(traffic_batch)
+	traffic_batch=_make_vehicle_batch(mesh,60*7)
+	vehicle_batches.clear()
+	vehicle_batches.body=_make_vehicle_batch(VEHICLE_MODELS.body(),60)
+	vehicle_batches.cabin=_make_vehicle_batch(VEHICLE_MODELS.cabin(),60)
+	vehicle_batches.roof=_make_vehicle_batch(VEHICLE_MODELS.roof(),60)
+	var tire:=CylinderMesh.new();tire.top_radius=0.5;tire.bottom_radius=0.5;tire.height=1.0;tire.radial_segments=12
+	vehicle_batches.wheel=_make_vehicle_batch(tire,60*4)
+	var hub:=CylinderMesh.new();hub.top_radius=0.5;hub.bottom_radius=0.5;hub.height=1.0;hub.radial_segments=10
+	vehicle_batches.hub=_make_vehicle_batch(hub,60*4)
 
-func _traffic_part(cursor:int,basis:Basis,origin:Vector3,offset:Vector3,size:Vector3,color:Color)->void:
-	var mm:=traffic_batch.multimesh
-	if cursor>=mm.instance_count:return
-	mm.set_instance_transform(cursor,Transform3D(basis.scaled_local(size),origin+basis*offset))
-	mm.set_instance_color(cursor,color)
+func _vehicle_part(batch:MultiMeshInstance3D,index:int,basis:Basis,origin:Vector3,size:Vector3,color:Color)->void:
+	var mm:=batch.multimesh
+	if index>=mm.instance_count:return
+	mm.set_instance_transform(index,Transform3D(basis.scaled_local(size),origin))
+	mm.set_instance_color(index,color)
 
 func _redraw_traffic_batch()->void:
 	if not is_instance_valid(traffic_batch):return
-	var cursor:=0
+	var cursor:=0;var idx:=0;var wheel:=0
 	for car in cars:
-		var body:Node3D=car.body
-		var b:=body.basis;var p:=body.position;var c:Color=car.color
-		_traffic_part(cursor,b,p,Vector3(0,0.64,0),Vector3(1.8,0.93,4.1),c);cursor+=1
-		_traffic_part(cursor,b,p,Vector3(0,1.24,-0.15),Vector3(1.46,0.52,2.08),Color("#5e7882"));cursor+=1
-		_traffic_part(cursor,b,p,Vector3(0,1.52,-0.21),Vector3(1.42,0.12,1.72),c);cursor+=1
+		if idx>=60:break
+		var body:Node3D=car.body;var b:=body.basis.scaled_local(Vector3.ONE*float(car.scale));var p:=body.position;var c:Color=car.color
+		_vehicle_part(vehicle_batches.body,idx,b,p,Vector3.ONE,c)
+		_vehicle_part(vehicle_batches.cabin,idx,b,p,Vector3.ONE,Color("#36525e"))
+		_vehicle_part(vehicle_batches.roof,idx,b,p,Vector3.ONE,c)
 		for side in [-1.0,1.0]:
-			for z in [-1.3,1.3]:
-				_traffic_part(cursor,b,p,Vector3(side*0.85,0.29,z),Vector3(0.26,0.52,0.57),Color("#2b3235"));cursor+=1
-			_traffic_part(cursor,b,p,Vector3(side*0.6,0.70,2.06),Vector3(0.48,0.20,0.08),Color("#e7e3c5"));cursor+=1
-			_traffic_part(cursor,b,p,Vector3(side*0.6,0.70,-2.06),Vector3(0.48,0.19,0.08),Color("#b34d40"));cursor+=1
-	traffic_batch.multimesh.visible_instance_count=mini(cursor,traffic_batch.multimesh.instance_count)
+			for z in [-1.35,1.35]:
+				var wp:=p+b*Vector3(float(side)*0.87,0.33,z)
+				var wb:=b*Basis(Vector3.FORWARD,PI*0.5)
+				_vehicle_part(vehicle_batches.wheel,wheel,wb,wp,Vector3(0.68,0.26,0.68),Color("#20262a"))
+				_vehicle_part(vehicle_batches.hub,wheel,wb,wp+b*Vector3(float(side)*0.145,0,0),Vector3(0.35,0.035,0.35),Color("#88949b"));wheel+=1
+			_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(float(side)*0.62,0.70,2.06),Vector3(0.43,0.19,0.12),Color("#e1dfc4"));cursor+=1
+			_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(float(side)*0.62,0.72,-2.10),Vector3(0.40,0.17,0.10),Color("#e26351") if float(car.velocity)<1.0 else Color("#9f433c"));cursor+=1
+			_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(float(side)*0.91,1.06,0.58),Vector3(0.23,0.12,0.22),c);cursor+=1
+		_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(0,0.51,2.11),Vector3(0.67,0.16,0.06),Color("#555e60"));cursor+=1;idx+=1
+	traffic_batch.multimesh.visible_instance_count=cursor
+	for key in ["body","cabin","roof"]:vehicle_batches[key].multimesh.visible_instance_count=idx
+	for key in ["wheel","hub"]:vehicle_batches[key].multimesh.visible_instance_count=wheel
 
-func _spawn_traffic()->void:
+func _spawn_traffic(preserved:Array=[])->void:
 	if network.edges.is_empty():return
 	_prepare_traffic_batch()
-	var routes:Array=network.through_routes()
-	var per_route:=mini(16,40/maxi(1,routes.size()))
-	for route in routes:
+	through_routes_cache=network.through_routes();through_target=0
+	var per_route:=mini(16,40/maxi(1,through_routes_cache.size()))
+	for old in preserved:
+		var best:=INF;var match_edge:=-1;var match_route:Array=[];var match_leg:=0;var match_dist:=0.0
+		for route in through_routes_cache:
+			for j in range(route.size()):
+				var id:int=route[j];var e:Dictionary=network.edges[id]
+				if _direction(id).dot(old.dir)<0.65:continue
+				var a:Vector2=network.nodes[e.a];var b:Vector2=network.nodes[e.b]
+				var q:=Geometry2D.get_closest_point_to_segment(old.point,a,b);var score:float=q.distance_to(old.point)
+				if score<best:best=score;match_edge=id;match_route=route;match_leg=j;match_dist=a.distance_to(q)
+		if match_edge>=0 and best<25.0 and _lane_clear(match_edge,match_dist):
+			_new_car(match_edge,match_dist,match_route,match_leg,false)
+			cars[-1].color=old.color;cars[-1].lane=old.lane;cars[-1].velocity=old.velocity;_position_car(cars[-1])
+	for route in through_routes_cache:
 		var total:=0.0
 		for id in route:total+=float(network.edges[id].length)
-		var number:=mini(per_route,maxi(2,ceili(total/360.0)))
+		var number:=mini(per_route,maxi(2,ceili(total/360.0)));through_target+=number
+		if not preserved.is_empty():continue
 		for j in range(number):
 			var distance:float=(float(j)+0.35)*total/number
 			var pos:=0
 			while pos<route.size()-1 and distance>=float(network.edges[route[pos]].length):
 				distance-=float(network.edges[route[pos]].length);pos+=1
 			_new_car(route[pos],distance,route,pos,false)
-	_sync_local_traffic()
 	_redraw_traffic_batch()
 
+func _lane_clear(edge_id:int,distance:float)->bool:
+	for c in cars:
+		if not c.has("parked") and int(c.edge)==edge_id and absf(float(c.distance)-distance)<10.0:return false
+	return true
+
 func _sync_local_traffic()->void:
-	# An empty planned city has NO background city traffic. Arrival cars are drawn
-	# independently by PeopleView from real pending households.
-	var target:=mini(8,ceili(float(demography.total)/15.0))
-	var eligible:Dictionary={}
-	for h in demography.households.values():
-		var home:Dictionary=demography.homes.get(h.home,{})
-		if not home.is_empty():eligible[int(home.component)]=true
+	# New residents enter through a real gateway, never from a second visual-only route.
+	var active:Dictionary={}
+	var pending_ids:Dictionary={}
+	for trip in demography.pending:pending_ids[int(trip.members[0].id)]=true
 	for i in range(cars.size()-1,-1,-1):
 		var c:Dictionary=cars[i]
-		if not c.local or c.has("commute"):continue
-		var road:int=network.edges[int(c.edge)].road
-		if local_traffic_size>target or not eligible.has(network.component(road)):
-			c.body.queue_free();cars.remove_at(i);local_traffic_size-=1
-	var urban_edges:Array[int]=[]
-	if target>local_traffic_size:
-		for i in range(network.edges.size()):
-			var r:int=network.edges[i].road
-			if not str(roads[r].kind).begins_with("highway") and eligible.has(network.component(r)):urban_edges.append(i)
-	while local_traffic_size<target and cars.size()<60 and not urban_edges.is_empty():
-		var edge_id:int=urban_edges[traffic_rng.randi_range(0,urban_edges.size()-1)]
-		_new_car(edge_id,float(network.edges[edge_id].length)*traffic_rng.randf_range(0.12,0.82),[],0,true)
-		local_traffic_size+=1
+		if c.has("arrival"):
+			if not pending_ids.has(int(c.arrival)) and not c.has("parked"):_retire_car(i)
+			else:active[int(c.arrival)]=true
+	for trip in demography.pending:
+		var id:=int(trip.members[0].id)
+		if active.has(id) or cars.size()>=60 or float(trip.progress)>=1.0:continue
+		var home:Dictionary=demography.homes.get(trip.home,{})
+		if home.is_empty() or not home.eligible:continue
+		var plan:=network.arrival_plan(int(home.road),Vector2(home.x,home.z))
+		if plan.is_empty():continue
+		var leg:=0;var distance:=float(trip.progress)*float(plan.length)
+		while leg<plan.route.size()-1 and distance>=float(network.edges[plan.route[leg]].length):
+			distance-=float(network.edges[plan.route[leg]].length);leg+=1
+		if not _lane_clear(int(plan.route[leg]),distance):continue
+		_new_car(int(plan.route[leg]),distance,plan.route,leg,true)
+		cars[-1]["arrival"]=id;cars[-1]["destination"]=plan.end;cars[-1]["trip"]=trip;cars[-1]["route_length"]=plan.length
+	# Maintain through traffic only by spawning new cars at external map entrances.
+	var through:=0
+	for c in cars:
+		if not c.local:through+=1
+	local_traffic_size=cars.size()-through
+	if through<through_target and cars.size()<60:
+		for route in through_routes_cache:
+			if _lane_clear(int(route[0]),0):
+				_new_car(int(route[0]),0.0,route,0,false);break
 
 func _local_next(edge_id:int)->int:
 	var edge:Dictionary=network.edges[edge_id]
@@ -1169,50 +1226,153 @@ func _local_next(edge_id:int)->int:
 	if choices.is_empty():choices=reverse_edges
 	return -1 if choices.is_empty() else choices[traffic_rng.randi_range(0,choices.size()-1)]
 
-func _position_car(car:Dictionary)->void:
-	var edge:Dictionary=network.edges[int(car.edge)]
-	var a:Vector2=network.nodes[edge.a];var b:Vector2=network.nodes[edge.b]
-	var dir:Vector2=(b-a).normalized()
-	var p:=a.lerp(b,clampf(float(car.distance)/maxf(float(edge.length),0.01),0,1))
-	var road:Dictionary=roads[edge.road]
+func _direction(edge_id:int)->Vector2:
+	var e:Dictionary=network.edges[edge_id]
+	return (network.nodes[e.b]-network.nodes[e.a]).normalized()
+
+func _lane_point(edge_id:int,distance:float,lane:int)->Vector2:
+	var e:Dictionary=network.edges[edge_id];var dir:=_direction(edge_id)
+	var p:Vector2=network.nodes[e.a]+dir*clampf(distance,0.0,float(e.length))
+	var road:Dictionary=roads[e.road]
 	if road.kind!="road_one":
-		var lane_fraction:=0.22
-		if int(ROAD_TYPES[road.kind].lanes)==4:lane_fraction=0.125 if int(car.lane)==0 else 0.345
-		p+=Vector2(-dir.y,dir.x)*(float(road.width)*lane_fraction)
-	car.body.position=Vector3(p.x,_road_y(p,bool(road.bridge))+0.2,p.y)
-	car.body.rotation.y=atan2(dir.x,dir.y)
+		var fraction:=0.22
+		if int(ROAD_TYPES[road.kind].lanes)==4:fraction=0.125 if lane==0 else 0.345
+		p+=Vector2(-dir.y,dir.x)*(float(road.width)*fraction)
+	return p
+
+func _pose_car(car:Dictionary,p:Vector2,dir:Vector2)->void:
+	var edge:Dictionary=network.edges[int(car.edge)]
+	car.body.position=Vector3(p.x,_road_y(p,bool(roads[edge.road].bridge))+0.17,p.y)
+	if dir.length_squared()>0.01:car.body.rotation.y=atan2(dir.x,dir.y)
+
+func _position_car(car:Dictionary)->void:
+	_pose_car(car,_lane_point(int(car.edge),float(car.distance),int(car.lane)),_direction(int(car.edge)))
+
+func _make_turn(car:Dictionary,next:int,trim_in:float,trim_out:float)->Dictionary:
+	var edge:Dictionary=network.edges[int(car.edge)]
+	var a:=_lane_point(int(car.edge),float(edge.length)-trim_in,int(car.lane))
+	var b:=_lane_point(next,trim_out,int(car.lane))
+	var d1:=_direction(int(car.edge));var d2:=_direction(next)
+	var c1:=a+d1*maxf(0.5,trim_in*0.66);var c2:=b-d2*maxf(0.5,trim_out*0.66)
+	var points:Array[Vector2]=[a];var lengths:Array[float]=[0.0];var length:=0.0
+	for j in range(1,17):
+		var t:=float(j)/16.0;var q:=a.bezier_interpolate(c1,c2,b,t)
+		length+=points[-1].distance_to(q);points.append(q);lengths.append(length)
+	return {"points":points,"lengths":lengths,"length":maxf(0.01,length),"progress":0.0,"next":next,"entry":trim_out,"speed":float(edge.speed) if d1.dot(d2)>0.97 and not network.signals.has(edge.b) else 8.0}
+
+func _access_path(car:Dictionary,leaving:bool)->Dictionary:
+	var id:=int(car.edge);var e:Dictionary=network.edges[id];var d:=_direction(id);var n:=Vector2(-d.y,d.x)
+	var center:Vector2=network.nodes[e.a]+d*clampf(float(car.distance),0,float(e.length))
+	var road:Dictionary=roads[e.road]
+	var lane:=_lane_point(id,float(car.distance),int(car.lane))
+	var curb:=center+n*(float(road.width)*0.5+2.0)+d*(3.0 if leaving else -3.0)
+	var a:=lane if leaving else curb;var b:=curb if leaving else lane
+	var dir:=d if leaving else -n
+	var c1:=a+dir*2.0;var c2:=b-(n if leaving else d)*2.0
+	var points:Array[Vector2]=[a];var lengths:Array[float]=[0.0];var length:=0.0
+	for j in range(1,13):
+		var q:=a.bezier_interpolate(c1,c2,b,float(j)/12.0)
+		length+=points[-1].distance_to(q);points.append(q);lengths.append(length)
+	return {"points":points,"lengths":lengths,"length":length,"progress":0.0,"leaving":leaving}
+
+func _release_junction(car:Dictionary)->void:
+	var node:=int(car.reserved)
+	if node>=0 and junction_owner.get(node,-1)==car.body.get_instance_id():junction_owner.erase(node)
+	car.reserved=-1
+
+func _retire_car(i:int)->void:
+	var car:Dictionary=cars[i];_release_junction(car)
+	car.body.queue_free();cars.remove_at(i)
+
+func _travel_progress(car:Dictionary)->void:
+	if not car.has("arrival"):return
+	var d:=float(car.distance)
+	for j in range(int(car.route_pos)):d+=float(network.edges[car.route[j]].length)
+	car.trip.progress=maxf(float(car.trip.progress),minf(0.999,d/maxf(1.0,float(car.route_length))))
 
 func _advance_traffic(delta:float)->void:
 	for i in range(cars.size()-1,-1,-1):
 		var car:Dictionary=cars[i]
 		var edge:Dictionary=network.edges[int(car.edge)]
-		var commuter:=car.has("commute")
-		var last_leg:bool=commuter and int(car.route_pos)==car.route.size()-1
-		var end_distance:float=float(car.destination) if last_leg else float(edge.length)
-		var dir:Vector2=(network.nodes[edge.b]-network.nodes[edge.a]).normalized()
-		var advance:float=delta*float(edge.speed)
-		if car.local and not last_leg and not network.green(edge.b,dir,traffic_clock) and float(edge.length)-float(car.distance)<15.0:advance=0
-		for other in cars:
-			if other==car or other.edge!=car.edge:continue
-			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane):continue
-			var gap:float=float(other.distance)-float(car.distance)
-			if gap>0 and gap<6.0:advance=0;break
-		car.distance=float(car.distance)+advance
-		if float(car.distance)>=end_distance:
-			if last_leg:
-				car.body.queue_free();cars.remove_at(i);commuters_finished+=1;continue
-			var extra:float=float(car.distance)-float(edge.length)
-			var next:=-1
-			if commuter:
-				car.route_pos=int(car.route_pos)+1;next=int(car.route[car.route_pos])
-			elif car.local:next=_local_next(int(car.edge))
+		if car.has("parked"):
+			car.parked=float(car.parked)+delta
+			if float(car.parked)>=8.0:_retire_car(i)
+			continue
+		if car.has("access"):
+			var access:Dictionary=car.access
+			access.progress=minf(float(access.length),float(access.progress)+delta*2.5)
+			var segment:=1
+			while segment<access.lengths.size()-1 and float(access.lengths[segment])<float(access.progress):segment+=1
+			var pa:Vector2=access.points[segment-1];var pb:Vector2=access.points[segment]
+			var u:=clampf((float(access.progress)-float(access.lengths[segment-1]))/maxf(0.001,float(access.lengths[segment])-float(access.lengths[segment-1])),0,1)
+			_pose_car(car,pa.lerp(pb,u),(pb-pa).normalized())
+			if float(access.progress)>=float(access.length):
+				if access.leaving:
+					if car.has("arrival"):car.trip.progress=1.0
+					if car.has("commute"):commuters_finished+=1
+					car.parked=0.0;car.velocity=0.0
+				car.erase("access")
+			continue
+		var turn:Dictionary=car.turn
+		if not turn.is_empty():
+			car.velocity=move_toward(float(car.velocity),minf(float(edge.speed),float(turn.get("speed",8.0))),delta*4.0)
+			turn.progress=minf(float(turn.length),float(turn.progress)+float(car.velocity)*delta)
+			var j:=1
+			while j<turn.lengths.size()-1 and float(turn.lengths[j])<float(turn.progress):j+=1
+			var a:Vector2=turn.points[j-1];var b:Vector2=turn.points[j]
+			var t:=clampf((float(turn.progress)-float(turn.lengths[j-1]))/maxf(0.001,float(turn.lengths[j])-float(turn.lengths[j-1])),0,1)
+			_pose_car(car,a.lerp(b,t),(b-a).normalized())
+			if float(turn.progress)>=float(turn.length):
+				car.edge=turn.next;car.distance=turn.entry;car.route_pos=int(car.route_pos)+1;car.turn={};_release_junction(car);_travel_progress(car)
+			continue
+		var route:Array=car.route
+		var last_leg:bool=not route.is_empty() and int(car.route_pos)>=route.size()-1
+		var destination:float=float(car.get("destination",edge.length)) if last_leg else float(edge.length)
+		var next:=-1
+		if not last_leg:
+			if not route.is_empty():next=int(route[int(car.route_pos)+1])
 			else:
-				car.route_pos=(int(car.route_pos)+1)%car.route.size()
-				next=int(car.route[car.route_pos])
+				if not car.has("next"):car.next=_local_next(int(car.edge))
+				next=int(car.next)
+		var node:=int(edge.b);var dir:=_direction(int(car.edge))
+		var trim_in:=0.0;var trim_out:=0.0
+		var signalized:bool=network.signals.has(node)
+		var junction:bool=network.approaches.get(node,[]).size()>=3
+		if next>=0:
+			var trim:=float(network.signals[node].setback)+2.5 if signalized else (4.0 if junction or dir.dot(_direction(next))<0.97 else 0.8)
+			trim_in=minf(trim,float(edge.length)*0.45);trim_out=minf(trim,float(network.edges[next].length)*0.45)
+			if int(car.route_pos)+1==route.size()-1 and car.has("destination"):trim_out=minf(trim_out,float(car.destination))
+		if next>=0:trim_in=minf(trim_in,maxf(0.0,float(edge.length)-float(car.distance)))
+		var end:=destination-trim_in if next>=0 else destination
+		var limit:=end;var speed:=float(edge.speed)
+		if next>=0 and not junction and not _lane_clear(next,trim_out):limit=minf(limit,maxf(float(car.distance),end-1.0))
+		if next>=0 and (signalized or junction):
+			var stop:=maxf(0.0,float(edge.length)-maxf(trim_in+1.5,network.stop_distance(node)))
+			var owner:int=junction_owner.get(node,-1)
+			var can_enter:bool=(not signalized or network.green(node,dir,traffic_clock)) and (owner==-1 or owner==car.body.get_instance_id()) and not people.crossing_busy(node) and _lane_clear(next,trim_out)
+			if int(car.reserved)!=node:
+				if not can_enter:limit=minf(limit,maxf(float(car.distance),stop))
+				elif float(car.distance)>=stop-0.8:
+					junction_owner[node]=car.body.get_instance_id();car.reserved=node
+			if int(car.reserved)!=node and float(car.distance)<stop:limit=minf(limit,stop)
+		for other in cars:
+			if other==car or other.has("parked") or int(other.edge)!=int(car.edge):continue
+			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane):continue
+			var gap:=float(other.distance)-float(car.distance)
+			if gap>0:limit=minf(limit,maxf(float(car.distance),float(other.distance)-6.5))
+		if next>=0 and (junction or dir.dot(_direction(next))<0.97) and end-float(car.distance)<18.0:speed=minf(speed,8.0)
+		# Braking distance, not a sudden freeze when the light changes.
+		if limit<end-0.01:speed=minf(speed,sqrt(maxf(0.0,2.0*4.5*(limit-float(car.distance)))))
+		car.velocity=move_toward(float(car.velocity),speed,delta*(3.2 if speed>float(car.velocity) else 6.0))
+		car.distance=minf(limit,float(car.distance)+float(car.velocity)*delta)
+		_position_car(car);_travel_progress(car)
+		if float(car.distance)>=end-0.01:
 			if next>=0:
-				car.edge=next;car.distance=extra
-			else:car.distance=maxf(0.0,float(edge.length)-0.2)
-		_position_car(car)
+				car.turn=_make_turn(car,next,trim_in,trim_out);car.erase("next")
+			elif car.has("commute") or car.has("arrival"):
+				car.access=_access_path(car,true);car.velocity=2.5;_release_junction(car)
+			elif not car.local:_retire_car(i)
+			else:car.velocity=0.0
 
 func _sync_commuters()->void:
 	# Sample a bounded number of actual workers, never invent trips in an empty city.
@@ -1245,12 +1405,15 @@ func _sync_commuters()->void:
 		var a:Dictionary=sample.work if evening else sample.home
 		var b:Dictionary=sample.home if evening else sample.work
 		var route:=network.commute_route(int(a.road),Vector2(a.x,a.z),int(b.road),Vector2(b.x,b.z))
+		if route.is_empty():commute_seen[id]=true;continue
+		if not _lane_clear(int(route.route[0]),float(route.start)):continue
 		commute_seen[id]=true
-		if route.is_empty():continue
-		if float(route.length)<12.0:
+		if float(route.length)<35.0:
 			commuters_walked+=1;continue
 		_new_car(int(route.route[0]),float(route.start),route.route,0,true)
 		cars[-1]["commute"]=id;cars[-1]["destination"]=route.end
+		cars[-1].access=_access_path(cars[-1],false)
+		var path:Array=cars[-1].access.points;_pose_car(cars[-1],path[0],(path[1]-path[0]).normalized())
 		commuters_started+=1
 
 func _tick_utilities()->void:
@@ -1307,7 +1470,7 @@ func _process(delta:float)->void:
 	population_clock+=elapsed
 	if population_clock>=0.8:
 		var seconds:=population_clock;population_clock=0.0
-		demography.tick(seconds,development.plots)
+		demography.tick(seconds,development.plots,false)
 		if demography.arrivals_changed:commute_rebuild=true
 		_sync_local_traffic()
 		_sync_commuters()
@@ -1326,14 +1489,14 @@ func _process(delta:float)->void:
 			rotor.node.basis=rotor.rest*Basis(Vector3.UP,float(rotor.angle))
 	effluent_time+=minf(delta,0.1)*time_speed
 	for mat in effluent_materials:mat.set_shader_parameter("flow_time",effluent_time)
-	if is_instance_valid(people):people.draw_frame(minf(delta,0.15)*time_speed,city_camera,demography,network,terrain,population_clock)
+	if is_instance_valid(people):people.draw_frame(minf(delta,0.15)*time_speed,city_camera,demography,network,terrain,population_clock,traffic_clock,junction_owner)
 	if network.edges.is_empty():return
 	for step in range(time_speed):
 		traffic_clock+=minf(delta,0.1)
 		_advance_traffic(minf(delta,0.1))
 	for head in signal_heads:
-		var green:bool=network.green(head.node,head.dir,traffic_clock)
-		head.green.visible=green;head.red.visible=not green
+		var state:int=network.signal_state(head.node,head.dir,traffic_clock)
+		head.green.visible=state==2;head.amber.visible=state==1;head.red.visible=state==0
 	traffic_render_clock+=delta
 	if traffic_render_clock>=0.033:traffic_render_clock=0.0;_redraw_traffic_batch()
 
@@ -1520,7 +1683,7 @@ func _manual_window(index:int,node:MeshInstance3D)->void:
 func update_night_lighting(night:float)->void:
 	night_amount=clampf(night,0,1)
 	zone_models.update_windows(demography,night_amount)
-	manual_window_glow.emission_energy_multiplier=night_amount*1.65
+	manual_window_glow.emission_energy_multiplier=night_amount*3.0
 	manual_window_glow.albedo_color=Color("#4b6c79").lerp(Color("#ffce82"),night_amount)
 	manual_lit_windows=0
 	for index in manual_windows:
@@ -1607,15 +1770,27 @@ func _refresh_utility_overlays()->void:
 	update_night_lighting(night_amount)
 
 func _rebuild()->void:
-	for parent in [visual,pipe_visual,info_visual,traffic_visual,pollution_visual]:
+	var roads_changed:bool=road_signature!=hash(roads)
+	var parents:Array=[visual,pipe_visual,info_visual,pollution_visual]
+	var preserve:Array=[]
+	if roads_changed:
+		if road_signature!=-1:
+			for car in cars:
+				if not car.local:
+					var pos:Vector3=car.body.position;var dir:=_direction(int(car.edge))
+					preserve.append({"point":Vector2(pos.x,pos.z),"dir":dir,"color":car.color,"lane":car.lane,"velocity":car.velocity})
+		parents.append(traffic_visual);cars.clear();junction_owner.clear();people.agents.clear();local_traffic_size=0
+	road_signature=hash(roads)
+	for parent in parents:
 		for node in parent.get_children():
 			parent.remove_child(node);node.queue_free()
-	_find_junctions()
-	network.rebuild(roads,junctions)
+	if roads_changed:
+		_find_junctions()
+		network.rebuild(roads,junctions)
 	commute_rebuild=true
 	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
 	_calculate_water()
-	signal_heads.clear();cars.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear();local_traffic_size=0
+	signal_heads.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear()
 	for road in roads:_road_draw(road)
 	city_lights.rebuild(self)
 	for j in junctions:
@@ -1633,6 +1808,6 @@ func _rebuild()->void:
 	var all_buildings:=buildings.duplicate()
 	for z in zones.values():all_buildings.append({"x":z.x,"z":z.z,"radius":float(z.size)*0.5})
 	terrain.clear_construction(roads,all_buildings)
-	_spawn_traffic()
+	if roads_changed:_spawn_traffic(preserve)
 	_update_committed_grid()
 	changed.emit()

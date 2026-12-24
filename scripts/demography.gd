@@ -1,7 +1,7 @@
 extends RefCounted
 ## Persistent households, age and employment. Visual characters are a bounded nearby sample.
 const MAX_RESIDENTS:=16000
-const MAX_ARRIVALS:=8
+const MAX_ARRIVALS:=10
 const DAY_SECONDS:=240.0
 var rng:=RandomNumberGenerator.new()
 var households:Dictionary={}
@@ -88,7 +88,7 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		else:occupied[h.home]=occupied_now
 	for i in range(pending.size()-1,-1,-1):
 		var trip:Dictionary=pending[i]
-		if not homes.has(trip.home) or not homes[trip.home].eligible or int(occupied.get(trip.home,0))+trip.members.size()>int(homes[trip.home].capacity):
+		if not homes.has(trip.home) or homes[trip.home].route.size()<2 or int(occupied.get(trip.home,0))+trip.members.size()>int(homes[trip.home].capacity):
 			pending.remove_at(i);continue
 		occupied[trip.home]=int(occupied.get(trip.home,0))+trip.members.size()
 		trip.route=homes[trip.home].route
@@ -203,15 +203,16 @@ func _day_tick()->void:
 			moved_out+=h.members.size();households.erase(id)
 	_assign_jobs()
 
-func tick(seconds:float,active_plots:Dictionary)->void:
+func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void:
 	arrivals_changed=false
 	hour+=seconds*24.0/DAY_SECONDS
 	while hour>=24.0:
 		hour-=24.0;day+=1;_day_tick()
 	for i in range(pending.size()-1,-1,-1):
 		var t:Dictionary=pending[i]
-		t.progress=minf(1.0,float(t.progress)+seconds/maxf(12.0,float(t.duration)))
+		if advance_pending:t.progress=minf(1.0,float(t.progress)+seconds/maxf(12.0,float(t.duration)))
 		if float(t.progress)>=1:
+			if homes.has(t.home) and not homes[t.home].eligible:continue
 			if homes.has(t.home) and homes[t.home].eligible and total+t.members.size()<=MAX_RESIDENTS:
 				serial+=1
 				households[str(serial)]={"home":t.home,"members":t.members};moved_in+=t.members.size()
@@ -219,12 +220,14 @@ func tick(seconds:float,active_plots:Dictionary)->void:
 	if arrivals_changed:_assign_jobs()
 	_stats(active_plots)
 	tick_clock+=seconds
-	if tick_clock>=3.0 and pending.size()<MAX_ARRIVALS and total<MAX_RESIDENTS:
+	if tick_clock>=2.2 and pending.size()<MAX_ARRIVALS and total<MAX_RESIDENTS:
 		tick_clock=0.0
 		var best:=""
+		var score:=-INF
 		for id in homes:
 			if homes[id].eligible and int(vacancy.get(id,0))>0:
-				best=id;break
+				var rank:=float(vacancy[id])/maxf(1.0,float(homes[id].capacity))*100.0-float(homes[id].route.size())*0.15
+				if rank>score:best=id;score=rank
 		if not best.is_empty():
 			var h:Dictionary=homes[best]
 			var route:Array=h.route

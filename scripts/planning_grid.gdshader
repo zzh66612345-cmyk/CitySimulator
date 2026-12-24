@@ -21,8 +21,9 @@ void fragment() {
 	float large = noise2(p*0.035);
 	float medium = noise2(p*0.26) * (1.0-smoothstep(2.0,7.0,pixel));
 	float fine = noise2(p*1.3) * (1.0-smoothstep(0.35,1.6,pixel));
+	float grain=(noise2(p*6.7)-0.5)*(1.0-smoothstep(0.06,0.36,pixel));
 	vec3 base = COLOR.rgb;
-	base *= 0.91 + large*0.18 + medium*0.10 + fine*0.075;
+	base *= 0.91 + large*0.18 + medium*0.10 + fine*0.12 + grain*0.18;
 	float dry = smoothstep(0.64,0.91,large) * smoothstep(10.0,18.0,world_pos.y);
 	base = mix(base, base*vec3(1.14,1.04,0.86),dry*0.40);
 	ALBEDO = base;

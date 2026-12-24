@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 35
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.9.1'
-      GAME_VERSION_CODE: '11'
+      GAME_VERSION: '0.9.2'
+      GAME_VERSION_CODE: '12'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -109,7 +109,7 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          apk="build/城市模拟器(V0.9.1).apk"
+          apk="build/城市模拟器(V0.9.2).apk"
           if [[ -n "$RELEASE_KEYSTORE_BASE64" && -n "$RELEASE_KEY_ALIAS" && -n "$RELEASE_KEY_PASSWORD" ]]; then
             umask 077
             echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
@@ -128,7 +128,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.9.1-APK
+          name: CitySimulator-V0.9.2-APK
           path: |
             build/*.apk
             build/SHA256SUMS.txt
@@ -154,7 +154,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.9.1-APK
+          name: CitySimulator-V0.9.2-APK
           path: release
       - name: Publish test release
         env:
@@ -162,6 +162,6 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-            tag="v0.9.1-test-${GITHUB_RUN_NUMBER}"
+            tag="v0.9.2-test-${GITHUB_RUN_NUMBER}"
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9.1) 测试版" --notes "Multi-cell parcels, progressive construction and touch navigation; in-game PCK updater. First install requires APK. Later compatible updates are downloaded inside the game. Device verification required." release/*
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9.2) 测试版" --notes "Multi-cell parcels, progressive construction and touch navigation; in-game PCK updater. First install requires APK. Later compatible updates are downloaded inside the game. Device verification required." release/*

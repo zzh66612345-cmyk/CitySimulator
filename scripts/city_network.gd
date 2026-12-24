@@ -11,6 +11,7 @@ var parents:Array[int]=[]
 var road_paths:Array=[]
 var roads:Array=[]
 var signals:Dictionary={}
+var crosswalks:Array=[]
 var road_edges:Dictionary={}
 var directed_component:Dictionary={}
 
@@ -38,13 +39,13 @@ func _arm(node:int,road:int,other:int)->void:
 func _edge(a:int,b:int,road:int)->void:
 	if a==b:return
 	var id:=edges.size()
-	edges.append({"a":a,"b":b,"road":road,"length":nodes[a].distance_to(nodes[b]),"speed":22.0 if str(roads[road].kind).begins_with("highway") else 10.0})
+	edges.append({"a":a,"b":b,"road":road,"length":nodes[a].distance_to(nodes[b]),"speed":30.0 if str(roads[road].kind).begins_with("highway") else 11.0})
 	outgoing[a].append(id)
 	if not road_edges.has(road):road_edges[road]=[]
 	road_edges[road].append(id)
 
 func rebuild(input:Array,junctions:Array)->void:
-	nodes.clear();node_keys.clear();edges.clear();outgoing.clear();approaches.clear();signals.clear();road_paths.clear();parents.clear();road_components.clear();road_edges.clear();directed_component.clear()
+	nodes.clear();node_keys.clear();edges.clear();outgoing.clear();approaches.clear();signals.clear();crosswalks.clear();road_paths.clear();parents.clear();road_components.clear();road_edges.clear();directed_component.clear()
 	roads=input
 	var junction_nodes:Dictionary={}
 	for j in junctions:
@@ -83,7 +84,14 @@ func rebuild(input:Array,junctions:Array)->void:
 		for arm in arms:
 			if not arm.highway:urban+=1
 		if urban>=3 and urban==arms.size():
-			signals[id]={"axis":arms[0].dir,"arms":arms}
+			var widest:=0.0
+			for arm in arms:widest=maxf(widest,float(arm.width))
+			signals[id]={"axis":arms[0].dir,"arms":arms,"setback":widest*0.53+3.0}
+			for arm in arms:
+				var dir:Vector2=arm.dir;var normal:=Vector2(-dir.y,dir.x)
+				var center:Vector2=nodes[id]+dir*float(signals[id].setback)
+				var shoulder:=float(arm.width)*0.5-0.8
+				crosswalks.append({"node":id,"road":arm.road,"dir":dir,"center":center,"a":center-normal*shoulder,"b":center+normal*shoulder,"width":arm.width})
 	_external_routes()
 	_directed_components()
 
@@ -99,12 +107,28 @@ func nearest(p:Vector2,max_distance:float,urban_only:bool=false)->int:
 func component(road:int)->int:
 	return road_components[road] if road>=0 and road<road_components.size() else -1
 
-func green(node:int,direction:Vector2,clock:float)->bool:
-	if not signals.has(node):return true
+# All-red clearance plus a protected pedestrian phase.
+func signal_state(node:int,direction:Vector2,clock:float)->int:
+	if not signals.has(node):return 2
 	var axis:Vector2=signals[node].axis
 	var primary:=absf(axis.dot(direction))>0.707
-	var phase:=fposmod(clock,16.0)
-	return (phase<7.0 and primary) or (phase>=8.0 and phase<15.0 and not primary)
+	var phase:=fposmod(clock,38.0)
+	if primary:
+		if phase<9.0:return 2
+		if phase<11.0:return 1
+	else:
+		if phase>=13.0 and phase<22.0:return 2
+		if phase>=22.0 and phase<24.0:return 1
+	return 0
+
+func green(node:int,direction:Vector2,clock:float)->bool:
+	return signal_state(node,direction,clock)==2
+
+func pedestrian_green(node:int,clock:float)->bool:
+	return signals.has(node) and fposmod(clock,38.0)>=26.0 and fposmod(clock,38.0)<32.0
+
+func stop_distance(node:int)->float:
+	return float(signals.get(node,{}).get("setback",0.0))+4.2 if signals.has(node) else 0.0
 
 func next_edge(edge:int,rng:RandomNumberGenerator)->int:
 	var used:Dictionary=edges[edge]
@@ -151,25 +175,35 @@ func _external_routes()->void:
 			if exit_reachable.has(e.a):continue
 			exit_reachable[e.a]=true;queue.append(e.a)
 
-func arrival_route(road:int,p:Vector2)->Array[Vector2]:
-	var result:Array[Vector2]=[]
-	if road<0 or road>=roads.size() or gateways.is_empty():return result
+func arrival_plan(road:int,p:Vector2)->Dictionary:
+	if road<0 or road>=roads.size() or gateways.is_empty():return {}
 	var chosen:=-1;var target:=Vector2.ZERO;var cost:=INF
-	for i in range(edges.size()):
+	for i in road_edges.get(road,[]):
 		var e:Dictionary=edges[i]
-		if e.road!=road or not entry_parent.has(e.a) or not exit_reachable.has(e.b):continue
+		if not entry_parent.has(e.a) or not exit_reachable.has(e.b):continue
 		var q:=Geometry2D.get_closest_point_to_segment(p,nodes[e.a],nodes[e.b])
 		var score:=q.distance_to(p)*20.0+float(entry_distance[e.a])+nodes[e.a].distance_to(q)
 		if score<cost:chosen=i;target=q;cost=score
-	if chosen<0:return result
+	if chosen<0:return {}
+	var route:Array=[chosen]
 	var node:int=edges[chosen].a
-	result.append(target)
-	if target.distance_to(nodes[node])>0.05:result.append(nodes[node])
 	var guard:=nodes.size()+1
 	while int(entry_parent.get(node,-1))>=0 and guard>0:
-		var e:Dictionary=edges[entry_parent[node]]
-		node=e.a;result.append(nodes[node]);guard-=1
-	result.reverse()
+		var id:int=entry_parent[node]
+		route.push_front(id);node=edges[id].a;guard-=1
+	var end:=nodes[edges[chosen].a].distance_to(target)
+	var length:=end
+	for i in range(route.size()-1):length+=float(edges[route[i]].length)
+	return {"route":route,"start":0.0,"end":end,"length":length}
+
+func arrival_route(road:int,p:Vector2)->Array[Vector2]:
+	var result:Array[Vector2]=[]
+	var plan:=arrival_plan(road,p)
+	if plan.is_empty():return result
+	for id in plan.route:result.append(nodes[edges[id].a])
+	var last:Dictionary=edges[plan.route[-1]]
+	var point:=nodes[last.a].lerp(nodes[last.b],clampf(float(plan.end)/maxf(0.01,float(last.length)),0,1))
+	if result.is_empty() or result[-1].distance_to(point)>0.05:result.append(point)
 	return result
 
 func route_length(points:Array)->float:
