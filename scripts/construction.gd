@@ -4,13 +4,25 @@ signal changed
 const ROAD_GEOMETRY=preload("res://scripts/road_geometry.gd")
 const GRID_SIZE:=10.0
 const LOTS=preload("res://scripts/road_lots.gd")
+const NETWORK=preload("res://scripts/city_network.gd")
+const UTILITIES=preload("res://scripts/utility_network.gd")
+const ZONE_MODELS=preload("res://scripts/zone_models.gd")
+const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"zone_erase":Color("#d8c8aa")}
 const START_FUNDS:=250000
-const ROAD_TYPES:={"road_small":{"width":12.0,"price":8},"road_wide":{"width":23.0,"price":15}}
+const ROAD_TYPES:={
+	"road_one":{"width":8.0,"price":6,"lanes":1,"highway":false,"oneway":true},
+	"road_small":{"width":12.0,"price":8,"lanes":2,"highway":false,"oneway":false},
+	"road_wide":{"width":23.0,"price":15,"lanes":4,"highway":false,"oneway":false},
+	"highway_2":{"width":17.0,"price":18,"lanes":2,"highway":true,"oneway":false},
+	"highway_4":{"width":27.0,"price":28,"lanes":4,"highway":true,"oneway":false}
+}
 const BUILD_TYPES:={
 	"house":{"radius":11.0,"cost":900,"demand":10,"population":12},
 	"shop":{"radius":15.0,"cost":1500,"demand":15,"population":0},
 	"factory":{"radius":20.0,"cost":2700,"demand":25,"population":0},
 	"pump":{"radius":13.0,"cost":3500,"demand":0,"population":0},
+	"sewage":{"radius":17.0,"cost":4800,"demand":0,"population":0},
+	"power":{"radius":18.0,"cost":6000,"demand":0,"population":0},
 }
 var terrain:Node3D
 var funds:=START_FUNDS
@@ -52,13 +64,38 @@ var draft_angle_name:="方位角"
 var draft_reference:=Vector2.UP
 var lot_material:=ShaderMaterial.new()
 var preview_lot_material:=ShaderMaterial.new()
+var network:=NETWORK.new()
+var utilities:=UTILITIES.new()
+var zone_models:=ZONE_MODELS.new()
+var zones:Dictionary={}
+var zone_cells:Array=[]
+var zone_pending:Dictionary={}
+var zone_mode:="brush"
+var zone_active:=false
+var zone_last:Variant=null
+var selection_builder:=LOTS.new()
+var zone_visual:Node3D
+var traffic_visual:Node3D
+var signal_heads:Array=[]
+var cars:Array=[]
+var traffic_clock:=0.0
+var traffic_rng:=RandomNumberGenerator.new()
+var sewage_used:=0
+var sewage_capacity:=0
+var electricity_used:=0
+var electricity_capacity:=0
 
 func _ready()->void:
 	visual=Node3D.new();add_child(visual)
 	pipe_visual=Node3D.new();add_child(pipe_visual)
 	info_visual=Node3D.new();add_child(info_visual)
 	draft_visual=Node3D.new();add_child(draft_visual)
+	zone_visual=Node3D.new();add_child(zone_visual)
+	traffic_visual=Node3D.new();add_child(traffic_visual)
+	zone_models.terrain=terrain
+	traffic_rng.seed=51296
 	lot_builder.terrain=terrain
+	selection_builder.terrain=terrain
 	lot_material.shader=preload("res://scripts/lot_grid.gdshader")
 	preview_lot_material.shader=lot_material.shader
 	preview_lot_material.set_shader_parameter("line_color",Color(0.68,0.95,0.89,0.78))
@@ -103,18 +140,24 @@ func _snap(p:Vector2,water:bool)->Vector2:
 
 func select_tool(id:String)->void:
 	tool=id
+	zone_pending.clear();zone_active=false;zone_last=null
+	zone_visual.visible=not is_zone_tool()
 	clear_draft(false)
 	_update_committed_grid()
 	anchor=null
 	_remove_marker()
-	show_water=id in ["pipe","pump"]
+	show_water=id in ["pipe","pump","sewage","power","utility_view"]
 	pipe_visual.visible=show_water
 	info_visual.visible=show_water
 	match id:
-		"road_small","road_wide":status="拖动规划道路，确认后建设"
+		"road_one","road_small","road_wide","highway_2","highway_4":status="拖动规划道路，确认后建设"
 		"pipe":status="点击管线起点，再点击终点"
 		"pump":status="在河岸陆地点击放置取水站"
 		"house","shop","factory":status="点击道路旁的空地放置建筑"
+		"res_low","res_high","com_low","com_high","zone_erase":status="点击或拖动选择道路地块" if zone_mode=="brush" else "点击一个地块涂满同侧连通区域"
+		"sewage":status="在道路旁放置污水处理站"
+		"power":status="在道路旁放置发电站"
+		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 灰色未连接"
 		_:status="单指拖动 · 双指缩放与旋转"
 	changed.emit()
 
@@ -123,13 +166,24 @@ func cancel()->void:
 
 func tap(p:Vector2)->void:
 	if tool=="browse":
+		for id in zones:
+			var z:Dictionary=zones[id]
+			if p.distance_to(Vector2(z.x,z.z))<float(z.size)*0.65:
+				var service:Array=utilities.zone_service.get(id,[false,false,false])
+				var label:String={"res_low":"低密度住宅","res_high":"高密度住宅","com_low":"低密度商业","com_high":"高密度商业"}.get(z.kind,"分区")
+				_set_status("%s · 水%s 污水%s 电%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]);return
 		for b in buildings:
 			if _point(b).distance_to(p)<=float(b.radius)+8:
 				var idx:=buildings.find(b)
-				status=("%s · %s"%[_building_name(b.kind),"供水正常" if supplied[idx] else "未接通供水"]) if b.kind!="pump" else "取水站 · 供水容量 180"
+				var service:Array=utilities.manual_service[idx]
+				status="%s · 水%s 污水%s 电%s"%[_building_name(b.kind),"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]
+				if UTILITIES.SOURCE_CAP.has(b.kind):status=_building_name(b.kind)+" · 道路连接设施"
 				changed.emit()
 				return
 		return
+	if is_zone_tool():
+		zone_pointer_down(p);zone_pointer_up(p);return
+	if tool=="utility_view":return
 	if is_road_tool():
 		road_pointer_down(p)
 		road_pointer_up(p)
@@ -172,10 +226,97 @@ func _mark(p:Vector2)->void:
 	add_child(marker)
 
 func _building_name(kind:String)->String:
-	return {"house":"住宅","shop":"商业","factory":"工业","pump":"取水站"}.get(kind,"建筑")
+	return {"house":"住宅","shop":"商业","factory":"工业","pump":"取水站","sewage":"污水站","power":"发电站"}.get(kind,"建筑")
 
 func is_road_tool()->bool:
 	return ROAD_TYPES.has(tool)
+
+func is_zone_tool()->bool:
+	return ZONE_TYPES.has(tool)
+
+func set_zone_mode(mode:String)->void:
+	zone_pending.clear();zone_active=false;zone_mode=mode
+	_set_status("点击或拖动选择单个地块" if mode=="brush" else "点击涂满同侧连通地块")
+
+func _zone_at(p:Vector2)->Dictionary:
+	var best:Dictionary={}
+	var distance:=INF
+	for cell in zone_cells:
+		var center:Vector2=cell.center
+		var d:=p.distance_to(center)
+		if d<distance and d<float(cell.size)*0.83 and Geometry2D.is_point_in_polygon(p,PackedVector2Array(cell.corners)):
+			best=cell;distance=d
+	return best
+
+func zone_pointer_down(p:Vector2)->void:
+	if not is_zone_tool():return
+	zone_pending.clear();zone_active=true;zone_last=null
+	zone_pointer_move(p)
+
+func zone_pointer_move(p:Vector2)->void:
+	if not zone_active:return
+	var before:=zone_pending.size()
+	if zone_mode=="brush" and zone_last!=null:
+		var from:Vector2=zone_last
+		var n:=mini(80,maxi(1,ceili(from.distance_to(p)/4.0)))
+		for i in range(1,n+1):_collect_zone(from.lerp(p,float(i)/n))
+	else:_collect_zone(p)
+	zone_last=p
+	if zone_pending.size()!=before:
+		selection_builder.begin()
+		var color:Color=ZONE_TYPES[tool]
+		for c in zone_pending.values():
+			var q:Array=c.corners
+			selection_builder._cell(q[0],q[1],q[2],q[3],c.center,color)
+		draft_grid.mesh=selection_builder.mesh();draft_grid.visible=true
+		_set_status("已选择 %d 格，松手完成"%zone_pending.size())
+
+func _collect_zone(p:Vector2)->void:
+	var cell:=_zone_at(p)
+	if cell.is_empty():return
+	if zone_pending.has(cell.id):return
+	if zone_mode=="fill":
+		if not zone_pending.is_empty():return
+		# Flood only the selected road-side connected block, stopping at missing cells.
+		var neighbours:Dictionary={}
+		for c in zone_cells:
+			if c.road==cell.road and c.side==cell.side:neighbours[Vector2i(c.station,c.row)]=c
+		var queue:Array[Vector2i]=[Vector2i(cell.station,cell.row)]
+		var visited:Dictionary={}
+		var head:=0
+		while head<queue.size():
+			var k:=queue[head];head+=1
+			if visited.has(k) or not neighbours.has(k):continue
+			visited[k]=true
+			var item:Dictionary=neighbours[k]
+			zone_pending[item.id]=item
+			for offset in [Vector2i.LEFT,Vector2i.RIGHT,Vector2i.UP,Vector2i.DOWN]:queue.append(k+offset)
+	else:zone_pending[cell.id]=cell
+
+func zone_pointer_up(p:Vector2)->void:
+	if not zone_active:return
+	zone_pointer_move(p)
+	zone_active=false;zone_last=null
+	draft_grid.mesh=null;draft_grid.visible=false
+	if zone_pending.is_empty():return
+	var old:Dictionary={}
+	for id in zone_pending:
+		var c:Dictionary=zone_pending[id]
+		if tool=="zone_erase":
+			if zones.has(id):old[id]=zones[id].duplicate(true);zones.erase(id)
+		else:
+			if zones.has(id) and zones[id].kind==tool:continue
+			old[id]=zones[id].duplicate(true) if zones.has(id) else null
+			zones[id]={"kind":tool,"x":c.center.x,"z":c.center.y,"size":c.size,"rotation":c.rotation,"road":c.road}
+	zone_pending.clear()
+	if old.is_empty():return
+	history.append({"kind":"zone","old":old})
+	_rebuild()
+	_set_status("已调整 %d 个地块"%old.size())
+
+func zone_abort()->void:
+	zone_pending.clear();zone_active=false;zone_last=null
+	draft_grid.mesh=null;draft_grid.visible=false
 
 func set_road_mode(mode:String)->void:
 	road_mode=mode
@@ -251,6 +392,7 @@ func _update_draft()->void:
 		_draft_dot(a,Color("#f2f8df"))
 		_draft_dot(b,color)
 		_draw_angle_guide(draft_path)
+		_draw_distance_guides(draft_path)
 		if road_mode=="curve":
 			_draft_dot(draft_path[draft_path.size()/2],Color("#f2d181"))
 	_update_draft_grid()
@@ -306,13 +448,16 @@ func _measure_angle(path:Array[Vector2])->void:
 
 func _update_committed_grid()->void:
 	if not is_instance_valid(committed_grid):return
-	committed_grid.visible=is_road_tool()
-	if not is_road_tool():
-		committed_grid.mesh=null;committed_lot_count=0;return
+	committed_grid.visible=is_road_tool() or is_zone_tool()
+	if not committed_grid.visible:
+		zone_cells.clear();committed_grid.mesh=null;committed_lot_count=0;return
 	lot_builder.prepare(roads)
+	lot_builder.zone_colors.clear()
+	for id in zones:lot_builder.zone_colors[id]=ZONE_TYPES.get(zones[id].kind,Color.WHITE)
 	lot_builder.begin()
 	for i in range(roads.size()):
-		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings)
+		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings,str(roads[i].kind))
+	zone_cells=lot_builder.cells.duplicate(true)
 	committed_lot_count=lot_builder.cell_count
 	committed_grid.mesh=lot_builder.mesh()
 
@@ -323,9 +468,31 @@ func _update_draft_grid()->void:
 	lot_builder.begin()
 	# Avoid building thousands of cells for an out-of-limit red draft.
 	if float(draft_result.get("length",0))<=1800:
-		lot_builder.add_path(draft_path,float(ROAD_TYPES[tool].width),-1,buildings)
+		lot_builder.add_path(draft_path,float(ROAD_TYPES[tool].width),-1,buildings,tool)
 	draft_lot_count=lot_builder.cell_count
 	draft_grid.mesh=lot_builder.mesh()
+
+func _draw_distance_guides(path:Array[Vector2])->void:
+	var travelled:=0.0;var next:=50.0
+	for i in range(path.size()-1):
+		var a:=path[i];var b:=path[i+1];var length:=a.distance_to(b)
+		while next<travelled+length-5:
+			var p:=a.lerp(b,(next-travelled)/length)
+			var direction:Vector2=(b-a).normalized();var normal:=Vector2(-direction.y,direction.x)
+			var half:float=ROAD_TYPES[tool].width*0.5+2.5
+			_path_band(draft_visual,[p-normal*half,p+normal*half],0.40,Color("#e4f2cb"),0,1.25,false,false,true)
+			next+=50.0
+		travelled+=length
+	# Alignment guide to an existing nearby endpoint in a common world axis.
+	var end:Vector2=path[-1]
+	var best:=INF;var target:Variant=null
+	for r in roads:
+		for q in [ROAD_GEOMETRY.points(r)[0],ROAD_GEOMETRY.points(r)[-1]]:
+			var d:float=end.distance_to(q)
+			if d>10 and d<350 and d<best and (absf(end.x-q.x)<4 or absf(end.y-q.y)<4):
+				best=d;target=q
+	if target is Vector2:
+		_path_band(draft_visual,ROAD_GEOMETRY.densify([end,target]),0.42,Color("#d9eac4"),0,1.1,false,false,true,true)
 
 func _draw_angle_guide(path:Array[Vector2])->void:
 	if float(draft_result.get("length",0))<35:return
@@ -372,6 +539,9 @@ func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
 	for building in buildings:
 		if ROAD_GEOMETRY.distance(_point(building),path)<float(building.radius)+width*0.5+2:
 			result.reason="道路与现有建筑重叠";return result
+	for z in zones.values():
+		if ROAD_GEOMETRY.distance(Vector2(z.x,z.z),path)<float(z.size)*0.45+width*0.5:
+			result.reason="道路与已规划地块重叠，请先清除分区";return result
 	for road in roads:
 		var existing:=ROAD_GEOMETRY.points(road)
 		var same_end:bool=(existing[0].distance_to(path[0])<3 and existing[-1].distance_to(path[-1])<3) or (existing[-1].distance_to(path[0])<3 and existing[0].distance_to(path[-1])<3)
@@ -402,7 +572,7 @@ func place_road_path(path:Array[Vector2],kind:String)->bool:
 		_set_status(result.reason);return false
 	var encoded:Array=[]
 	for p in path:encoded.append(_ary(p))
-	roads.append({"a":_ary(path[0]),"b":_ary(path[-1]),"path":encoded,"width":ROAD_TYPES[kind].width,"kind":kind,"bridge":result.bridge,"cost":result.cost})
+	roads.append({"a":_ary(path[0]),"b":_ary(path[-1]),"path":encoded,"width":ROAD_TYPES[kind].width,"kind":kind,"bridge":result.bridge,"cost":result.cost,"oneway":ROAD_TYPES[kind].oneway,"highway":ROAD_TYPES[kind].highway,"utilities":true})
 	funds-=int(result.cost);history.append("road")
 	_rebuild()
 	_set_status("已建设 %d 米%s  −%d"%[roundi(float(result.length)),"桥梁" if result.bridge else "道路",int(result.cost)])
@@ -435,12 +605,15 @@ func place_building(p:Vector2,kind:String)->bool:
 	for building in buildings:
 		if p.distance_to(_point(building))<radius+float(building.radius)+3:
 			_set_status("与现有建筑重叠");return false
+	for z in zones.values():
+		if p.distance_to(Vector2(z.x,z.z))<radius+float(z.size)*0.5:
+			_set_status("与规划建筑重叠");return false
 	var near_road:=false
 	for road in roads:
 		var distance:=ROAD_GEOMETRY.distance(p,ROAD_GEOMETRY.points(road))
 		if distance<radius+float(road.width)*0.5+2:
 			_set_status("建筑不能覆盖道路");return false
-		if distance<radius+float(road.width)*0.5+55:
+		if distance<radius+float(road.width)*0.5+55 and not str(road.kind).begins_with("highway"):
 			near_road=true
 	if kind=="pump":
 		var shore:float=absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y)
@@ -463,7 +636,13 @@ func undo()->void:
 		clear_draft();return
 	if history.is_empty():
 		_set_status("没有可撤销的建设");return
-	var kind:String=history.pop_back()
+	var action=history.pop_back()
+	if action is Dictionary and action.get("kind","")=="zone":
+		for id in action.old:
+			if action.old[id]==null:zones.erase(id)
+			else:zones[id]=action.old[id]
+		_rebuild();_set_status("已撤销分区");return
+	var kind:String=str(action)
 	var target:Array=roads if kind=="road" else (pipes if kind=="pipe" else buildings)
 	if not target.is_empty():
 		var data:Dictionary=target.pop_back()
@@ -473,7 +652,7 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate()}
+	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true)}
 
 func restore(data:Dictionary)->void:
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
@@ -481,40 +660,29 @@ func restore(data:Dictionary)->void:
 	pipes=data.get("pipes",[]) if data.get("pipes",[]) is Array else []
 	buildings=data.get("buildings",[]) if data.get("buildings",[]) is Array else []
 	history=data.get("history",[]) if data.get("history",[]) is Array else []
+	zones=data.get("zones",{}) if data.get("zones",{}) is Dictionary else {}
 	_rebuild()
 
 func _calculate_water()->void:
-	powered_pipes.clear();powered_pipes.resize(pipes.size());powered_pipes.fill(false)
-	supplied.clear();supplied.resize(buildings.size());supplied.fill(false)
-	water_capacity=0;water_used=0;watered=0;population=0
-	var sources:Array[Vector2]=[]
-	for b in buildings:
-		if b.kind=="pump":
-			sources.append(_point(b));water_capacity+=180
-		else:
-			population+=int(BUILD_TYPES[b.kind].population)
-	var queue:Array[int]=[]
-	for k in range(pipes.size()):
-		for source in sources:
-			if _dist(source,_vec(pipes[k].a),_vec(pipes[k].b))<=22:
-				powered_pipes[k]=true;queue.append(k);break
-	var head:=0
-	while head<queue.size():
-		var a:Dictionary=pipes[queue[head]];head+=1
-		for k in range(pipes.size()):
-			if powered_pipes[k]:continue
-			var b:Dictionary=pipes[k]
-			if _dist(_vec(a.a),_vec(b.a),_vec(b.b))<=12 or _dist(_vec(a.b),_vec(b.a),_vec(b.b))<=12 or _dist(_vec(b.a),_vec(a.a),_vec(a.b))<=12 or _dist(_vec(b.b),_vec(a.a),_vec(a.b))<=12:
-				powered_pipes[k]=true;queue.append(k)
-	for k in range(buildings.size()):
-		var b:Dictionary=buildings[k]
-		if b.kind=="pump":
-			supplied[k]=true;continue
-		var need:int=BUILD_TYPES[b.kind].demand
-		if water_used+need>water_capacity:continue
-		for j in range(pipes.size()):
-			if powered_pipes[j] and _dist(_point(b),_vec(pipes[j].a),_vec(pipes[j].b))<float(b.radius)+42:
-				supplied[k]=true;water_used+=need;watered+=1;break
+	utilities.rebuild(network,roads,pipes,buildings,zones,BUILD_TYPES)
+	water_capacity=utilities.capacity.x;water_used=utilities.used.x
+	sewage_capacity=utilities.capacity.y;sewage_used=utilities.used.y
+	electricity_capacity=utilities.capacity.z;electricity_used=utilities.used.z
+	powered_pipes.assign(utilities.pipe_power)
+	supplied.clear();watered=0;population=0
+	for i in range(buildings.size()):
+		var b:Dictionary=buildings[i]
+		var service:Array=utilities.manual_service[i]
+		supplied.append(bool(service[0]))
+		if UTILITIES.SOURCE_CAP.has(b.kind):continue
+		if service[0]:watered+=1
+		population+=int(BUILD_TYPES.get(b.kind,{"population":0}).population)
+	for id in zones:
+		var z:Dictionary=zones[id]
+		var service:Array=utilities.zone_service.get(id,[false,false,false])
+		if service[0]:watered+=1
+		if z.kind=="res_low":population+=6
+		elif z.kind=="res_high":population+=30
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -655,25 +823,119 @@ func _junction_disc(p:Vector2,radius:float,color:Color,elevation:float,bridge:bo
 	_mesh_surface(visual,verts,indices,color,false)
 
 func _road_draw(d:Dictionary)->void:
-	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d))
+	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),5.0)
 	var width:float=d.width;var bridge:bool=d.bridge
-	_path_band(visual,path,width,Color("#a6a8a0"),0,0,bridge)
-	_path_band(visual,path,width-2.1,Color("#3a4248"),0,0.13,bridge)
-	var lane_edge:=width*0.5-1.65
+	var kind:String=d.kind
+	var highway:bool=ROAD_TYPES[kind].highway
+	var lanes:int=ROAD_TYPES[kind].lanes
+	var shoulder:=1.2 if highway else 1.65
+	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#bbb9ae"),0,0,bridge)
+	_path_band(visual,path,width-2.0*shoulder,Color("#353c43") if highway else Color("#3c4449"),0,0.13,bridge)
+	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
-		_path_band(visual,path,0.52,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
-	if width>17:
+		_path_band(visual,path,0.48,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
+	if kind=="road_one":
+		var distance:=0.0;var next:=13.0
+		for i in range(path.size()-1):
+			var a:=path[i];var b:=path[i+1];var length:=a.distance_to(b)
+			while next<distance+length:
+				var p:=a.lerp(b,(next-distance)/length)
+				if not _near_junction(p):
+					var dir:Vector2=(b-a).normalized();var right:=Vector2(-dir.y,dir.x)
+					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#fff2cd"),0,0.32,bridge,false,true)
+					for side in [-1.0,1.0]:
+						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#fff2cd"),0,0.32,bridge,false,true)
+				next+=26.0
+			distance+=length
+	elif lanes==4:
 		for side in [-1.0,1.0]:
-			_path_band(visual,path,0.46,Color("#eff0ed"),side*4.85,0.29,bridge,true,true,true)
-			_path_band(visual,path,0.30,Color("#ffe18b"),side*0.40,0.29,bridge,true,true)
+			_path_band(visual,path,0.48,Color("#eff0ed"),side*(lane_edge*0.52),0.29,bridge,true,true,true)
+			_path_band(visual,path,0.33,Color("#ffe18b"),side*0.42,0.29,bridge,true,true)
 	else:
-		_path_band(visual,path,0.55,Color("#ffe29a"),0,0.29,bridge,true,true,true)
+		_path_band(visual,path,0.56,Color("#ffe29a"),0,0.29,bridge,true,true,not highway)
+	if highway:
+		# Painted shoulder and median visually distinguish limited-access highways.
+		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,true)
 	if bridge:
 		var last:=path[0]
 		for p in path:
 			if p.distance_to(last)>42 and terrain.surface_height_at(p.x,p.y)<terrain.WATER_LEVEL:
-				_box(visual,Vector3(p.x,terrain.WATER_LEVEL+2,p.y),Vector3(3,12,3),Color("#aaa99a"))
-				last=p
+				_box(visual,Vector3(p.x,terrain.WATER_LEVEL+2,p.y),Vector3(3,12,3),Color("#aaa99a"));last=p
+
+func _draw_utility_road(i:int)->void:
+	var d:Dictionary=roads[i]
+	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),8.0)
+	var service:Array=utilities.road_service[i]
+	var colors:=[Color("#58cfff"),Color("#c099e5"),Color("#ffdc65")]
+	for k in range(3):
+		var color:Color=colors[k] if service[k] else Color("#839094")
+		var offset:float=(float(k)-1.0)*minf(3.1,float(d.width)*0.26)
+		_path_band(pipe_visual,path,1.15,color,offset,0.75,bool(d.bridge),false,true)
+
+func _draw_intersection(node_id:int)->void:
+	var p:Vector2=network.nodes[node_id]
+	var data:Dictionary=network.signals[node_id]
+	var max_width:=0.0
+	for arm in data.arms:max_width=maxf(max_width,float(arm.width))
+	for arm in data.arms:
+		var direction:Vector2=arm.dir
+		var normal:=Vector2(-direction.y,direction.x)
+		var center:=p+direction*(max_width*0.53+3.0)
+		var width:float=float(arm.width)-3.3
+		# Zebra crossing stripes span the driving surface, with paved shoulders.
+		var stripes:=maxi(3,floori(width/1.35))
+		for k in range(stripes):
+			var offset:float=(float(k)+0.5)*width/stripes-width*0.5
+			var q:=center+normal*offset
+			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#f5f3e8"),0,0.38,false,false,true)
+		var pos:=center+normal*(float(arm.width)*0.5-0.65)+direction*2.2
+		var h:=_road_y(pos,false)
+		_box(visual,Vector3(pos.x,h+1.85,pos.y),Vector3(0.25,3.7,0.25),Color("#78847f"))
+		var head:=_box(visual,Vector3(pos.x,h+3.6,pos.y),Vector3(0.62,1.4,0.62),Color("#293438"))
+		var red:=_box(visual,Vector3(pos.x,h+4.00,pos.y),Vector3(0.69,0.40,0.69),Color("#f75542"))
+		var green:=_box(visual,Vector3(pos.x,h+3.15,pos.y),Vector3(0.69,0.40,0.69),Color("#58e391"))
+		red.material_override=_mat(Color("#ff574b"),true);green.material_override=_mat(Color("#55e791"),true)
+		signal_heads.append({"node":node_id,"dir":direction,"red":red,"green":green})
+
+func _spawn_traffic()->void:
+	if network.edges.is_empty():return
+	var count:=mini(36,maxi(1,roads.size()*2+zones.size()/24))
+	for i in range(count):
+		var edge_id:=traffic_rng.randi_range(0,network.edges.size()-1)
+		var edge:Dictionary=network.edges[edge_id]
+		var body:=Node3D.new();traffic_visual.add_child(body)
+		var colors:=[Color("#d8dedc"),Color("#466c93"),Color("#ae654c"),Color("#d3ad66")]
+		_box(body,Vector3(0,0.65,0),Vector3(1.75,1.0,3.9),colors[i%colors.size()])
+		_box(body,Vector3(0,1.17,0.18),Vector3(1.45,0.45,1.95),Color("#708b94"))
+		cars.append({"edge":edge_id,"distance":float(edge.length)*traffic_rng.randf_range(0.10,0.85),"body":body})
+
+func _process(delta:float)->void:
+	if network.edges.is_empty():return
+	traffic_clock+=minf(delta,0.1)
+	for head in signal_heads:
+		var green:bool=network.green(head.node,head.dir,traffic_clock)
+		head.green.visible=green;head.red.visible=not green
+	for car in cars:
+		var edge:Dictionary=network.edges[int(car.edge)]
+		var a:Vector2=network.nodes[edge.a];var b:Vector2=network.nodes[edge.b]
+		var dir:Vector2=(b-a).normalized()
+		var advance:float=minf(delta,0.1)*float(edge.speed)
+		if not network.green(edge.b,dir,traffic_clock) and float(edge.length)-float(car.distance)<15.0:advance=0
+		for other in cars:
+			if other==car or other.edge!=car.edge:continue
+			var gap:float=float(other.distance)-float(car.distance)
+			if gap>0 and gap<6.0:advance=0;break
+		car.distance=float(car.distance)+advance
+		if float(car.distance)>=float(edge.length):
+			var next:=network.next_edge(int(car.edge),traffic_rng)
+			if next<0:next=traffic_rng.randi_range(0,network.edges.size()-1)
+			car.edge=next;car.distance=0.0
+			edge=network.edges[next];a=network.nodes[edge.a];b=network.nodes[edge.b];dir=(b-a).normalized()
+		var p:=a.lerp(b,clampf(float(car.distance)/maxf(float(edge.length),0.01),0,1))
+		var road:Dictionary=roads[edge.road]
+		if road.kind!="road_one":p+=Vector2(-dir.y,dir.x)*(float(road.width)*0.22)
+		car.body.position=Vector3(p.x,_road_y(p,bool(road.bridge))+0.2,p.y)
+		car.body.rotation.y=atan2(dir.x,dir.y)
 
 func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 	if kind=="pump" or not BUILD_TYPES.has(kind):return p.snapped(Vector2(5,5))
@@ -755,7 +1017,7 @@ func _building_draw(d:Dictionary,index:int)->void:
 	var p:=_point(d);var kind:String=d.kind
 	var face:=_building_face(p)
 	var angle:float=d.get("rotation",face.rotation)
-	var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30),"pump":Vector2(22,22)}.get(kind,Vector2(20,20))
+	var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30),"pump":Vector2(22,22),"sewage":Vector2(29,29),"power":Vector2(30,29)}.get(kind,Vector2(20,20))
 	var deck:=_ground_footing(p,angle,size,Color("#849b68") if kind=="house" else Color("#aaa9a0"))
 	var site:=Node3D.new();visual.add_child(site)
 	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
@@ -800,6 +1062,17 @@ func _building_draw(d:Dictionary,index:int)->void:
 			_box(site,Vector3(0,2.6,7.55),Vector3(3.2,5.0,0.15),Color("#55777b"))
 			var shore:=Vector2(terrain.river_x(p.y)+signf(p.x-terrain.river_x(p.y))*terrain.river_width(p.y)*0.82,p.y)
 			_ribbon(visual,p,shore,3.5,Color("#4c969e"),0,1.5,false,true)
+		"sewage":
+			_box(site,Vector3(0,3.0,-6),Vector3(19,6,9),Color("#a2bab5"))
+			for side in [-1.0,1.0]:
+				var tank:=CylinderMesh.new();tank.top_radius=5.0;tank.bottom_radius=5.0;tank.height=3.5
+				var n:=MeshInstance3D.new();n.mesh=tank;n.position=Vector3(side*6,1.75,5);n.material_override=_mat(Color("#76929c"));site.add_child(n)
+		"power":
+			_box(site,Vector3(0,5,0),Vector3(23,10,18),Color("#b5b2a8"))
+			_box(site,Vector3(0,10.4,0),Vector3(24,0.8,19),Color("#6f8184"))
+			for side in [-1.0,1.0]:
+				_box(site,Vector3(side*8,12,-4),Vector3(2.5,24,2.5),Color("#8b6e61"))
+			_box(site,Vector3(0,2,9.05),Vector3(5,4,0.2),Color("#51636b"))
 	if kind!="pump" and float(face.distance)<120.0:
 		var facing:=Vector2(sin(angle),cos(angle))
 		var front:=p+facing*size.y*0.5
@@ -810,20 +1083,29 @@ func _building_draw(d:Dictionary,index:int)->void:
 		_box(info_visual,Vector3(p.x,deck+(18 if kind!="factory" else 28),p.y),Vector3(4,3,4),marker_color)
 
 func _rebuild()->void:
-	for parent in [visual,pipe_visual,info_visual]:
+	for parent in [visual,pipe_visual,info_visual,zone_visual,traffic_visual]:
 		for node in parent.get_children():
 			parent.remove_child(node);node.queue_free()
-	_calculate_water()
 	_find_junctions()
+	network.rebuild(roads,junctions)
+	_calculate_water()
+	signal_heads.clear();cars.clear()
 	for road in roads:_road_draw(road)
 	for j in junctions:
 		_junction_disc(j.p,float(j.width)*0.57,Color("#a6a8a0"),0.04,j.bridge)
 		_junction_disc(j.p,float(j.width)*0.57-1.05,Color("#3a4248"),0.20,j.bridge)
+	for node_id in network.signals:_draw_intersection(node_id)
+	for i in range(roads.size()):_draw_utility_road(i)
 	for j in range(pipes.size()):
 		var d:Dictionary=pipes[j]
 		_ribbon(pipe_visual,_vec(d.a),_vec(d.b),4.2,Color("#4adac9") if powered_pipes[j] else Color("#8daab3"),0,1.9,false,true)
 	for j in range(buildings.size()):_building_draw(buildings[j],j)
 	pipe_visual.visible=show_water;info_visual.visible=show_water
-	terrain.clear_construction(roads,buildings)
+	zone_models.draw(zone_visual,zones)
+	zone_visual.visible=not is_zone_tool()
+	var all_buildings:=buildings.duplicate()
+	for z in zones.values():all_buildings.append({"x":z.x,"z":z.z,"radius":float(z.size)*0.5})
+	terrain.clear_construction(roads,all_buildings)
+	_spawn_traffic()
 	_update_committed_grid()
 	changed.emit()

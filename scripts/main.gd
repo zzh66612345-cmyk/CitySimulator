@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.4"
+const VERSION := "0.5"
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -21,7 +21,11 @@ var tool_row: HBoxContainer
 var tool_status: Label
 var confirm_road:Button
 var cancel_road:Button
-var toolbar_panel:PanelContainer
+var toolbar_panel:VBoxContainer
+var brush_button:Button
+var fill_button:Button
+var city_hud:PanelContainer
+var status_pill:PanelContainer
 var road_measure:PanelContainer
 var measure_label:Label
 var view_button:Button
@@ -354,49 +358,46 @@ func _icon_button(id:String,title:String,callback:Callable)->Button:
 
 func _build_toolbar() -> void:
 	selected_category="browse"
-	toolbar_panel=_panel(Color(0.025,0.065,0.085,0.90))
-	var panel:=toolbar_panel
-	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	panel.offset_left=18
-	panel.offset_right=-18
-	panel.offset_top=-112
-	panel.offset_bottom=-10
-	var style:=panel.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
-	style.content_margin_top=7;style.content_margin_bottom=7
-	style.content_margin_left=12;style.content_margin_right=12
-	panel.add_theme_stylebox_override("panel",style)
-	root.add_child(panel)
-	var col:=VBoxContainer.new()
-	col.add_theme_constant_override("separation",5)
-	panel.add_child(col)
-	var headline:=HBoxContainer.new()
-	city_status=_label("",17)
-	city_status.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-	headline.add_child(city_status)
-	tool_status=_label("",16)
-	tool_status.horizontal_alignment=HORIZONTAL_ALIGNMENT_RIGHT
-	tool_status.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-	headline.add_child(tool_status)
-	col.add_child(headline)
+	# No full-width dark panel: only the separate buttons and small status pills.
+	toolbar_panel=VBoxContainer.new()
+	toolbar_panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	toolbar_panel.offset_left=12;toolbar_panel.offset_right=-12
+	toolbar_panel.offset_top=-121;toolbar_panel.offset_bottom=-10
+	toolbar_panel.alignment=BoxContainer.ALIGNMENT_END
+	toolbar_panel.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	toolbar_panel.add_theme_constant_override("separation",6)
+	root.add_child(toolbar_panel)
+	city_hud=_panel(Color(0.05,0.13,0.16,0.82))
+	city_hud.position=Vector2(20,103)
+	var hs:=city_hud.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	hs.content_margin_left=9;hs.content_margin_right=9;hs.content_margin_top=5;hs.content_margin_bottom=5
+	city_hud.add_theme_stylebox_override("panel",hs);city_hud.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	city_status=_label("",15);city_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	city_hud.add_child(city_status);root.add_child(city_hud)
+	var status_row:=HBoxContainer.new();status_row.alignment=BoxContainer.ALIGNMENT_CENTER;status_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	status_pill=_panel(Color(0.04,0.12,0.15,0.85))
+	var ts:=hs.duplicate() as StyleBoxFlat;status_pill.add_theme_stylebox_override("panel",ts)
+	status_pill.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	tool_status=_label("",16);tool_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	status_pill.add_child(tool_status);status_row.add_child(status_pill);toolbar_panel.add_child(status_row)
 	tool_row=HBoxContainer.new()
 	tool_row.alignment=BoxContainer.ALIGNMENT_CENTER
-	tool_row.add_theme_constant_override("separation",7)
-	col.add_child(tool_row)
+	tool_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	tool_row.add_theme_constant_override("separation",5)
+	toolbar_panel.add_child(tool_row)
 	var categories:=HBoxContainer.new()
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
-	categories.add_theme_constant_override("separation",9)
-	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["building","建筑"]]:
+	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	categories.add_theme_constant_override("separation",8)
+	for pair in [["browse","浏览"],["road","道路"],["water","市政设施"],["building","分区"]]:
 		var id:String=pair[0]
 		var b:=_icon_button(id,pair[1],func(): _select_category(id))
-		b.toggle_mode=true
-		categories.add_child(b)
-		category_buttons[id]=b
+		b.toggle_mode=true;categories.add_child(b);category_buttons[id]=b
 	var undo:=_icon_button("undo","撤销",func():
 		var before:int=construction.history.size()
 		construction.undo()
 		if construction.history.size()!=before:save_game())
-	categories.add_child(undo)
-	col.add_child(categories)
+	categories.add_child(undo);toolbar_panel.add_child(categories)
 	_select_category("browse")
 
 func _build_measure()->void:
@@ -430,40 +431,56 @@ func _process(_delta:float)->void:
 func _select_category(id:String)->void:
 	selected_category=id
 	tool_row.visible=id!="browse"
-	toolbar_panel.offset_top=-152 if id!="browse" else -100
+	toolbar_panel.offset_top=-150 if id!="browse" else -88
+	status_pill.visible=id!="browse"
 	for key in category_buttons:
 		category_buttons[key].set_pressed_no_signal(key==id)
 	for child in tool_row.get_children():
 		tool_row.remove_child(child);child.queue_free()
 	var choices:Array=[]
 	match id:
-		"road":choices=[["road_small","双车道  8/米"],["road_wide","四车道  15/米"]]
-		"water":choices=[["pump","取水站  3500"],["pipe","供水管线  4/米"]]
-		"building":choices=[["house","住宅  900"],["shop","商业  1500"],["factory","工业  2700"]]
-		_:choices=[["browse","单指移动 · 双指缩放及旋转"]]
+		"road":choices=[["road_one","单行道"],["road_small","双车道"],["road_wide","四车道"],["highway_2","双道高速"],["highway_4","四道高速"]]
+		"water":choices=[["utility_view","管网"],["pump","取水站 3500"],["sewage","污水站 4800"],["power","发电站 6000"]]
+		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["zone_erase","清除"],["factory","工业"]]
+		_:choices=[["browse","浏览"]]
 	for choice in choices:
 		var tool_id:String=choice[0]
 		var b:=_button(choice[1],func(): construction.select_tool(tool_id);_highlight_tool())
-		b.custom_minimum_size.y=42
-		b.add_theme_font_size_override("font_size",18)
-		b.toggle_mode=true
-		b.set_meta("tool_id",tool_id)
+		b.custom_minimum_size.y=40
+		b.add_theme_font_size_override("font_size",16)
+		b.toggle_mode=true;b.set_meta("tool_id",tool_id)
+		b.tooltip_text=choice[1]
+		var small:=b.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
+		small.content_margin_left=9;small.content_margin_right=9
+		small.content_margin_top=7;small.content_margin_bottom=7
+		if construction.ZONE_TYPES.has(tool_id):
+			small.bg_color=construction.ZONE_TYPES[tool_id].darkened(0.47)
+			small.border_color=construction.ZONE_TYPES[tool_id]
+		b.add_theme_stylebox_override("normal",small)
+		var pressed:=small.duplicate() as StyleBoxFlat;pressed.bg_color=small.bg_color.lightened(0.23);pressed.set_border_width_all(2)
+		b.add_theme_stylebox_override("pressed",pressed)
 		tool_row.add_child(b)
+	if id=="building":
+		brush_button=_button("选格",func(): construction.set_zone_mode("brush"))
+		fill_button=_button("涂满",func(): construction.set_zone_mode("fill"))
+		for b in [brush_button,fill_button]:
+			b.toggle_mode=true;b.custom_minimum_size=Vector2(65,40)
+			b.add_theme_font_size_override("font_size",16);tool_row.add_child(b)
 	if id=="road":
 		straight_button=_button("直线",func(): construction.set_road_mode("straight"))
 		curve_button=_button("曲线",func(): construction.set_road_mode("curve"))
 		for b in [straight_button,curve_button]:
-			b.custom_minimum_size=Vector2(85,42);b.toggle_mode=true
-			tool_row.add_child(b)
-		cancel_road=_button("× 取消",func(): construction.clear_draft())
-		confirm_road=_button("✓ 建设",func():
+			b.custom_minimum_size=Vector2(62,40);b.toggle_mode=true;b.add_theme_font_size_override("font_size",16);tool_row.add_child(b)
+		cancel_road=_button("×",func(): construction.clear_draft())
+		confirm_road=_button("✓",func():
 			if construction.confirm_draft():save_game())
 		for b in [cancel_road,confirm_road]:
-			b.custom_minimum_size=Vector2(110,42)
-			b.add_theme_font_size_override("font_size",19)
-			var action_style:=style_action(b==confirm_road)
-			b.add_theme_stylebox_override("normal",action_style)
-			tool_row.add_child(b)
+			b.custom_minimum_size=Vector2(52,40);b.add_theme_font_size_override("font_size",21)
+			b.add_theme_stylebox_override("normal",style_action(b==confirm_road));tool_row.add_child(b)
+	# Keep previous default two-lane construction so existing touch workflows still apply.
+	if id=="road":
+		construction.select_tool("road_small")
+		_highlight_tool();_refresh_construction();return
 	construction.select_tool(str(choices[0][0]))
 	_highlight_tool()
 	_refresh_construction()
@@ -483,11 +500,17 @@ func _highlight_tool()->void:
 func _refresh_construction()->void:
 	if not is_instance_valid(construction) or not is_instance_valid(city_status) or not is_instance_valid(tool_status):
 		return
-	city_status.text="资金 %d  ·  住宅 %d  ·  供水 %d/%d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity]
+	city_status.text="资金 %d  ·  住宅容量 %d\n水 %d/%d  污水 %d/%d  电 %d/%d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity]
+	city_hud.reset_size()
+	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
 	if construction.is_road_tool() and construction.draft_path.size()>1:
 		tool_status.text="预计 %d  ·  %s"%[int(construction.draft_result.get("cost",0)),"确认或取消" if construction.draft_result.get("ok",false) else construction.draft_result.get("reason","")]
-	camera.set_road_edit(construction.is_road_tool())
+	camera.set_road_edit(construction.is_road_tool() or construction.is_zone_tool())
+	if selected_category=="building" and is_instance_valid(brush_button):
+		brush_button.set_pressed_no_signal(construction.zone_mode=="brush")
+		fill_button.set_pressed_no_signal(construction.zone_mode=="fill")
+		brush_button.disabled=not construction.is_zone_tool();fill_button.disabled=not construction.is_zone_tool()
 	if selected_category=="road" and is_instance_valid(confirm_road):
 		confirm_road.disabled=not bool(construction.draft_result.get("ok",false))
 		cancel_road.disabled=construction.draft_start==null
@@ -499,10 +522,18 @@ func _refresh_construction()->void:
 func _on_road_pointer(phase:String,screen:Vector2)->void:
 	if not is_instance_valid(construction) or is_instance_valid(current_dialog):return
 	if phase=="abort":
-		construction.road_pointer_abort();return
+		construction.road_pointer_abort();construction.zone_abort();return
 	var p=camera.map_point(screen)
 	if not p is Vector2:
-		if phase=="up":construction.road_pointer_abort()
+		if phase=="up":construction.road_pointer_abort();construction.zone_abort()
+		return
+	if construction.is_zone_tool():
+		var before:int=construction.history.size()
+		match phase:
+			"down":construction.zone_pointer_down(p)
+			"move":construction.zone_pointer_move(p)
+			"up":construction.zone_pointer_up(p)
+		if before!=construction.history.size():save_game()
 		return
 	match phase:
 		"down":construction.road_pointer_down(p)
@@ -769,6 +800,40 @@ func _self_test() -> void:
 	assert(camera.pitch<deg_to_rad(50))
 	assert(camera.cycle_view()=="plan" and camera.pitch>deg_to_rad(75))
 	assert(camera.cycle_view()=="street" and camera.pitch<deg_to_rad(40))
+	# Test street utility connectivity, directional roads and real zone painting.
+	construction.place_road(Vector2(1250,-200),Vector2(1450,-200),"road_one")
+	assert(construction.roads[-1].kind=="road_one")
+	var one_id:int=construction.roads.size()-1
+	var directed:=0
+	for e in construction.network.edges:
+		if e.road==one_id:
+			assert(construction.network.nodes[e.b].x>construction.network.nodes[e.a].x)
+			directed+=1
+	assert(directed>0)
+	assert(construction.place_road(Vector2(1450,-200),Vector2(1650,-200),"highway_2"))
+	_select_category("building")
+	assert(construction.committed_grid.visible and construction.zone_cells.size()>0)
+	var target:Dictionary={}
+	for cell in construction.zone_cells:
+		assert(not str(construction.roads[cell.road].kind).begins_with("highway"))
+		if cell.road==one_id:target=cell
+	assert(not target.is_empty())
+	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
+	assert(construction.zones.size()==1)
+	construction.set_zone_mode("fill");construction.select_tool("res_high")
+	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
+	assert(construction.zones.size()>1)
+	construction.undo()
+	assert(construction.zones.size()==1)
+	assert(save_game())
+	show_menu();load_game()
+	assert(construction.zones.size()==1 and not construction.committed_grid.visible)
+	assert(construction.place_building(Vector2(1340,-270),"power"))
+	assert(construction.electricity_capacity==320)
+	assert(construction.utilities.road_service[one_id][2])
+	assert(not construction.utilities.road_service[0][2])
+	assert(construction.network.signals.size()>0)
+
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -810,4 +875,26 @@ func _preview() -> void:
 	camera.focus=Vector3(820,0,-65);camera.distance=125;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-building-close.png")
+	# Paint two different density zones, render the colored grid and built city.
+	_select_category("building")
+	construction.set_zone_mode("fill")
+	var target:Dictionary={}
+	for cell in construction.zone_cells:
+		if int(cell.road)==0 and int(cell.side)==-1:target=cell;break
+	if not target.is_empty():
+		construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
+	construction.select_tool("res_high")
+	for cell in construction.zone_cells:
+		if int(cell.road)==1 and int(cell.side)==1:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	camera.focus=Vector3(830,0,-25);camera.distance=520;camera.view_mode="auto";camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-zoning.png")
+	_select_category("browse")
+	camera.distance=420;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-zoned-city.png")
+	_select_category("water")
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-utilities.png")
 	get_tree().quit()
