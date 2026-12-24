@@ -1,0 +1,102 @@
+name: In-game update
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: city-update-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GODOT_VERSION: '4.5.1'
+      GAME_VERSION: '0.2'
+      GAME_VERSION_CODE: '3'
+      OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install Godot
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable"
+          curl --fail --location --retry 3 "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot-bin"
+          ln -s "$RUNNER_TEMP/godot-bin/Godot_v${GODOT_VERSION}-stable_linux.x86_64" "$RUNNER_TEMP/godot-bin/godot"
+          echo "$RUNNER_TEMP/godot-bin" >> "$GITHUB_PATH"
+      - name: Import and test construction
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          touch build/.gdignore
+          godot --headless --editor --import --quit 2>&1 | tee build/import.log
+          XDG_DATA_HOME="$(mktemp -d)" timeout 120 godot --headless --path . -- --self-test 2>&1 | tee build/test.log
+          grep -q CITY_SELF_TEST_OK build/test.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
+      - name: Pack and verify V0.1.1 compatibility
+        run: |
+          set -euo pipefail
+          godot --headless --path . --script tools/make_update_pack.gd -- "$GAME_VERSION_CODE" "$GAME_VERSION" "$PWD/build"
+          git worktree add --detach "$RUNNER_TEMP/city-base" "$OLD_BASE"
+          godot --headless --path "$RUNNER_TEMP/city-base" --editor --import --quit 2>&1 | tee build/base-import.log
+          test_data="$(mktemp -d)"
+          manifest="$PWD/build/city-update-v${GAME_VERSION_CODE}.json"
+          pack="$PWD/build/city-update-v${GAME_VERSION_CODE}.pck"
+          XDG_DATA_HOME="$test_data" timeout 120 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-test.log
+          grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-test.log
+          grep -q CITY_SELF_TEST_OK build/update-test.log
+          XDG_DATA_HOME="$test_data" timeout 120 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-persistence.log
+          grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-persistence.log
+          installed="$(find "$test_data" -name "city-update-v${GAME_VERSION_CODE}.pck" -print -quit)"
+          test -f "$installed"
+          printf corrupt > "$installed"
+          XDG_DATA_HOME="$test_data" timeout 120 godot --headless --path "$RUNNER_TEMP/city-base" -- --self-test 2>&1 | tee build/update-rollback.log
+          grep -q CITY_SELF_TEST_OK build/update-rollback.log
+          grep -q '启动 V0.1.1' build/update-rollback.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
+      - name: Render preview
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          XDG_DATA_HOME="$(mktemp -d)" timeout 180 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
+          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png build/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CitySimulator-V0.2-Update
+          path: |
+            build/city-update-v3.json
+            build/city-update-v3.pck
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            build/*.log
+            build/city-*.png
+          if-no-files-found: ignore
+
+  release:
+    needs: update
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CitySimulator-V0.2-Update
+          path: release
+      - name: Publish compatible in-game update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v0.2-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.2)" --notes "河谷、河岸、树木细节改进；可建设道路、桥梁、供水管线和建筑。V0.1.1 游戏内更新，不需要重新安装 APK。" release/*

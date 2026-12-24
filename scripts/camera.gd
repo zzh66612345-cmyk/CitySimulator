@@ -1,4 +1,9 @@
 extends Camera3D
+signal map_tapped(position: Vector2)
+var touch_start := Vector2.ZERO
+var tap_allowed := false
+var mouse_start := Vector2.ZERO
+var mouse_tap := false
 var focus := Vector3(350.0,20.0,150.0)
 var distance := 4700.0
 var yaw := deg_to_rad(22.0)
@@ -19,7 +24,9 @@ func update_pose() -> void:
 	focus.z = clampf(focus.z,-2900.0,2900.0)
 	if is_instance_valid(terrain_ref):
 		focus.y = terrain_ref.height_at(focus.x,focus.z) + 8.0
-	distance = clampf(distance,180.0,8500.0)
+	distance = clampf(distance,75.0,8500.0)
+	if is_instance_valid(terrain_ref):
+		terrain_ref.update_tree_lod(focus,distance)
 	pitch = clampf(pitch,deg_to_rad(30.0),deg_to_rad(82.0))
 	position = focus + Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))*distance
 	look_at(focus,Vector3.UP)
@@ -36,13 +43,24 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if event is InputEventScreenTouch:
 		if event.pressed:
+			if touches.is_empty():
+				touch_start=event.position
+				tap_allowed=true
+			else:
+				tap_allowed=false
 			touches[event.index] = event.position
 		else:
+			var tap:=tap_allowed and touches.size()==1 and touches.has(event.index) and touch_start.distance_to(event.position)<12
 			touches.erase(event.index)
+			if tap:
+				map_tapped.emit(event.position)
+			tap_allowed=false
 		return
 	if event is InputEventScreenDrag:
 		if not touches.has(event.index):
 			return
+		if touch_start.distance_to(event.position)>12.0:
+			tap_allowed=false
 		var old: Vector2 = touches[event.index]
 		touches[event.index] = event.position
 		if touches.size()==1:
@@ -68,10 +86,18 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
 			distance *= 1.16
 		elif event.button_index == MOUSE_BUTTON_LEFT or event.button_index == MOUSE_BUTTON_RIGHT:
+			if event.button_index==MOUSE_BUTTON_LEFT:
+				if event.pressed:
+					mouse_start=event.position
+					mouse_tap=true
+				elif mouse_tap and mouse_start.distance_to(event.position)<8:
+					map_tapped.emit(event.position)
 			drag_button = event.button_index if event.pressed else 0
 		update_pose()
 	elif event is InputEventMouseMotion:
 		if drag_button == MOUSE_BUTTON_LEFT:
+			if mouse_start.distance_to(event.position)>8:
+				mouse_tap=false
 			pan(event.relative)
 		elif drag_button == MOUSE_BUTTON_RIGHT:
 			yaw -= event.relative.x*0.006
@@ -88,3 +114,34 @@ func restore(data: Dictionary) -> void:
 	yaw = float(data.get("yaw",deg_to_rad(22.0)))
 	pitch = float(data.get("pitch",deg_to_rad(57.0)))
 	update_pose()
+
+func map_point(screen:Vector2):
+	var origin:=project_ray_origin(screen)
+	var ray:=project_ray_normal(screen)
+	if ray.y>=-0.02 or not is_instance_valid(terrain_ref):
+		return null
+	var last:=0.0
+	var t:=maxf(0,(origin.y-600.0)/-ray.y)
+	for j in range(700):
+		var p:=origin+ray*t
+		if absf(p.x)<=3000.0 and absf(p.z)<=3000.0:
+			var h:float=maxf(terrain_ref.height_at(p.x,p.z),terrain_ref.WATER_LEVEL)
+			if p.y<=h:
+				var lo:=last
+				var hi:=t
+				for k in range(14):
+					var mid:=(lo+hi)*0.5
+					var q:=origin+ray*mid
+					if q.y>maxf(terrain_ref.height_at(q.x,q.z),terrain_ref.WATER_LEVEL):
+						lo=mid
+					else:
+						hi=mid
+				var hit:=origin+ray*hi
+				if absf(hit.x)<=2985.0 and absf(hit.z)<=2985.0:
+					return Vector2(hit.x,hit.z)
+				return null
+		if p.y<-20:
+			return null
+		last=t
+		t+=maxf(4.0,distance/500.0)
+	return null

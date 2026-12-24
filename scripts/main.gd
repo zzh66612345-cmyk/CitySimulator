@@ -3,17 +3,24 @@ extends Node
 const TERRAIN = preload("res://scripts/terrain.gd")
 const CITY = preload("res://scripts/city.gd")
 const CAMERA = preload("res://scripts/camera.gd")
+const CONSTRUCTION = preload("res://scripts/construction.gd")
 const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.1.1"
+const VERSION := "0.2"
 
 var world: Node3D
 var interface: CanvasLayer
 var root: Control
 var camera: Camera3D
 var terrain: Node3D
+var construction: Node3D
+var tool_row: HBoxContainer
+var tool_status: Label
+var city_status: Label
+var category_buttons: Dictionary = {}
+var selected_category := "browse"
 var scene_mode := "menu"
 var preferences := {"quality":1,"music":0.7,"sound":0.8}
 var log_lines: Array[String] = []
@@ -108,6 +115,8 @@ func _clear() -> void:
 	current_dialog=null
 	camera=null
 	terrain=null
+	construction=null
+	category_buttons.clear()
 	world=Node3D.new()
 	add_child(world)
 	interface=CanvasLayer.new()
@@ -265,7 +274,7 @@ func choose_map() -> void:
 	col.add_child(start)
 	col.add_child(_button("返回",close_dialog))
 
-func start_game(snapshot: Dictionary) -> void:
+func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 	_clear()
 	scene_mode="game"
 	Engine.max_fps=60
@@ -276,6 +285,11 @@ func start_game(snapshot: Dictionary) -> void:
 	camera.terrain_ref=terrain
 	world.add_child(camera)
 	camera.make_current()
+	construction=CONSTRUCTION.new()
+	construction.terrain=terrain
+	world.add_child(construction)
+	construction.restore(city_data)
+	camera.map_tapped.connect(_on_map_tap)
 	if not snapshot.is_empty():
 		camera.restore(snapshot)
 	var top := HBoxContainer.new()
@@ -294,25 +308,108 @@ func start_game(snapshot: Dictionary) -> void:
 	var p := _panel(Color(0.035,0.09,0.13,0.85))
 	p.add_child(label)
 	top.add_child(p)
-	var hint := _label("单指移动 · 双指缩放／旋转",18)
-	hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
-	hint.offset_left=-230
-	hint.offset_right=230
-	hint.offset_top=-54
-	hint.offset_bottom=-20
-	hint.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
-	hint.add_theme_color_override("font_shadow_color",Color.BLACK)
-	hint.add_theme_constant_override("shadow_offset_x",1)
-	hint.add_theme_constant_override("shadow_offset_y",2)
-	root.add_child(hint)
+	_build_toolbar()
+	construction.changed.connect(_refresh_construction)
+	_refresh_construction()
 	_apply_quality()
 	_log("地图加载完成：36个地形区块，%d棵树" % terrain.tree_count)
 	save_game()
 
+func _build_toolbar() -> void:
+	selected_category="browse"
+	var panel:=_panel(Color(0.025,0.065,0.085,0.96))
+	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	panel.offset_left=18
+	panel.offset_right=-18
+	panel.offset_top=-160
+	panel.offset_bottom=-13
+	var style:=panel.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	style.content_margin_top=9;style.content_margin_bottom=9
+	style.content_margin_left=12;style.content_margin_right=12
+	panel.add_theme_stylebox_override("panel",style)
+	root.add_child(panel)
+	var col:=VBoxContainer.new()
+	col.add_theme_constant_override("separation",5)
+	panel.add_child(col)
+	var headline:=HBoxContainer.new()
+	city_status=_label("",18)
+	city_status.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	headline.add_child(city_status)
+	tool_status=_label("",17)
+	tool_status.horizontal_alignment=HORIZONTAL_ALIGNMENT_RIGHT
+	tool_status.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	headline.add_child(tool_status)
+	col.add_child(headline)
+	tool_row=HBoxContainer.new()
+	tool_row.alignment=BoxContainer.ALIGNMENT_CENTER
+	tool_row.add_theme_constant_override("separation",8)
+	col.add_child(tool_row)
+	var categories:=HBoxContainer.new()
+	categories.add_theme_constant_override("separation",10)
+	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["building","建筑"]]:
+		var id:String=pair[0]
+		var b:=_button(pair[1],func(): _select_category(id))
+		b.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		b.toggle_mode=true
+		categories.add_child(b)
+		category_buttons[id]=b
+	var undo:=_button("撤销",func(): construction.undo())
+	undo.custom_minimum_size.x=108
+	categories.add_child(undo)
+	col.add_child(categories)
+	_select_category("browse")
+
+func _select_category(id:String)->void:
+	selected_category=id
+	for key in category_buttons:
+		category_buttons[key].set_pressed_no_signal(key==id)
+	for child in tool_row.get_children():
+		tool_row.remove_child(child);child.queue_free()
+	var choices:Array=[]
+	match id:
+		"road":choices=[["road_small","双车道  8/米"],["road_wide","四车道  15/米"]]
+		"water":choices=[["pump","取水站  3500"],["pipe","供水管线  4/米"]]
+		"building":choices=[["house","住宅  900"],["shop","商业  1500"],["factory","工业  2700"]]
+		_:choices=[["browse","单指移动 · 双指缩放及旋转"]]
+	for choice in choices:
+		var tool_id:String=choice[0]
+		var b:=_button(choice[1],func(): construction.select_tool(tool_id);_highlight_tool())
+		b.custom_minimum_size.y=42
+		b.add_theme_font_size_override("font_size",18)
+		b.toggle_mode=true
+		b.set_meta("tool_id",tool_id)
+		tool_row.add_child(b)
+	construction.select_tool(str(choices[0][0]))
+	_highlight_tool()
+	_refresh_construction()
+
+func _highlight_tool()->void:
+	for b in tool_row.get_children():
+		if b is Button:
+			b.set_pressed_no_signal(str(b.get_meta("tool_id",""))==construction.tool)
+
+func _refresh_construction()->void:
+	if not is_instance_valid(construction) or not is_instance_valid(city_status) or not is_instance_valid(tool_status):
+		return
+	city_status.text="资金 %d  ·  住宅容量 %d  ·  供水 %d/%d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity]
+	tool_status.text=construction.status
+	if is_instance_valid(tool_row):
+		_highlight_tool()
+
+func _on_map_tap(screen:Vector2)->void:
+	if not is_instance_valid(construction) or is_instance_valid(current_dialog):
+		return
+	var p=camera.map_point(screen)
+	if p is Vector2:
+		var before:int=construction.history.size()
+		construction.tap(p)
+		if construction.history.size()!=before:
+			save_game()
+
 func save_game() -> bool:
 	if not is_instance_valid(camera):
 		return false
-	var ok := _write_json(SAVE_PATH,{"schema":1,"map":"river_valley_6km","camera":camera.snapshot()})
+	var ok := _write_json(SAVE_PATH,{"schema":2,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
 	if ok:
 		_log("游戏已保存")
 	return ok
@@ -321,7 +418,7 @@ func load_game() -> void:
 	var data := _read_json(SAVE_PATH)
 	var snapshot = data.get("camera",{})
 	if data.get("map","")=="river_valley_6km" and snapshot is Dictionary:
-		start_game(snapshot)
+		start_game(snapshot,data.get("construction",{}) if data.get("construction",{}) is Dictionary else {})
 	else:
 		notice("无法读取存档")
 
@@ -470,7 +567,7 @@ func _update_test() -> void:
 		assert(VERSION==UpdateManager.version())
 		assert(scene_mode=="menu")
 		print("CITY_UPDATE_TEST_OK "+VERSION)
-		get_tree().quit()
+		_self_test()
 		return
 	var idx := args.find("--update-test")
 	assert(idx>=0 and idx+2<args.size())
@@ -495,12 +592,25 @@ func _self_test() -> void:
 	assert(terrain.tree_count>1000)
 	assert(terrain.height_at(terrain.river_x(0),0)<terrain.WATER_LEVEL)
 	assert(terrain.height_at(1100,0)>terrain.WATER_LEVEL)
+	assert(absf(terrain.height_at(terrain.river_x(0)+terrain.river_width(0),0)-terrain.WATER_LEVEL)<0.01)
+	assert(construction.place_road(Vector2(650,-100),Vector2(1000,-100),"road_small"))
+	assert(construction.place_building(Vector2(800,-65),"house"))
+	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
+	assert(construction.place_building(pump,"pump"))
+	assert(construction.place_pipe(pump,Vector2(800,-65)))
+	assert(construction.watered==1 and construction.water_capacity==180)
+	assert(construction.funds<construction.START_FUNDS)
+	construction.undo()
+	assert(construction.watered==0)
+	assert(construction.place_pipe(pump,Vector2(800,-65)))
+	assert(construction.watered==1)
 	camera.pan(Vector2(35,-22))
 	var expected: Dictionary=camera.snapshot()
 	assert(save_game())
 	show_menu()
 	load_game()
 	assert(absf(float(camera.snapshot().x)-float(expected.x))<0.01)
+	assert(construction.roads.size()==1 and construction.buildings.size()==2 and construction.watered==1)
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -514,4 +624,23 @@ func _preview() -> void:
 	start_game({})
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-map.png")
+	camera.focus=Vector3(terrain.river_x(0)+95,0,0);camera.distance=450;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-river.png")
+	var group:Dictionary=terrain.tree_groups[terrain.tree_groups.size()/2]
+	var tr:Transform3D=group.transforms[0]
+	camera.focus=tr.origin;camera.distance=100;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-trees.png")
+	construction.place_road(Vector2(650,-100),Vector2(1000,-100),"road_small")
+	construction.place_road(Vector2(1000,-100),Vector2(1000,130),"road_wide")
+	construction.place_building(Vector2(800,-65),"house")
+	construction.place_building(Vector2(888,-64),"shop")
+	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
+	construction.place_building(pump,"pump")
+	construction.place_pipe(pump,Vector2(800,-65))
+	camera.focus=Vector3(825,0,-30);camera.distance=300;camera.update_pose()
+	_select_category("building")
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-build.png")
 	get_tree().quit()

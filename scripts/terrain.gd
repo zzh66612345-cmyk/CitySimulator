@@ -3,7 +3,8 @@ extends Node3D
 const SIZE := 6000.0
 const HALF := 3000.0
 const TILE := 1000.0
-const RES := 32
+const RES := 48
+const TREE_MODEL = preload("res://scripts/trees.gd")
 const WATER_LEVEL := 9.5
 
 var noise := FastNoiseLite.new()
@@ -11,6 +12,9 @@ var detail := FastNoiseLite.new()
 var terrain_material := StandardMaterial3D.new()
 var tree_count: int = 0
 var terrain_tiles: int = 0
+var tree_groups: Array[Dictionary] = []
+var tree_material := StandardMaterial3D.new()
+var had_clearance:=false
 
 func _ready() -> void:
 	noise.seed = 10327
@@ -29,25 +33,28 @@ func river_x(z: float) -> float:
 	return 510.0 * sin(z / 1020.0) + 215.0 * sin(z / 530.0 + 0.7) - 440.0
 
 func river_width(z: float) -> float:
-	return 105.0 + 30.0 * sin(z / 720.0 + 0.3) + 15.0 * sin(z / 290.0)
+	return 105.0 + 30.0 * sin(z / 720.0 + 0.3) + 15.0 * sin(z / 290.0) + 5.0*sin(z/130.0)
 
 func height_at(x: float, z: float) -> float:
 	var river_distance: float = abs(x - river_x(z))
 	var width: float = river_width(z)
-	var plains: float = 21.0 + noise.get_noise_2d(x, z) * 17.0 + detail.get_noise_2d(x, z) * 2.0
+	var plains: float = maxf(16.0, 22.0 + noise.get_noise_2d(x, z) * 15.0 + detail.get_noise_2d(x, z) * 2.0)
 	var hills: float = 520.0 * exp(-pow((x + 2800.0) / 1150.0, 2.0)) * (0.6 + 0.4 * (sin(z / 760.0) + 1.0) * 0.5)
 	hills += 330.0 * exp(-pow((z + 2800.0) / 980.0, 2.0)) * (0.7 + 0.3 * sin(x / 820.0 + 0.7))
 	hills += 190.0 * exp(-pow((x - 2700.0) / 680.0, 2.0)) * (0.6 + 0.4 * sin(z / 850.0))
 	hills *= 0.85 + 0.35 * noise.get_noise_2d(x * 2.0, z * 2.0)
-	var bank: float = smoothstep(width * 0.74, width * 1.35, river_distance)
-	var bed: float = 1.0 + 3.8 * pow(clampf(river_distance / width, 0.0, 1.0), 2.0)
-	return lerpf(bed, plains + hills, bank)
+	# Wide floodplain and an exact shared shoreline at WATER_LEVEL.
+	if river_distance<=width:
+		return lerpf(1.4,WATER_LEVEL,smoothstep(0.0,width,river_distance))
+	var floodplain:=smoothstep(width+95.0,width+530.0,river_distance)
+	var bank:=smoothstep(width,width+125.0,river_distance)
+	return lerpf(WATER_LEVEL,plains+hills*floodplain,bank)
 
 func _normal_at(x: float, z: float, step: float) -> Vector3:
 	return Vector3(height_at(x-step,z)-height_at(x+step,z), 2.0*step, height_at(x,z-step)-height_at(x,z+step)).normalized()
 
 func _terrain_color(x: float, z: float, h: float, normal: Vector3) -> Color:
-	var d: float = abs(x-river_x(z))/river_width(z)
+	var shore: float = abs(x-river_x(z))-river_width(z)
 	var n: float = noise.get_noise_2d(x*3.7,z*3.7) * 0.5 + 0.5
 	var f: float = detail.get_noise_2d(x,z) * 0.5 + 0.5
 	var color: Color = Color("#375628").lerp(Color("#77964a"), n)
@@ -56,9 +63,25 @@ func _terrain_color(x: float, z: float, h: float, normal: Vector3) -> Color:
 		color = color.lerp(Color("#696b58"), smoothstep(220.0,510.0,h)*0.55)
 	if normal.y < 0.88:
 		color = color.lerp(Color("#777666"), smoothstep(0.88,0.55,normal.y)*0.85)
-	if d < 1.45:
-		color = Color("#766748").lerp(color, smoothstep(0.98,1.45,d))
+	if shore<55.0:
+		var wet:=Color("#6a6a47").lerp(Color("#a09268"),smoothstep(-12.0,15.0,shore))
+		color=wet.lerp(color,smoothstep(5.0,55.0,shore))
 	return color
+
+func _mesh_x(index:int,z:float) -> float:
+	# The bank is a shared grid row, not a water-versus-square-grid intersection.
+	var half_count:=3*RES
+	var left:=index<=half_count
+	var k:=index if left else 6*RES-index
+	var side:float=-1.0 if left else 1.0
+	var center:=river_x(z)
+	var shore:=center+side*river_width(z)
+	var outer:=center+side*(river_width(z)+150.0)
+	if k<=half_count-20:
+		return lerpf(side*HALF,outer,float(k)/float(half_count-20))
+	if k<=half_count-8:
+		return lerpf(outer,shore,float(k-(half_count-20))/12.0)
+	return lerpf(shore,center,float(k-(half_count-8))/8.0)
 
 func _build_terrain() -> void:
 	for tz in range(6):
@@ -70,8 +93,8 @@ func _build_terrain() -> void:
 			var origin := Vector2(-HALF+tx*TILE,-HALF+tz*TILE)
 			for iz in range(RES+1):
 				for ix in range(RES+1):
-					var x := origin.x+float(ix)*TILE/RES
 					var z := origin.y+float(iz)*TILE/RES
+					var x := _mesh_x(tx*RES+ix,z)
 					var h := height_at(x,z)
 					var n := _normal_at(x,z,5.0)
 					vertices.append(Vector3(x,h,z))
@@ -105,13 +128,13 @@ func _build_river() -> void:
 	var uv := PackedVector2Array()
 	var ns := PackedVector3Array()
 	var idx := PackedInt32Array()
-	for i in range(241):
-		var z := -HALF + float(i)*SIZE/240.0
+	for i in range(6*RES+1):
+		var z := -HALF + float(i)*SIZE/(6*RES)
 		for side in [-1.0,1.0]:
-			v.append(Vector3(river_x(z)+side*river_width(z)*1.16,WATER_LEVEL,z))
+			v.append(Vector3(river_x(z)+side*river_width(z)*1.001,WATER_LEVEL+0.015,z))
 			ns.append(Vector3.UP)
 			uv.append(Vector2((side+1.0)*0.5,z/400.0))
-		if i < 240:
+		if i < 6*RES:
 			var a := i*2
 			idx.append_array(PackedInt32Array([a,a+1,a+2,a+1,a+3,a+2]))
 	var a := []
@@ -131,64 +154,94 @@ func _build_river() -> void:
 	water.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(water)
 
-func _mesh_batch(mesh: Mesh, transforms: Array[Transform3D], colors: Array[Color]) -> void:
+func _mesh_batch(mesh: Mesh, transforms: Array, colors: Array) -> MultiMeshInstance3D:
 	var multimesh := MultiMesh.new()
 	multimesh.transform_format = MultiMesh.TRANSFORM_3D
 	multimesh.use_colors = true
 	multimesh.mesh = mesh
 	multimesh.instance_count = transforms.size()
-	for i in range(transforms.size()):
-		multimesh.set_instance_transform(i,transforms[i])
-		multimesh.set_instance_color(i,colors[i])
+	for j in range(transforms.size()):
+		multimesh.set_instance_transform(j,transforms[j])
+		multimesh.set_instance_color(j,colors[j])
 	var instance := MultiMeshInstance3D.new()
 	instance.multimesh = multimesh
 	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	var material := StandardMaterial3D.new()
-	material.vertex_color_use_as_albedo = true
-	material.roughness = 1.0
-	instance.material_override = material
+	instance.material_override = tree_material
 	add_child(instance)
+	return instance
 
 func _build_vegetation() -> void:
-	var rng := RandomNumberGenerator.new()
-	rng.seed = 40823
-	var trunks: Array[Transform3D] = []
-	var leaves: Array[Transform3D] = []
-	var trunk_colors: Array[Color] = []
-	var leaf_colors: Array[Color] = []
-	# Clustered woodland, keep the central building plain largely open.
-	for i in range(12600):
-		var x := rng.randf_range(-HALF+20,HALF-20)
-		var z := rng.randf_range(-HALF+20,HALF-20)
-		var h := height_at(x,z)
-		var cluster := noise.get_noise_2d(x*2.3+1000,z*2.3-800)
-		if abs(x-river_x(z)) < river_width(z)*1.65 or h>470.0 or _normal_at(x,z,8).y<0.78:
+	var rng:=RandomNumberGenerator.new()
+	rng.seed=40823
+	tree_material.vertex_color_use_as_albedo=true
+	tree_material.roughness=0.96
+	var groups:Dictionary={}
+	for j in range(15000):
+		var x:=rng.randf_range(-HALF+20,HALF-20)
+		var z:=rng.randf_range(-HALF+20,HALF-20)
+		var h:=height_at(x,z)
+		var cluster:=noise.get_noise_2d(x*2.3+1000,z*2.3-800)
+		var d:=absf(x-river_x(z))-river_width(z)
+		if d<50 or h>470 or _normal_at(x,z,8).y<0.75:
 			continue
-		if cluster < 0.03 and rng.randf()>0.04:
+		if cluster<0.02 and rng.randf()>0.035:
 			continue
-		if abs(x-850)<720 and abs(z)<1000 and rng.randf()>0.10:
+		if absf(x-850)<720 and absf(z)<1000 and rng.randf()>0.09:
 			continue
-		var height := rng.randf_range(15.0,27.0)
-		var angle := rng.randf_range(0,TAU)
-		var rotation := Basis(Vector3.UP,angle)
-		trunks.append(Transform3D(rotation.scaled(Vector3(height*0.065,height*0.55,height*0.065)),Vector3(x,h+height*0.275,z)))
-		trunk_colors.append(Color("#63503a").lerp(Color("#887459"),rng.randf()*0.6))
-		var green := Color("#244b27").lerp(Color("#557d37"),rng.randf())
-		leaves.append(Transform3D(rotation.scaled(Vector3(height*0.63,height*0.70,height*0.63)),Vector3(x,h+height*0.62,z)))
-		leaf_colors.append(green)
-		leaves.append(Transform3D(rotation.scaled(Vector3(height*0.44,height*0.53,height*0.44)),Vector3(x+height*0.10,h+height*0.84,z-height*0.09)))
-		leaf_colors.append(green.lightened(0.07))
-		tree_count += 1
-	var trunk := CylinderMesh.new()
-	trunk.top_radius = 0.28
-	trunk.bottom_radius = 0.5
-	trunk.height = 1.0
-	trunk.radial_segments = 5
-	trunk.rings = 1
-	var crown := SphereMesh.new()
-	crown.radius = 0.5
-	crown.height = 1.0
-	crown.radial_segments = 7
-	crown.rings = 4
-	_mesh_batch(trunk,trunks,trunk_colors)
-	_mesh_batch(crown,leaves,leaf_colors)
+		var species:=1 if rng.randf()<0.34 else 0
+		var height:=rng.randf_range(15.0,29.0) if species==0 else rng.randf_range(18.0,32.0)
+		var rotation:=Basis(Vector3.UP,rng.randf_range(0,TAU))
+		var xf:=Transform3D(rotation.scaled(Vector3(height,height,height)),Vector3(x,h-0.15,z))
+		var gx:=clampi(int((x+HALF)/500.0),0,11)
+		var gz:=clampi(int((z+HALF)/500.0),0,11)
+		var key:=Vector3i(gx,gz,species)
+		if not groups.has(key):
+			groups[key]={"transforms":[],"colors":[],"center":Vector2(-HALF+gx*500+250,-HALF+gz*500+250)}
+		groups[key].transforms.append(xf)
+		var shade:=rng.randf_range(0.78,1.0)
+		groups[key].colors.append(Color(shade,shade,shade,1))
+		tree_count+=1
+	var builder:=TREE_MODEL.new()
+	var far_meshes:=[builder.make_tree(0,false),builder.make_tree(1,false)]
+	var near_meshes:=[builder.make_tree(0,true),builder.make_tree(1,true)]
+	for key in groups:
+		var group:Dictionary=groups[key]
+		group["far"]=_mesh_batch(far_meshes[key.z],group.transforms,group.colors)
+		group["near"]=_mesh_batch(near_meshes[key.z],group.transforms,group.colors)
+		group.near.visible=false
+		group["detail"]=false
+		tree_groups.append(group)
+
+func update_tree_lod(focus:Vector3,distance:float) -> void:
+	for group in tree_groups:
+		var threshold:=800.0 if bool(group.detail) else 700.0
+		var close:bool=distance<(1050.0 if bool(group.detail) else 900.0) and Vector2(focus.x,focus.z).distance_to(group.center)<threshold
+		if close!=bool(group.detail):
+			group.detail=close
+			group.far.visible=not close
+			group.near.visible=close
+
+func clear_construction(roads:Array,buildings:Array) -> void:
+	if roads.is_empty() and buildings.is_empty() and not had_clearance:
+		return
+	had_clearance=not roads.is_empty() or not buildings.is_empty()
+	for group in tree_groups:
+		for j in range(group.transforms.size()):
+			var tr:Transform3D=group.transforms[j]
+			var p:=Vector2(tr.origin.x,tr.origin.z)
+			var cleared:=false
+			for road in roads:
+				var a:=Vector2(float(road.a[0]),float(road.a[1]))
+				var b:=Vector2(float(road.b[0]),float(road.b[1]))
+				if p.distance_to(Geometry2D.get_closest_point_to_segment(p,a,b))<float(road.width)*0.5+5:
+					cleared=true
+					break
+			if not cleared:
+				for building in buildings:
+					if p.distance_to(Vector2(float(building.x),float(building.z)))<float(building.radius)+4:
+						cleared=true
+						break
+			if cleared:
+				tr.origin.y=-500
+			group.far.multimesh.set_instance_transform(j,tr)
+			group.near.multimesh.set_instance_transform(j,tr)
