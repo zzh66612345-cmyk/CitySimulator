@@ -80,6 +80,7 @@ func rebuild(input:Array,junctions:Array)->void:
 			if not arm.highway:urban+=1
 		if urban>=3 and urban==arms.size():
 			signals[id]={"axis":arms[0].dir,"arms":arms}
+	_external_routes()
 
 func nearest(p:Vector2,max_distance:float,urban_only:bool=false)->int:
 	var dist:=max_distance
@@ -108,3 +109,65 @@ func next_edge(edge:int,rng:RandomNumberGenerator)->int:
 		if edges[id].b!=used.a:choices.append(id)
 	if choices.is_empty():choices=options
 	return -1 if choices.is_empty() else int(choices[rng.randi_range(0,choices.size()-1)])
+
+## Multi-source directed reachability from the outside world.
+var gateways:Array[int]=[]
+var entry_parent:Dictionary={}
+var entry_distance:Dictionary={}
+var exit_reachable:Dictionary={}
+func _external_routes()->void:
+	gateways.clear();entry_parent.clear();entry_distance.clear();exit_reachable.clear()
+	var reverse:Dictionary={}
+	for i in range(edges.size()):
+		var e:Dictionary=edges[i]
+		if not reverse.has(e.b):reverse[e.b]=[]
+		reverse[e.b].append(i)
+	for i in range(nodes.size()):
+		var p:=nodes[i]
+		if maxf(absf(p.x),absf(p.y))<2960.0:continue
+		for arm in approaches[i]:
+			if arm.highway:
+				gateways.append(i);break
+	var queue:Array[int]=gateways.duplicate()
+	for id in gateways:entry_parent[id]=-1;entry_distance[id]=0.0;exit_reachable[id]=true
+	var head:=0
+	while head<queue.size():
+		var node:=queue[head];head+=1
+		for e_id in outgoing.get(node,[]):
+			var e:Dictionary=edges[e_id]
+			if entry_parent.has(e.b):continue
+			entry_parent[e.b]=e_id;entry_distance[e.b]=float(entry_distance[node])+float(e.length)
+			queue.append(e.b)
+	queue=gateways.duplicate();head=0
+	while head<queue.size():
+		var node:=queue[head];head+=1
+		for e_id in reverse.get(node,[]):
+			var e:Dictionary=edges[e_id]
+			if exit_reachable.has(e.a):continue
+			exit_reachable[e.a]=true;queue.append(e.a)
+
+func arrival_route(road:int,p:Vector2)->Array[Vector2]:
+	var result:Array[Vector2]=[]
+	if road<0 or road>=roads.size() or gateways.is_empty():return result
+	var chosen:=-1;var target:=Vector2.ZERO;var cost:=INF
+	for i in range(edges.size()):
+		var e:Dictionary=edges[i]
+		if e.road!=road or not entry_parent.has(e.a) or not exit_reachable.has(e.b):continue
+		var q:=Geometry2D.get_closest_point_to_segment(p,nodes[e.a],nodes[e.b])
+		var score:=q.distance_to(p)*20.0+float(entry_distance[e.a])+nodes[e.a].distance_to(q)
+		if score<cost:chosen=i;target=q;cost=score
+	if chosen<0:return result
+	var node:int=edges[chosen].a
+	result.append(target)
+	if target.distance_to(nodes[node])>0.05:result.append(nodes[node])
+	var guard:=nodes.size()+1
+	while int(entry_parent.get(node,-1))>=0 and guard>0:
+		var e:Dictionary=edges[entry_parent[node]]
+		node=e.a;result.append(nodes[node]);guard-=1
+	result.reverse()
+	return result
+
+func route_length(points:Array)->float:
+	var length:=0.0
+	for i in range(points.size()-1):length+=Vector2(points[i]).distance_to(Vector2(points[i+1]))
+	return length

@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.6"
+const VERSION := "0.7"
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -34,6 +34,12 @@ var autosave_elapsed:=0.0
 var straight_button:Button
 var curve_button:Button
 var city_status: Label
+var date_status:Label
+var demand_bars:Array=[]
+var sky_material:ShaderMaterial
+var game_env:Environment
+var game_sun:DirectionalLight3D
+var sky_elapsed:=0.0
 var category_buttons: Dictionary = {}
 var selected_category := "browse"
 var scene_mode := "menu"
@@ -134,6 +140,7 @@ func _clear() -> void:
 	road_measure=null
 	measure_label=null
 	category_buttons.clear()
+	demand_bars.clear();sky_material=null;game_env=null;game_sun=null;date_status=null
 	world=Node3D.new()
 	add_child(world)
 	interface=CanvasLayer.new()
@@ -147,7 +154,7 @@ func _clear() -> void:
 func _lighting() -> void:
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
-	e.background_mode=Environment.BG_SKY if scene_mode=="menu" else Environment.BG_COLOR
+	e.background_mode=Environment.BG_SKY
 	e.background_color=Color("#24434c")
 	var sky := Sky.new()
 	var material := ProceduralSkyMaterial.new()
@@ -155,7 +162,12 @@ func _lighting() -> void:
 	material.sky_horizon_color=Color("#cadbe4")
 	material.ground_bottom_color=Color("#859586")
 	material.ground_horizon_color=Color("#d0dcd8")
-	sky.sky_material=material
+	if scene_mode=="game":
+		sky_material=ShaderMaterial.new();sky_material.shader=preload("res://scripts/city_sky.gdshader")
+		sky.sky_material=sky_material
+		sky.radiance_size=Sky.RADIANCE_SIZE_32
+		sky.process_mode=Sky.PROCESS_MODE_INCREMENTAL
+	else:sky.sky_material=material
 	e.sky=sky
 	e.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
 	e.ambient_light_color=Color("#d2e2ed") if scene_mode=="menu" else Color("#b5c3ce")
@@ -173,6 +185,25 @@ func _lighting() -> void:
 	sun.shadow_enabled=scene_mode=="menu"
 	sun.directional_shadow_max_distance=2000
 	world.add_child(sun)
+	if scene_mode=="game":game_env=e;game_sun=sun
+
+func _update_sky()->void:
+	if not is_instance_valid(construction) or not is_instance_valid(game_sun) or sky_material==null:return
+	var hour:float=construction.demography.hour
+	var angle:float=(hour-6.0)*TAU/24.0
+	var direction:=Vector3(cos(angle)*0.85,sin(angle),0.28).normalized()
+	var day_factor:=smoothstep(-0.18,0.42,direction.y)
+	var sunset:=clampf(1.0-absf(direction.y)*4.2,0,1)*smoothstep(-0.20,0.05,direction.y)
+	var top:=Color("#101d38").lerp(Color("#4b8bc6"),day_factor)
+	var horizon:=Color("#21354d").lerp(Color("#c7dce8"),day_factor).lerp(Color("#d4a478"),sunset*0.65)
+	sky_material.set_shader_parameter("zenith",top);sky_material.set_shader_parameter("horizon",horizon)
+	sky_material.set_shader_parameter("sun_direction",direction);sky_material.set_shader_parameter("daylight",day_factor)
+	sky_material.set_shader_parameter("cloud_offset",float(construction.demography.day)*0.16+hour*0.021)
+	game_sun.look_at_from_position(Vector3.ZERO,-direction,Vector3.UP)
+	game_sun.light_energy=lerpf(0.12,0.87,day_factor)
+	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
+	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
+	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
 
 func _label(text: String,size: int=21) -> Label:
 	var item := Label.new()
@@ -286,15 +317,15 @@ func choose_map() -> void:
 		if not _read_json(SAVE_PATH).is_empty():
 			var c := _new_dialog(430,230)
 			c.add_child(_label("覆盖现有存档？",30))
-			c.add_child(_button("确认开始",func(): start_game({})))
+			c.add_child(_button("确认开始",func(): start_game({}, {}, true)))
 			c.add_child(_button("取消",choose_map))
 		else:
-			start_game({})
+			start_game({}, {}, true)
 	)
 	col.add_child(start)
 	col.add_child(_button("返回",close_dialog))
 
-func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
+func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=false) -> void:
 	_clear()
 	scene_mode="game"
 	autosave_elapsed=0.0
@@ -308,8 +339,12 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 	camera.make_current()
 	construction=CONSTRUCTION.new()
 	construction.terrain=terrain
+	construction.city_camera=camera
 	world.add_child(construction)
-	construction.restore(city_data)
+	if new_map:construction.seed_external_roads()
+	else:construction.restore(city_data)
+	if new_map:camera.focus=Vector3(1120,0,160);camera.distance=1350;camera.update_pose()
+	_update_sky()
 	camera.map_tapped.connect(_on_map_tap)
 	camera.road_pointer.connect(_on_road_pointer)
 	if not snapshot.is_empty():
@@ -322,6 +357,10 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 	top.offset_bottom=72
 	root.add_child(top)
 	top.add_child(_button("菜单",pause_menu))
+	var population_button:=_button("人口",show_population)
+	top.add_child(population_button)
+	var date_panel:=_panel(Color(0.05,0.13,0.16,0.78))
+	date_status=_label("",17);date_panel.add_child(date_status);top.add_child(date_panel)
 	var space := Control.new()
 	space.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 	space.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -377,7 +416,16 @@ func _build_toolbar() -> void:
 	hs.content_margin_left=9;hs.content_margin_right=9;hs.content_margin_top=5;hs.content_margin_bottom=5
 	city_hud.add_theme_stylebox_override("panel",hs);city_hud.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	city_status=_label("",15);city_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	city_hud.add_child(city_status);root.add_child(city_hud)
+	var hud_col:=VBoxContainer.new();hud_col.add_theme_constant_override("separation",4);hud_col.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	hud_col.add_child(city_status)
+	var demand_row:=HBoxContainer.new();demand_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	for i in range(3):
+		var label:=_label(["住","商","工"][i],14);label.mouse_filter=Control.MOUSE_FILTER_IGNORE;demand_row.add_child(label)
+		var bar:=ProgressBar.new();bar.custom_minimum_size=Vector2(47,12);bar.max_value=100;bar.show_percentage=false;bar.mouse_filter=Control.MOUSE_FILTER_IGNORE
+		var fill:=StyleBoxFlat.new();fill.bg_color=[Color("#52bf70"),Color("#559cdd"),Color("#dfb749")][i]
+		var back:=StyleBoxFlat.new();back.bg_color=Color("#2c3d43");bar.add_theme_stylebox_override("fill",fill);bar.add_theme_stylebox_override("background",back)
+		demand_row.add_child(bar);demand_bars.append(bar)
+	hud_col.add_child(demand_row);city_hud.add_child(hud_col);root.add_child(city_hud)
 	var status_row:=HBoxContainer.new();status_row.alignment=BoxContainer.ALIGNMENT_CENTER;status_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	status_pill=_panel(Color(0.04,0.12,0.15,0.85))
 	var ts:=hs.duplicate() as StyleBoxFlat;status_pill.add_theme_stylebox_override("panel",ts)
@@ -420,6 +468,8 @@ func _build_measure()->void:
 func _process(_delta:float)->void:
 	if scene_mode=="game" and is_instance_valid(construction) and not construction.simulation_paused:
 		autosave_elapsed+=_delta
+		sky_elapsed+=_delta
+		if sky_elapsed>=0.8:sky_elapsed=0.0;_update_sky()
 		if autosave_elapsed>=15.0:
 			autosave_elapsed=0.0
 			save_game(true)
@@ -452,7 +502,7 @@ func _select_category(id:String)->void:
 	match id:
 		"road":choices=[["road_one","单行道"],["road_small","双车道"],["road_wide","四车道"],["highway_2","双道高速"],["highway_4","四道高速"]]
 		"water":choices=[["utility_view","管网"],["pump","取水站 3500"],["sewage","污水站 4800"],["power","发电站 6000"]]
-		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["zone_erase","清除"],["factory","工业"]]
+		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["zone_erase","清除"]]
 		_:choices=[["browse","浏览"]]
 	for choice in choices:
 		var tool_id:String=choice[0]
@@ -517,7 +567,11 @@ func _highlight_tool()->void:
 func _refresh_construction()->void:
 	if not is_instance_valid(construction) or not is_instance_valid(city_status) or not is_instance_valid(tool_status):
 		return
-	city_status.text="资金 %d  ·  住宅容量 %d\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d  ·  待建 %d  ·  完工 %d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
+	var residents=construction.demography
+	city_status.text="资金 %d · 人口 %d/%d\n就业 %d/%d · 迁入途中 %d 户\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d · 待建 %d · 完工 %d"%[construction.funds,residents.total,construction.population,residents.employed,residents.working,residents.pending.size(),construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
+	if is_instance_valid(date_status):date_status.text="第 %d 天  %02d:%02d"%[residents.day,int(residents.hour),int(fposmod(residents.hour,1.0)*60)]
+	for i in range(demand_bars.size()):demand_bars[i].value=residents.demand[i]
+
 	city_hud.reset_size()
 	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
@@ -574,7 +628,7 @@ func _on_map_tap(screen:Vector2)->void:
 func save_game(quiet:bool=false) -> bool:
 	if not is_instance_valid(camera):
 		return false
-	var ok := _write_json(SAVE_PATH,{"schema":4,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
+	var ok := _write_json(SAVE_PATH,{"schema":5,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
 	if ok and not quiet:
 		_log("游戏已保存")
 	return ok
@@ -586,6 +640,25 @@ func load_game() -> void:
 		start_game(snapshot,data.get("construction",{}) if data.get("construction",{}) is Dictionary else {})
 	else:
 		notice("无法读取存档")
+
+func show_population()->void:
+	var d=construction.demography
+	var col:=_new_dialog(490,485)
+	col.add_child(_label("人口与城市需求",29))
+	col.add_child(_label("人口 %d / %d     家庭 %d 户"%[d.total,construction.population,d.households.size()],22))
+	col.add_child(_label("儿童 %d   青少年 %d   成年 %d   老年 %d"%[d.ages.x,d.ages.y,d.ages.z,d.ages.w],17))
+	col.add_child(_label("就业 %d / %d   岗位 %d   幸福度 %d%%"%[d.employed,d.working,d.jobs,d.satisfaction],17))
+	col.add_child(_label("迁入 %d   迁出 %d   出生 %d   死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],17))
+	col.add_child(_label("外部入口 %d   途中家庭 %d   可入住容量 %d"%[d.gateway_count,d.pending.size(),d.accessible_capacity],17))
+	col.add_child(_label("住宅 %d%%     商业 %d%%     工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
+	if not d.households.is_empty():
+		var family:Dictionary=d.households.values()[0]
+		if not family.members.is_empty():
+			var resident:Dictionary=family.members[0]
+			col.add_child(_label("居民 %06d · %s · %d 岁 · %s"%[int(resident.id),"女" if int(resident.sex)==1 else "男",int(resident.age),"已就业" if not str(resident.job).is_empty() else "未就业"],17))
+			col.add_child(_label("健康 %d%%    幸福 %d%%    家庭 %d 人"%[int(resident.health),int(resident.happy),family.members.size()],17))
+	else:col.add_child(_label("先连通高速、建住宅并接入供水供电",17))
+	col.add_child(_button("返回",close_dialog))
 
 func pause_menu() -> void:
 	var col := _new_dialog(335,310)
@@ -900,6 +973,44 @@ func _self_test() -> void:
 	assert(camera.focus.distance_to(prior_focus)>1 and construction.draft_start==null)
 	_select_category("browse")
 	print("CITY_DEVELOPMENT_TOUCH_OK")
+	# New world has free through highway, two gateway entries and a starter connection.
+	start_game({}, {}, true)
+	assert(construction.roads.size()==3 and construction.funds==construction.START_FUNDS)
+	assert(construction.network.gateways.size()==2 and construction.demography.total==0)
+	assert(construction.network.arrival_route(2,Vector2(1050,160)).size()>2)
+	var shore_x:float=terrain.river_x(160)+terrain.river_width(160)+110
+	assert(construction.place_road(Vector2(850,160),Vector2(shore_x,160),"road_small"))
+	var water_site:=Vector2(terrain.river_x(160)+terrain.river_width(160)+65,160)
+	assert(construction.place_building(water_site,"pump"))
+	assert(construction.place_building(Vector2(1050,215),"power"))
+	assert(construction.place_building(Vector2(1150,215),"sewage"))
+	_select_category("building")
+	construction.set_zone_mode("fill")
+	for cell in construction.zone_cells:
+		if int(cell.road)==2 and int(cell.side)==1 and int(cell.row)==0:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	assert(construction.development.plots.size()>0)
+	for i in range(12):construction.advance_development(55.0)
+	assert(construction.demography.capacity>0 and construction.demography.accessible_capacity>0)
+	construction.demography.tick(3.1,construction.development.plots)
+	assert(construction.demography.pending.size()>0 and construction.demography.total==0)
+	for i in range(44):construction.demography.tick(3.1,construction.development.plots)
+	assert(construction.demography.total>0 and construction.demography.moved_in>0)
+	# Build real industrial plots and assign jobs to actual adults.
+	_select_category("building")
+	construction.select_tool("ind_low");construction.set_zone_mode("fill")
+	for cell in construction.zone_cells:
+		if int(cell.road)==2 and int(cell.side)==-1 and int(cell.row)==0:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	for i in range(16):construction.advance_development(55.0)
+	assert(construction.demography.jobs>0 and construction.demography.employed>0)
+	var expected_residents:int=construction.demography.total
+	assert(save_game())
+	show_menu();load_game()
+	assert(construction.demography.total==expected_residents and construction.network.gateways.size()==2)
+	assert(sky_material!=null and game_env.background_mode==Environment.BG_SKY)
+	show_population()
+	print("CITY_POPULATION_GATEWAY_OK")
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -980,4 +1091,38 @@ func _preview() -> void:
 	_select_category("water")
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-utilities.png")
+	start_game({}, {}, true)
+	camera.focus=Vector3(850,0,0);camera.distance=7750;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-highway.png")
+	var shore_x:float=terrain.river_x(160)+terrain.river_width(160)+110
+	construction.place_road(Vector2(850,160),Vector2(shore_x,160),"road_small")
+	construction.place_building(Vector2(terrain.river_x(160)+terrain.river_width(160)+65,160),"pump")
+	construction.place_building(Vector2(1050,215),"power")
+	construction.place_building(Vector2(1150,215),"sewage")
+	_select_category("building")
+	construction.set_zone_mode("fill")
+	for cell in construction.zone_cells:
+		if int(cell.road)==2 and int(cell.side)==1 and int(cell.row)==0:
+			construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	for i in range(12):construction.advance_development(55.0)
+	for i in range(44):construction.demography.tick(3.1,construction.development.plots)
+	_select_category("browse")
+	construction.demography.hour=10.0;_update_sky()
+	var near_person:=Vector2(1030,156)
+	if not construction.demography.households.is_empty():
+		var family:Dictionary=construction.demography.households.values()[0]
+		var home:Dictionary=construction.demography.homes[family.home]
+		var walk:Dictionary=construction.people._route(home,construction.network)
+		if not walk.is_empty():near_person=Vector2(walk.a).lerp(walk.b,0.5)
+	camera.focus=Vector3(near_person.x,0,near_person.y);camera.view_mode="street";camera.distance=36;camera.yaw=0;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-citizens.png")
+	show_population()
+	await get_tree().create_timer(1).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-population.png")
+	close_dialog()
+	construction.demography.hour=18.3;_update_sky()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-sunset.png")
 	get_tree().quit()

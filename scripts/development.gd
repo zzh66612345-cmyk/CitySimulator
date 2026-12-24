@@ -50,7 +50,7 @@ func reconcile(zones:Dictionary,roads:Array,legacy:bool=false)->void:
 		var z:Dictionary=zones[f.id]
 		var kind:String=z.kind
 		var rng:=RandomNumberGenerator.new();rng.seed=hash(f.id+kind)
-		var high:=kind.ends_with("high")
+		var high:=kind.ends_with("high") or kind=="ind_low"
 		# Vary frontage and depth. Two cells minimum; high density needs a genuine plot.
 		var want_width:=rng.randi_range(2,4) if high else rng.randi_range(1,3)
 		var want_depth:=rng.randi_range(2,4) if high else rng.randi_range(2,4)
@@ -92,7 +92,7 @@ func _counts()->void:
 			4:finished+=1
 			_:active+=1
 
-func advance(seconds:float)->bool:
+func advance(seconds:float,allowed:Dictionary={})->bool:
 	render_changed=false
 	if seconds<=0:return false
 	_counts()
@@ -108,8 +108,12 @@ func advance(seconds:float)->bool:
 			if next!=old:render_changed=true
 			if next==4:completed=true;active-=1
 	waiting.sort_custom(func(a,b):return int(plots[a].order)<int(plots[b].order))
+	var admissions:Dictionary={}
 	for id in waiting:
 		if active>=MAX_ACTIVE:break
+		var kind:String=plots[id].kind
+		if not allowed.is_empty() and (not allowed.get(kind,false) or int(admissions.get(kind,0))>=2):continue
+		admissions[kind]=int(admissions.get(kind,0))+1
 		plots[id].started=true
 		active+=1;render_changed=true
 	_counts()

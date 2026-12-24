@@ -149,6 +149,20 @@ func _tower(z:Dictionary,deck:float,residential:bool)->void:
 		_shrub(z,deck,side*pw*0.36,pd*0.38,1.2)
 	_entry(z,deck,w*1.15,d*1.12,c)
 
+func _industry(z:Dictionary,deck:float)->void:
+	var w:float=float(z.width)*0.80;var d:float=float(z.depth)*0.58
+	var c:=Vector2(0,-float(z.depth)*0.11)
+	var h:=6.5+float(int(z.variant)%3)*1.6
+	_block(z,deck,c,w,d,h,Color("#a9aaa1"))
+	_part(z,deck,Vector3(0,h+0.85,c.y),Vector3(w+0.45,1.7,d+0.4),Color("#777d81"),"roof")
+	_part(z,deck,Vector3(0,0.08,float(z.depth)*0.28),Vector3(float(z.width)*0.85,0.16,float(z.depth)*0.30),Color("#727773"))
+	for i in range(maxi(2,int(w/5))):
+		var x:float=-w*0.44+w*(float(i)+0.5)/maxi(2,int(w/5))
+		_part(z,deck,Vector3(x,1.7,c.y+d*0.5+0.06),Vector3(2.6,3.3,0.16),Color("#57646a"))
+		_part(z,deck,Vector3(x,h-1.3,c.y+d*0.5+0.04),Vector3(2.2,0.9,0.1),GLASS)
+	_part(z,deck,Vector3(w*0.33,h+2.7,c.y-d*0.25),Vector3(1.35,5.4,1.35),Color("#8c7468"))
+	_part(z,deck,Vector3(-w*0.30,h+0.75,c.y-d*0.2),Vector3(3.2,1.3,2.8),Color("#8f9899"))
+
 func _site(z:Dictionary,deck:float,stage:int)->void:
 	var w:float=z.width;var d:float=z.depth
 	var bw:=w*0.70;var bd:=d*0.65
@@ -191,6 +205,7 @@ func draw(parent:Node3D,plots:Dictionary,development)->void:
 				"com_low":_low_shop(z,deck)
 				"res_high":_tower(z,deck,true)
 				"com_high":_tower(z,deck,false)
+				"ind_low":_industry(z,deck)
 	# Shared meshes + material batches, not individual nodes for every window.
 	for id in batches:
 		var b:Dictionary=batches[id]

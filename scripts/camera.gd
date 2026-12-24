@@ -31,7 +31,7 @@ func update_pose() -> void:
 	focus.z = clampf(focus.z,-2900.0,2900.0)
 	if is_instance_valid(terrain_ref):
 		focus.y = terrain_ref.surface_height_at(focus.x,focus.z) + 6.0
-	distance = clampf(distance,55.0,8500.0)
+	distance = clampf(distance,22.0 if view_mode=="street" else 55.0,8500.0)
 	if is_instance_valid(terrain_ref):
 		terrain_ref.update_tree_lod(focus,distance)
 	match view_mode:
@@ -39,8 +39,8 @@ func update_pose() -> void:
 			var angle:=lerpf(39.0,65.0,smoothstep(220.0,3200.0,distance))
 			pitch=deg_to_rad(maxf(angle,69.0) if road_edit else angle)
 		"plan":pitch=deg_to_rad(81.0)
-		"street":pitch=deg_to_rad(35.0)
-	pitch = clampf(pitch,deg_to_rad(30.0),deg_to_rad(83.0))
+		"street":pitch=deg_to_rad(19.0)
+	pitch = clampf(pitch,deg_to_rad(17.0 if view_mode in ["street","manual"] else 30.0),deg_to_rad(83.0))
 	position = focus + Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))*distance
 	look_at(focus,Vector3.UP)
 
@@ -85,7 +85,7 @@ func pan_between(from:Vector2,to:Vector2)->void:
 func _zoom_rotate(old_center:Vector2,new_center:Vector2,ratio:float,angle:float)->void:
 	var height:=focus.y
 	var anchor=_plane(old_center,height)
-	distance=clampf(distance*clampf(ratio,0.65,1.55),55,8500)
+	distance=clampf(distance*clampf(ratio,0.65,1.55),22.0 if view_mode=="street" else 55.0,8500)
 	yaw=wrapf(yaw-angle,-PI,PI)
 	update_pose()
 	var moved=_plane(new_center,height)

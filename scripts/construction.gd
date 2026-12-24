@@ -6,9 +6,11 @@ const GRID_SIZE:=10.0
 const LOTS=preload("res://scripts/road_lots.gd")
 const NETWORK=preload("res://scripts/city_network.gd")
 const UTILITIES=preload("res://scripts/utility_network.gd")
+const DEMOGRAPHY=preload("res://scripts/demography.gd")
+const PEOPLE=preload("res://scripts/people_view.gd")
 const DEVELOPMENT=preload("res://scripts/development.gd")
 const ZONE_MODELS=preload("res://scripts/zone_models.gd")
-const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"zone_erase":Color("#d8c8aa")}
+const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"ind_low":Color("#d5ab46"),"zone_erase":Color("#d8c8aa")}
 const START_FUNDS:=250000
 const ROAD_TYPES:={
 	"road_one":{"width":8.0,"price":6,"lanes":1,"highway":false,"oneway":true},
@@ -69,6 +71,10 @@ var network:=NETWORK.new()
 var utilities:=UTILITIES.new()
 var zone_models:=ZONE_MODELS.new()
 var development:=DEVELOPMENT.new()
+var demography:=DEMOGRAPHY.new()
+var people:Node3D
+var city_camera:Camera3D
+var population_clock:=0.0
 var migrating_zones:=false
 var development_clock:=0.0
 var simulation_paused:=false
@@ -104,6 +110,7 @@ func _ready()->void:
 	finished_visual=Node3D.new();zone_visual.add_child(finished_visual)
 	site_visual=Node3D.new();zone_visual.add_child(site_visual)
 	traffic_visual=Node3D.new();add_child(traffic_visual)
+	people=PEOPLE.new();add_child(people)
 	zone_models.terrain=terrain
 	traffic_rng.seed=51296
 	lot_builder.terrain=terrain
@@ -167,7 +174,7 @@ func select_tool(id:String)->void:
 		"pipe":status="点击管线起点，再点击终点"
 		"pump":status="在河岸陆地点击放置取水站"
 		"house","shop","factory":status="点击道路旁的空地放置建筑"
-		"res_low","res_high","com_low","com_high","zone_erase":status="点击或拖动选择道路地块" if zone_mode=="brush" else "点击一个地块涂满同侧连通区域"
+		"res_low","res_high","com_low","com_high","ind_low","zone_erase":status="点击或拖动选择道路地块" if zone_mode=="brush" else "点击一个地块涂满同侧连通区域"
 		"sewage":status="在道路旁放置污水处理站"
 		"power":status="在道路旁放置发电站"
 		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 灰色未连接"
@@ -224,13 +231,16 @@ func tap(p:Vector2)->void:
 func _inspect_plot()->void:
 	var plot:Dictionary=development.plots.get(inspected_plot,{})
 	if plot.is_empty():inspected_plot="";return
-	var label:String={"res_low":"低密度住宅","res_high":"高密度住宅","com_low":"低密度商业","com_high":"高密度商业"}.get(plot.kind,"分区")
+	var label:String={"res_low":"低密度住宅","res_high":"高密度住宅","com_low":"低密度商业","com_high":"高密度商业","ind_low":"工业区"}.get(plot.kind,"分区")
 	var stage:int=development.stage(plot)
 	if stage<4:
 		_set_status("%s · %s %d%% · %d 格"%[label,["待开工","基础施工","主体施工","装修工程","已完工"][stage],roundi(float(plot.progress)*100),plot.cells.size()])
 	else:
 		var service:Array=utilities.zone_service.get(inspected_plot,[false,false,false])
-		_set_status("%s · 已完工 · 水%s 污水%s 电%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"])
+		var extra:=""
+		if demography.homes.has(inspected_plot):extra=" · 入住 %d/%d"%[int(demography.resident_count.get(inspected_plot,0)),int(demography.homes[inspected_plot].capacity)]
+		elif demography.workplaces.has(inspected_plot):extra=" · 岗位 %d"%int(demography.workplaces[inspected_plot].capacity)
+		_set_status("%s · 已完工 · 水%s 污水%s 电%s%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺",extra])
 
 func _set_status(s:String)->void:
 	status=s;changed.emit()
@@ -704,7 +714,7 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot()}
+	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot()}
 
 func restore(data:Dictionary)->void:
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
@@ -715,6 +725,21 @@ func restore(data:Dictionary)->void:
 	zones=data.get("zones",{}) if data.get("zones",{}) is Dictionary else {}
 	migrating_zones=not data.has("development") and not zones.is_empty()
 	development.restore(data.get("development",{}))
+	demography.restore(data.get("demography",{}))
+	_rebuild()
+
+func _seed_road(path:Array[Vector2],kind:String)->void:
+	var encoded:Array=[]
+	for p in path:encoded.append(_ary(p))
+	var spec:Dictionary=ROAD_TYPES[kind]
+	roads.append({"a":encoded[0],"b":encoded[-1],"path":encoded,"width":spec.width,"kind":kind,"bridge":false,"cost":0,"oneway":spec.oneway,"highway":spec.highway,"utilities":true,"starter":true})
+
+func seed_external_roads()->void:
+	if not roads.is_empty():return
+	# Free highway traverses the entire east bank; its boundary ends are the gateways.
+	_seed_road([Vector2(1520,-2995),Vector2(1480,-1800),Vector2(1420,-800),Vector2(1420,0),Vector2(1510,1300),Vector2(1600,2995)],"highway_4")
+	_seed_road([Vector2(1420,0),Vector2(1340,45),Vector2(1250,160)],"highway_2")
+	_seed_road([Vector2(1250,160),Vector2(850,160)],"road_small")
 	_rebuild()
 
 func _calculate_water()->void:
@@ -738,6 +763,7 @@ func _calculate_water()->void:
 		if service[0]:watered+=1
 		if z.kind=="res_low":population+=maxi(4,roundi(float(z.cells.size())*3.5))
 		elif z.kind=="res_high":population+=roundi(float(z.cells.size())*16.0)
+	demography.reconcile(completed,buildings,network,utilities,development.plots)
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -964,8 +990,11 @@ func _spawn_traffic()->void:
 		_box(body,Vector3(0,1.17,0.18),Vector3(1.45,0.45,1.95),Color("#708b94"))
 		cars.append({"edge":edge_id,"distance":float(edge.length)*traffic_rng.randf_range(0.10,0.85),"body":body})
 
-func advance_development(seconds:float)->void:
-	var completed:=development.advance(seconds)
+func advance_development(seconds:float,ignore_demand:bool=true)->void:
+	var allowed:Dictionary={}
+	if not ignore_demand:
+		for kind in ["res_low","res_high","com_low","com_high","ind_low"]:allowed[kind]=demography.can_start(kind)
+	var completed:=development.advance(seconds,allowed)
 	if completed:_calculate_water()
 	if development.render_changed:
 		_redraw_development(completed)
@@ -991,7 +1020,14 @@ func _process(delta:float)->void:
 	development_clock+=minf(delta,0.25)
 	if development_clock>=0.55:
 		var seconds:=development_clock;development_clock=0.0
-		if development.active>0 or development.queued>0:advance_development(seconds)
+		if development.active>0 or development.queued>0:advance_development(seconds,false)
+	population_clock+=minf(delta,0.25)
+	if population_clock>=0.8:
+		var seconds:=population_clock;population_clock=0.0
+		demography.tick(seconds,development.plots)
+		if not inspected_plot.is_empty():_inspect_plot()
+		else:changed.emit()
+	if is_instance_valid(people):people.draw_frame(minf(delta,0.15),city_camera,demography,network,terrain,population_clock)
 	if network.edges.is_empty():return
 	traffic_clock+=minf(delta,0.1)
 	for head in signal_heads:
@@ -1010,6 +1046,10 @@ func _process(delta:float)->void:
 		car.distance=float(car.distance)+advance
 		if float(car.distance)>=float(edge.length):
 			var next:=network.next_edge(int(car.edge),traffic_rng)
+			if network.gateways.has(edge.b) and network.gateways.size()>1:
+				var gate:int=network.gateways[(network.gateways.find(edge.b)+1)%network.gateways.size()]
+				var entry:Array=network.outgoing.get(gate,[])
+				if not entry.is_empty():next=int(entry[0])
 			if next<0:next=traffic_rng.randi_range(0,network.edges.size()-1)
 			car.edge=next;car.distance=0.0
 			edge=network.edges[next];a=network.nodes[edge.a];b=network.nodes[edge.b];dir=(b-a).normalized()
