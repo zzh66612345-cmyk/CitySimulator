@@ -1,10 +1,13 @@
 extends RefCounted
 ## Persistent households, age and employment. Visual characters are a bounded nearby sample.
+const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const MAX_RESIDENTS:=16000
 const MAX_ARRIVALS:=10
 const DAY_SECONDS:=240.0
 var rng:=RandomNumberGenerator.new()
 var households:Dictionary={}
+var civic_coverage:Dictionary={}
+var death_events:Dictionary={}
 var pending:Array=[]
 var homes:Dictionary={}
 var blocked_access:Dictionary={}
@@ -37,7 +40,7 @@ func _init()->void:rng.seed=965214
 
 func _person(age:float,sex:int)->Dictionary:
 	person_serial+=1
-	return {"id":person_serial,"age":age,"sex":sex,"education":1 if age<18 else rng.randi_range(1,3),"health":rng.randi_range(82,100),"happy":75,"job":"","skin":rng.randi_range(0,3),"style":rng.randi_range(0,5)}
+	return {"id":person_serial,"age":age,"sex":sex,"education":0 if age<6 else (1 if age<18 else rng.randi_range(1,3)),"health":rng.randi_range(82,100),"happy":75,"job":"","skin":rng.randi_range(0,3),"style":rng.randi_range(0,5)}
 
 func _family(max_people:int)->Array:
 	var n:=mini(max_people,rng.randi_range(1,4))
@@ -53,6 +56,7 @@ func _home_capacity(p:Dictionary)->int:
 	return 0
 
 func _job_capacity(p:Dictionary)->int:
+	if CIVIC_DATA.has(str(p.kind)):return int(CIVIC_DATA.TYPES[p.kind].jobs)
 	match str(p.kind):
 		"com_low":return maxi(2,roundi(float(p.get("cells",[0]).size())*2.0))
 		"com_high":return maxi(4,roundi(float(p.get("cells",[0]).size())*5.0))
@@ -74,7 +78,7 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		var id:="m:%d"%i
 		if p.kind=="house":_add_home(id,p,12,network,utilities.manual_service[i],utilities.polluted_manual(i),utilities.air_pollution_at(Vector2(p.x,p.z)))
 		var jc:=_job_capacity(p)
-		if jc>0:_add_job(id,p,jc,network)
+		if jc>0 and (not CIVIC_DATA.has(str(p.kind)) or (utilities.manual_service[i][0] and utilities.manual_service[i][1] and utilities.manual_service[i][2])):_add_job(id,p,jc,network)
 	# A demolished home is not a ghost resident: move the household, or leave the city.
 	for id in households.keys():
 		if not homes.has(households[id].home):
@@ -154,7 +158,7 @@ func _stats(active_plots:Dictionary)->void:
 	for p in workplaces.values():
 		jobs+=int(p.capacity)
 		if str(p.kind).begins_with("com") or p.kind=="shop":commercial_jobs+=int(p.capacity)
-		else:industry_jobs+=int(p.capacity)
+		elif not CIVIC_DATA.has(str(p.kind)):industry_jobs+=int(p.capacity)
 	var future_homes:=0;var future_com:=0;var future_ind:=0
 	for p in active_plots.values():
 		if not p.started or float(p.progress)>=1.0:continue
@@ -184,14 +188,22 @@ func _day_tick()->void:
 		var polluted:bool=home.get("polluted",false)
 		var air:float=home.get("air_pollution",0.0)
 		var happy_target:=80-(16 if polluted else 0)-roundi(air*13)+(7 if service[1] else -15)+(6 if service[0] else -22)+(5 if service[2] else -20)
+		var access:Dictionary=civic_coverage.get(h.home,{})
+		if total>=50:
+			happy_target+=roundi(5.0*float(access.get("security",0.0))+4.0*float(access.get("fire",0.0))+3.0*float(access.get("administration",0.0))+2.0*float(access.get("library",0.0))-6.0*(1.0-float(access.get("garbage",0.0)))-5.0)
 		var adults:=0
 		for idx in range(h.members.size()-1,-1,-1):
 			var p:Dictionary=h.members[idx]
 			p.age=float(p.age)+0.02 # 50 simulated days per year.
 			p.happy=clampi(roundi(lerpf(float(p.happy),happy_target-(12 if float(p.age)>=18 and float(p.age)<65 and str(p.job).is_empty() else 0),0.2)),0,100)
 			p.health=clampi(int(p.health)+(-2 if polluted else (-1 if air>0.6 else (1 if service[0] and service[1] else -1))),15,100)
+			if float(access.get("health",0.0))>0.4:p.health=mini(100,int(p.health)+1)
+			var age:float=p.age
+			if age>=6 and age<12 and float(access.get("primary",0.0))>0.5:p.education=maxi(1,int(p.education))
+			elif age>=12 and age<18 and float(access.get("secondary",0.0))>0.5 and age>=15:p.education=maxi(2,int(p.education))
+			elif age>=18 and age<25 and float(access.get("higher",0.0))>0.5 and age>=22:p.education=maxi(3,int(p.education))
 			if float(p.age)>75 and rng.randf()<0.0015+maxf(0.0,float(p.age)-80)*0.001:
-				h.members.remove_at(idx);deaths+=1
+				h.members.remove_at(idx);deaths+=1;death_events[h.home]=int(death_events.get(h.home,0))+1
 			elif float(p.age)>=20 and float(p.age)<45:adults+=1
 		if h.members.is_empty():households.erase(id);continue
 		if adults>=2 and int(vacancy.get(h.home,0))>0 and total<MAX_RESIDENTS and rng.randf()<0.004:
@@ -242,7 +254,7 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 func snapshot()->Dictionary:
 	var trips:Array=[]
 	for t in pending:trips.append({"home":t.home,"members":t.members.duplicate(true),"duration":t.duration,"progress":t.progress})
-	return {"households":households.duplicate(true),"pending":trips,"serial":serial,"person_serial":person_serial,"day":day,"hour":hour,"moved_in":moved_in,"moved_out":moved_out,"births":births,"deaths":deaths,"rng_state":str(rng.state)}
+	return {"households":households.duplicate(true),"pending":trips,"serial":serial,"person_serial":person_serial,"day":day,"hour":hour,"moved_in":moved_in,"moved_out":moved_out,"births":births,"deaths":deaths,"death_events":death_events.duplicate(),"rng_state":str(rng.state)}
 
 func restore(data:Dictionary)->void:
 	households=data.get("households",{}) if data.get("households",{}) is Dictionary else {}
@@ -250,4 +262,5 @@ func restore(data:Dictionary)->void:
 	serial=int(data.get("serial",0));person_serial=int(data.get("person_serial",0))
 	day=int(data.get("day",1));hour=float(data.get("hour",8.0))
 	moved_in=int(data.get("moved_in",0));moved_out=int(data.get("moved_out",0));births=int(data.get("births",0));deaths=int(data.get("deaths",0))
+	death_events=data.get("death_events",{}).duplicate()
 	if data.has("rng_state"):rng.state=int(str(data.rng_state))

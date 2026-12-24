@@ -8,7 +8,9 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.9.3"
+const VERSION := "0.10"
+const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
+const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
@@ -365,6 +367,7 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	var population_button:=_button("人口",show_population)
 	top.add_child(population_button)
 	top.add_child(_button("财政",show_finance))
+	top.add_child(_button("服务",show_civic))
 	var date_panel:=_panel(Color(0.05,0.13,0.16,0.78))
 	date_status=_label("",17);date_panel.add_child(date_status);top.add_child(date_panel)
 	speed_button=_button("1×",func():construction.cycle_speed();save_game(true))
@@ -449,7 +452,7 @@ func _build_toolbar() -> void:
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
 	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	categories.add_theme_constant_override("separation",8)
-	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"]]:
+	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"],["civic","公共服务"],["education","教育"],["sanitation","垃圾与殡葬"]]:
 		var id:String=pair[0]
 		var b:=_icon_button(id,pair[1],func(): _select_category(id))
 		b.toggle_mode=true;categories.add_child(b);category_buttons[id]=b
@@ -500,7 +503,7 @@ func _select_category(id:String)->void:
 	if is_instance_valid(camera):camera.set_navigation(id=="building")
 	move_button=null
 	tool_row.visible=id!="browse"
-	toolbar_panel.offset_top=-214 if id in ["road","water","energy"] else (-150 if id!="browse" else -88)
+	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation"] else (-150 if id!="browse" else -88)
 	status_pill.visible=id!="browse"
 	for key in category_buttons:
 		category_buttons[key].set_pressed_no_signal(key==id)
@@ -512,6 +515,7 @@ func _select_category(id:String)->void:
 		"water":choices=[["utility_view","管网"],["intake","取水泵 3500"],["water_house","取水房 4400"],["outfall","排污口 3200"],["recycling","污水回收站 9200"]]
 		"energy":choices=[["utility_view","管网"],["wind","风力发电 4200"],["diesel","柴油发电 7800"]]
 		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["zone_erase","清除"]]
+		"civic","education","sanitation":choices=CIVIC_DATA.choices(id)
 		_:choices=[["browse","浏览"]]
 	for choice in choices:
 		var tool_id:String=choice[0]
@@ -520,7 +524,7 @@ func _select_category(id:String)->void:
 		b.add_theme_font_size_override("font_size",16)
 		b.toggle_mode=true;b.set_meta("tool_id",tool_id)
 		b.tooltip_text=choice[1]
-		if id in ["road","water","energy"]:
+		if id in ["road","water","energy","civic","education","sanitation"]:
 			b.icon=tool_previews.texture_for(tool_id)
 			b.icon_alignment=HORIZONTAL_ALIGNMENT_CENTER
 			b.vertical_icon_alignment=VERTICAL_ALIGNMENT_TOP
@@ -530,7 +534,7 @@ func _select_category(id:String)->void:
 		var small:=b.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
 		small.content_margin_left=9;small.content_margin_right=9
 		small.content_margin_top=7;small.content_margin_bottom=7
-		if id in ["road","water","energy"]:small.bg_color=Color("#1d3544");small.content_margin_left=7;small.content_margin_right=7
+		if id in ["road","water","energy","civic","education","sanitation"]:small.bg_color=Color("#1d3544");small.content_margin_left=7;small.content_margin_right=7
 		if construction.ZONE_TYPES.has(tool_id):
 			small.bg_color=construction.ZONE_TYPES[tool_id].darkened(0.47)
 			small.border_color=construction.ZONE_TYPES[tool_id]
@@ -681,6 +685,26 @@ func show_population()->void:
 			col.add_child(_label("居民 %06d · %s · %d 岁 · %s"%[int(resident.id),"女" if int(resident.sex)==1 else "男",int(resident.age),"已就业" if not str(resident.job).is_empty() else "未就业"],17))
 			col.add_child(_label("健康 %d%%    幸福 %d%%    家庭 %d 人"%[int(resident.health),int(resident.happy),family.members.size()],17))
 	else:col.add_child(_label("先连通高速、建住宅并接入供水供电",17))
+	col.add_child(_button("返回",close_dialog))
+
+func show_civic()->void:
+	var service=construction.civic
+	service.rebuild(construction)
+	var col:=_new_dialog(720,610)
+	col.add_child(_label("公共服务",29))
+	var operating:=0
+	for f in service.facilities.values():
+		if f.active:operating+=1
+	col.add_child(_label("运行设施 %d/%d · 治安风险 %d%% · 消防风险 %d%%"%[operating,service.facilities.size(),service.security_risk,service.fire_risk],18))
+	col.add_child(_label("已服务需求 / 实际需求 · 可用容量",17))
+	var grid:=GridContainer.new();grid.columns=2;grid.add_theme_constant_override("h_separation",25);grid.add_theme_constant_override("v_separation",9)
+	col.add_child(grid)
+	for id in CIVIC_DATA.SERVICE_NAMES:
+		var stats:Dictionary=service.summary[id]
+		var label:=_label("%s   %d/%d   ·   %d"%[CIVIC_DATA.SERVICE_NAMES[id],stats.served,stats.need,stats.capacity],18)
+		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;grid.add_child(label)
+	col.add_child(_label("积存垃圾 %d · 已处理 %d   |   待殡葬 %d · 已处理 %d"%[service.garbage_backlog,service.garbage_processed,service.death_backlog,service.deaths_processed],17))
+	col.add_child(_label("设施需接通道路、水、污水处理和电力",17))
 	col.add_child(_button("返回",close_dialog))
 
 func show_finance()->void:
@@ -1072,6 +1096,7 @@ func _self_test() -> void:
 	show_population()
 	print("CITY_POPULATION_GATEWAY_OK")
 	_test_v08_facilities()
+	_test_v10_civic()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1283,6 +1308,57 @@ func _test_v08_facilities()->void:
 	print("CITY_V08_FACILITIES_OK")
 	print("CITY_V091_VISUALS_OK")
 
+func _test_v10_civic()->void:
+	var c=construction
+	var saved_city:Dictionary=c.snapshot()
+	# Verify all fourteen models contain real three-dimensional meshes.
+	assert(CIVIC_DATA.TYPES.size()==14)
+	for id in CIVIC_DATA.TYPES:
+		var model:=CIVIC_MODELS.instance_for(id)
+		assert(model!=null and model.get_child_count()>=3)
+		for child in model.get_children():assert(child.mesh.get_aabb().size.length()>0.1)
+		model.free()
+	# Add three operating public facilities to a populated city, using the same placement path as the player.
+	for id in ["clinic","landfill","cemetery"]:
+		var built:=false
+		for x in range(890,1240,15):
+			if built:break
+			for z in [100.0,220.0]:
+				var pos:Vector2=c._snap_build_lot(Vector2(x,z),id)
+				if c.place_building(pos,id):built=true;break
+		assert(built,"Cannot place "+id)
+		var index:int=c.buildings.size()-1
+		assert(c.civic.facilities.has(index) and c.civic.facilities[index].active,"Service missing utilities: "+id)
+		assert(c.BUILD_TYPES[id].cost==CIVIC_DATA.TYPES[id].cost)
+		assert(c.slots_by_lot.has("m:%d"%index))
+	assert(c.civic.summary.health.capacity>0 and c.civic.summary.health.served>0)
+	assert(c.economy.budget(c).services>=15)
+	var home_id:String=str(c.demography.homes.keys()[0])
+	c.demography.death_events[home_id]=2
+	c.civic.last_day=c.demography.day-1;c.civic.day_tick(c)
+	assert(c.civic.garbage_processed>0 and c.civic.deaths_processed==2)
+	assert(c.civic.storage.size()==2)
+	var history:Dictionary=c.civic.snapshot()
+	var copy=c.CIVIC.new()
+	copy.restore(history,c.demography.day);assert(copy.storage==history.storage and copy.deaths_processed==2)
+	# Finite cemetery capacity cannot accept more requests after it fills.
+	var full:Dictionary=c.civic.facilities[c.buildings.size()-1]
+	c.civic.storage[full.key]=int(full.storage_limit);c.civic.rebuild(c)
+	assert(not c.civic.facilities[c.buildings.size()-1].active)
+	c.civic.restore(history,c.demography.day);c.civic.rebuild(c)
+	# A facility with no power cannot deliver service.
+	var index:int=c.buildings.size()-1;var old:Array=c.utilities.manual_service[index].duplicate()
+	c.utilities.manual_service[index][2]=false;c.civic.rebuild(c)
+	assert(not c.civic.facilities[index].active)
+	c.utilities.manual_service[index]=old;c.civic.rebuild(c)
+	for category in CIVIC_DATA.GROUPS:
+		_select_category(category)
+		assert(tool_row.get_child_count()==CIVIC_DATA.choices(category).size())
+		for b in tool_row.get_children():assert(b.icon!=null)
+	_select_category("browse");show_civic();close_dialog()
+	c.restore(saved_city);assert(save_game())
+	print("CITY_V10_CIVIC_OK")
+
 func _test_v092_signal_motion(c,net,node:int,axis:Vector2)->void:
 	# Isolated controlled intersection: stop before stripe, wait for crossing,
 	# then turn with continuous positions. Keep the actual saved city intact.
@@ -1493,6 +1569,18 @@ func _preview() -> void:
 	await get_tree().create_timer(1).timeout
 	_verify_tool_images(["road_one","road_small","road_wide","highway_2","highway_4"])
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-road-tools.png")
+	for category in CIVIC_DATA.GROUPS:
+		_select_category(category)
+		await get_tree().create_timer(1.4).timeout
+		var ids:Array=[]
+		for choice in CIVIC_DATA.choices(category):ids.append(choice[0])
+		_verify_tool_images(ids)
+		get_viewport().get_texture().get_image().save_png("/tmp/city-v10-"+category+".png")
+	_select_category("browse")
+	show_civic()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v10-services.png")
+	close_dialog()
 	show_finance()
 	await get_tree().create_timer(1).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v09-finance.png")

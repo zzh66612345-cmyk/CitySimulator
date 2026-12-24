@@ -157,6 +157,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		manual_water_group.append(water_group)
 		var demand:int=types.get(b.kind,{"demand":0}).demand
 		manual_service.append(_allocate(water_group,network.component(road),Vector3i(demand,demand,maxi(2,demand/2))))
+		if b.kind in ["landfill","incinerator"] and manual_service[-1][2]:air_pollution_sites.append({"x":b.x,"z":b.z})
 	for id in zones:
 		var z:Dictionary=zones[id]
 		var road:int=int(z.road)

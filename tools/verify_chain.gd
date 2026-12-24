@@ -16,12 +16,12 @@ func _verify()->void:
 	manager.boot()
 	await process_frame
 	await process_frame
-	if manager.current_code()!=12:
-		push_error("Expected installed V0.9.2");quit(2);return
+	if manager.current_code()!=13:
+		push_error("Expected installed V0.9.3");quit(2);return
 	current_scene.load_game()
 	var old_city=current_scene.construction
 	if old_city.demography.total<=0 or old_city.buildings.size()!=7:
-		push_error("Missing populated V0.9.2 test city");quit(5);return
+		push_error("Missing populated V0.9.3 test city");quit(5);return
 	if not current_scene.save_game():
 		push_error("Cannot persist V0.9 city");quit(5);return
 	var old_save=JSON.parse_string(FileAccess.get_file_as_string("user://city-save.json"))
@@ -33,8 +33,8 @@ func _verify()->void:
 		push_error("Upgrade activation failed");quit(3);return
 	await process_frame
 	await process_frame
-	if manager.current_code()!=13 or current_scene==null or not current_scene.get_script().resource_path.begins_with("res://updates/v13/"):
-		push_error("V0.9.3 scene did not activate");quit(4);return
+	if manager.current_code()!=14 or current_scene==null or not current_scene.get_script().resource_path.begins_with("res://updates/v14/"):
+		push_error("V0.10 scene did not activate");quit(4);return
 	current_scene.load_game()
 	var new_city=current_scene.construction
 	if new_city.roads!=old_save.construction.roads or new_city.zones!=old_save.construction.zones or new_city.buildings!=old_save.construction.buildings or new_city.funds!=int(old_save.construction.funds):

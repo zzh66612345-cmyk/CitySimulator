@@ -1,5 +1,7 @@
 extends Node
 ## Cached actual 3D models rendered once per tool, not live 3D every frame.
+const CIVIC=preload("res://scripts/civic_models.gd")
+const DATA=preload("res://scripts/civic_catalog.gd")
 const FACILITIES=preload("res://scripts/facility_models.gd")
 const ROAD_SPECS:={"road_one":[8.0,1,false],"road_small":[12.0,2,false],"road_wide":[23.0,4,false],"highway_2":[17.0,2,true],"highway_4":[27.0,4,true],"utility_view":[12.0,2,false]}
 var textures:Dictionary={}
@@ -42,7 +44,7 @@ func _road_model(kind:String)->Node3D:
 
 func texture_for(kind:String)->Texture2D:
 	if textures.has(kind):return textures[kind]
-	var model:=_road_model(kind) if ROAD_SPECS.has(kind) else FACILITIES.instance_for(kind)
+	var model:=_road_model(kind) if ROAD_SPECS.has(kind) else (CIVIC.instance_for(kind) if DATA.has(kind) else FACILITIES.instance_for(kind))
 	if model==null:return null
 	var vp:=SubViewport.new();vp.size=Vector2i(160,88);vp.transparent_bg=true;vp.own_world_3d=true
 	vp.render_target_update_mode=SubViewport.UPDATE_DISABLED;vp.msaa_3d=Viewport.MSAA_DISABLED

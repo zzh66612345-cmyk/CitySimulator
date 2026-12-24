@@ -14,6 +14,9 @@ const PEOPLE=preload("res://scripts/people_view.gd")
 const DEVELOPMENT=preload("res://scripts/development.gd")
 const CITY_LIGHTS=preload("res://scripts/city_lights.gd")
 const EFFLUENT=preload("res://scripts/effluent.gdshader")
+const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
+const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
+const CIVIC=preload("res://scripts/civic_services.gd")
 const FACILITIES=preload("res://scripts/facility_models.gd")
 const ZONE_MODELS=preload("res://scripts/zone_models.gd")
 const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"ind_low":Color("#d5ab46"),"zone_erase":Color("#d8c8aa")}
@@ -26,6 +29,20 @@ const ROAD_TYPES:={
 	"highway_4":{"width":27.0,"price":28,"lanes":4,"highway":true,"oneway":false}
 }
 const BUILD_TYPES:={
+	"crematorium":CIVIC_DATA.TYPES["crematorium"],
+	"cemetery":CIVIC_DATA.TYPES["cemetery"],
+	"incinerator":CIVIC_DATA.TYPES["incinerator"],
+	"landfill":CIVIC_DATA.TYPES["landfill"],
+	"national_library":CIVIC_DATA.TYPES["national_library"],
+	"university":CIVIC_DATA.TYPES["university"],
+	"secondary":CIVIC_DATA.TYPES["secondary"],
+	"primary":CIVIC_DATA.TYPES["primary"],
+	"prison":CIVIC_DATA.TYPES["prison"],
+	"fire_station":CIVIC_DATA.TYPES["fire_station"],
+	"government":CIVIC_DATA.TYPES["government"],
+	"hospital":CIVIC_DATA.TYPES["hospital"],
+	"clinic":CIVIC_DATA.TYPES["clinic"],
+	"police":CIVIC_DATA.TYPES["police"],
 	"house":{"radius":11.0,"cost":900,"demand":10,"population":12},
 	"shop":{"radius":15.0,"cost":1500,"demand":15,"population":0},
 	"factory":{"radius":20.0,"cost":2700,"demand":25,"population":0},
@@ -92,6 +109,7 @@ var development_clock:=0.0
 var simulation_paused:=false
 var time_speed:=1
 var economy:=ECONOMY.new()
+var civic:=CIVIC.new()
 var commute_shift:=-1
 var commute_seen:Dictionary={}
 var commute_samples:Array=[]
@@ -244,6 +262,7 @@ func select_tool(id:String)->void:
 		"recycling":status="道路旁空地 · 需要电力 · 优先处理污水"
 		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 灰色未连接"
 		_:status="单指拖动 · 双指缩放与旋转"
+	if CIVIC_DATA.has(id):status="道路旁空地 · "+CIVIC_DATA.TYPES[id].name+" · "+str(CIVIC_DATA.TYPES[id].cost)
 	changed.emit()
 
 func cancel()->void:
@@ -263,6 +282,7 @@ func tap(p:Vector2)->void:
 				var service:Array=utilities.manual_service[idx]
 				status="%s · 水%s 污水%s 电%s"%[_building_name(b.kind),"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]
 				if UTILITIES.SOURCE_CAP.has(b.kind):status=_facility_status(idx)
+				elif CIVIC_DATA.has(b.kind):status=_building_name(b.kind)+" · "+civic.description(idx)
 				elif utilities.polluted_manual(idx):status+=" · 水质污染"
 				if not FACILITIES.has(b.kind) and utilities.air_pollution_at(_point(b))>0.35:status+=" · 空气污染"
 				changed.emit()
@@ -327,6 +347,7 @@ func _mark(p:Vector2)->void:
 	add_child(marker)
 
 func _building_name(kind:String)->String:
+	if CIVIC_DATA.has(kind):return CIVIC_DATA.TYPES[kind].name
 	return {"house":"住宅","shop":"商业","factory":"工业","pump":"取水站","sewage":"污水站","power":"发电站","wind":"风力发电","diesel":"柴油发电厂","intake":"取水泵","water_house":"取水房","outfall":"排污口","recycling":"污水回收站"}.get(kind,"建筑")
 
 func _facility_status(index:int)->String:
@@ -796,6 +817,7 @@ func place_building(p:Vector2,kind:String)->bool:
 	funds-=cost;history.append("building")
 	_rebuild()
 	var extra:=""
+	if CIVIC_DATA.has(kind):extra=" · "+civic.description(buildings.size()-1)
 	if UTILITIES.SOURCE_CAP.has(kind):extra=" · "+str(utilities.facility_state.get(buildings.size()-1,{}).get("reason",""))
 	_set_status("已放置%s  −%d%s"%[_building_name(kind),cost,extra])
 	return true
@@ -820,13 +842,14 @@ func undo()->void:
 	var target:Array=roads if kind=="road" else (pipes if kind=="pipe" else buildings)
 	if not target.is_empty():
 		var data:Dictionary=target.pop_back()
+		if kind=="building" and CIVIC_DATA.has(str(data.kind)):civic.remove_building(data)
 		funds+=int(data.cost)
 	anchor=null;_remove_marker()
 	_rebuild()
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"time_speed":time_speed}
+	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"civic":civic.snapshot(),"time_speed":time_speed}
 
 func restore(data:Dictionary)->void:
 	road_signature=-1
@@ -840,6 +863,7 @@ func restore(data:Dictionary)->void:
 	development.restore(data.get("development",{}))
 	demography.restore(data.get("demography",{}))
 	economy.restore(data.get("economy",{}),demography)
+	civic.restore(data.get("civic",{}),demography.day)
 	time_speed=clampi(int(data.get("time_speed",1)),0,3)
 	fuel_billed_hour=int(data.get("fuel_billed_hour",-1));fuel_enabled=bool(data.get("fuel_enabled",true))
 	_rebuild()
@@ -881,6 +905,7 @@ func _calculate_water()->void:
 		if z.kind=="res_low":population+=maxi(4,roundi(float(z.cells.size())*3.5))
 		elif z.kind=="res_high":population+=roundi(float(z.cells.size())*16.0)
 	demography.reconcile(completed,buildings,network,utilities,development.plots)
+	civic.rebuild(self)
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -1612,6 +1637,7 @@ func _process(delta:float)->void:
 	if population_clock>=0.8:
 		var seconds:=population_clock;population_clock=0.0
 		demography.tick(seconds,development.plots,false)
+		civic.day_tick(self)
 		if demography.arrivals_changed:commute_rebuild=true
 		_sync_local_traffic()
 		_sync_commuters()
@@ -1673,8 +1699,9 @@ func _rebuild_access()->void:
 	var parcels:Dictionary=development.completed_plots()
 	for i in range(buildings.size()):
 		var b:Dictionary=buildings[i]
-		if b.kind not in ["house","shop","factory"]:continue
-		var z:=b.duplicate();var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30)}[b.kind]
+		if b.kind not in ["house","shop","factory"] and not CIVIC_DATA.has(b.kind):continue
+		var z:=b.duplicate();var size:Vector2=CIVIC_DATA.TYPES[b.kind].size if CIVIC_DATA.has(b.kind) else {"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30)}[b.kind]
+		if CIVIC_DATA.has(b.kind):size.x=minf(size.x,22.0)
 		var face:=_building_face(Vector2(b.x,b.z))
 		if int(face.road)<0:continue
 		z.width=size.x;z.depth=size.y;z.manual=true;z.road=face.road;z.rotation=face.rotation
@@ -1806,6 +1833,9 @@ func _building_draw(d:Dictionary,index:int)->void:
 	var p:=_point(d);var kind:String=d.kind
 	var face:=_building_face(p)
 	var angle:float=d.get("rotation",face.rotation)
+	if CIVIC_DATA.has(kind):
+		_draw_civic(d,index,p,angle,face)
+		return
 	if FACILITIES.has(kind):
 		_draw_facility(d,index,p,angle,face)
 		return
@@ -1873,6 +1903,15 @@ func _building_draw(d:Dictionary,index:int)->void:
 			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),2.8 if kind=="house" else 5.0,Color("#a5a8a0"),0,-0.39,false)
 		var marker_color:=Color("#47b98b") if supplied[index] else Color("#e6b15a")
 		_box(info_visual,Vector3(p.x,deck+(18 if kind!="factory" else 28),p.y),Vector3(4,3,4),marker_color)
+
+func _draw_civic(d:Dictionary,index:int,p:Vector2,angle:float,_face:Dictionary)->void:
+	var size:Vector2=CIVIC_DATA.TYPES[d.kind].size
+	var deck:=_ground_footing(p,angle,size,Color("#a4aa96"))
+	var site:=Node3D.new();site.name="Civic_"+str(index)+"_"+str(d.kind);visual.add_child(site)
+	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
+	var model:=CIVIC_MODELS.instance_for(d.kind)
+	if model!=null:site.add_child(model)
+	# The shared frontage system draws the driveway and real parking bays.
 
 func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary)->void:
 	var kind:String=d.kind
