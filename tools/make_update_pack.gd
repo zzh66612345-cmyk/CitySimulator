@@ -24,7 +24,7 @@ func _initialize() -> void:
 	if pack.pck_start(pack_path)!=OK:
 		quit(2)
 		return
-	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader"]
+	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader","facility_models.gd"]
 	for name in files:
 		var content := FileAccess.get_file_as_string("res://scripts/"+name)
 		if content.is_empty():
@@ -33,6 +33,8 @@ func _initialize() -> void:
 			return
 		content=content.replace("res://scripts/",prefix+"scripts/")
 		content=content.replace("res://assets/ui-font.otf",prefix+"ui-font.res")
+		if name=="facility_models.gd":
+			content=content.replace("res://assets/utilities/",prefix+"assets/utilities/").replace(".glb",".scn")
 		if name=="main.gd":
 			var regex:=RegEx.new()
 			regex.compile('const VERSION := "[^"]+"')
@@ -57,7 +59,17 @@ func _initialize() -> void:
 	if ResourceSaver.save(font,font_path,ResourceSaver.FLAG_COMPRESS)!=OK:
 		quit(5)
 		return
-	if pack.add_file(prefix+"ui-font.res",font_path)!=OK or pack.flush()!=OK:
+	if pack.add_file(prefix+"ui-font.res",font_path)!=OK:
+		quit(6)
+		return
+	for asset in ["wind_turbine","diesel_power","river_intake_pump","water_pump_house","sewage_outfall","wastewater_recycling"]:
+		var model:=load("res://assets/utilities/"+asset+".glb") as PackedScene
+		var model_path:=stage.path_join(asset+".scn")
+		if model==null or ResourceSaver.save(model,model_path,ResourceSaver.FLAG_COMPRESS|ResourceSaver.FLAG_BUNDLE_RESOURCES)!=OK:
+			push_error("Cannot package facility "+asset);quit(7);return
+		if pack.add_file(prefix+"assets/utilities/"+asset+".scn",model_path)!=OK:
+			quit(7);return
+	if pack.flush()!=OK:
 		quit(6)
 		return
 	var pf := FileAccess.open(pack_path,FileAccess.READ)

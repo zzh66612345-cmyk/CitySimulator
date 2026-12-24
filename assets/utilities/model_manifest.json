@@ -1,0 +1,62 @@
+[
+  {
+    "name": "wind_turbine",
+    "footprint_m": [
+      19,
+      16
+    ],
+    "shore": false,
+    "triangles": 1100,
+    "mesh_count": 2
+  },
+  {
+    "name": "diesel_power",
+    "footprint_m": [
+      43,
+      32
+    ],
+    "shore": false,
+    "triangles": 10760,
+    "mesh_count": 1
+  },
+  {
+    "name": "river_intake_pump",
+    "footprint_m": [
+      19,
+      17
+    ],
+    "shore": true,
+    "triangles": 5256,
+    "mesh_count": 1
+  },
+  {
+    "name": "water_pump_house",
+    "footprint_m": [
+      29,
+      24
+    ],
+    "shore": false,
+    "triangles": 5672,
+    "mesh_count": 1
+  },
+  {
+    "name": "sewage_outfall",
+    "footprint_m": [
+      23,
+      13
+    ],
+    "shore": true,
+    "triangles": 3596,
+    "mesh_count": 1
+  },
+  {
+    "name": "wastewater_recycling",
+    "footprint_m": [
+      59,
+      45
+    ],
+    "shore": false,
+    "triangles": 13948,
+    "mesh_count": 1
+  }
+]

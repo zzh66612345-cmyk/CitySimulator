@@ -51,6 +51,8 @@ func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:flo
 			for i in range(nx):
 				var x:=c.x-w*0.5+w*(float(i)+0.5)/nx
 				_part(z,deck,Vector3(x,y,c.y+side*(d*0.5+0.035)),Vector3(minf(1.65,w/nx*0.67),1.25 if residential else 1.8,0.10),GLASS,"detail")
+				if residential and (i+int(z.variant))%2==0:
+					_part(z,deck,Vector3(x,y-0.73,c.y+side*(d*0.5+0.13)),Vector3(minf(1.90,w/nx*0.76),0.16,0.30),Color("#c4c6bb"),"detail")
 				if residential and side>0 and f>0 and (i+f+int(z.variant))%3==0:
 					_part(z,deck,Vector3(x,y-0.83,c.y+d*0.5+0.52),Vector3(minf(2.3,w/nx*0.82),0.18,1.1),CONCRETE,"detail")
 					_part(z,deck,Vector3(x,y-0.33,c.y+d*0.5+1.02),Vector3(minf(2.3,w/nx*0.82),0.72,0.1),Color("#889da4"),"detail")
@@ -79,6 +81,7 @@ func _house(z:Dictionary,deck:float)->void:
 	_windows(z,deck,center,w,d,h)
 	if v in [0,1,2,4]:
 		var roof_height:=minf(3.3,w*0.28+0.5)
+		_part(z,deck,Vector3(center.x,h-0.04,center.y),Vector3(w+0.95,0.17,d+0.9),ROOFS[v].darkened(0.16))
 		_part(z,deck,Vector3(center.x,h+roof_height*0.5,center.y),Vector3(w+0.9,roof_height,d+0.9),ROOFS[v],"roof")
 		_part(z,deck,Vector3(w*0.24,h+roof_height*0.66,center.y-d*0.2),Vector3(0.8,2.4,0.8),Color("#936c59"))
 	else:
@@ -87,6 +90,12 @@ func _house(z:Dictionary,deck:float)->void:
 		_block(z,deck,Vector2(-w*0.24,center.y-d*0.08),wing_w,d*0.80,2.8,wall.lightened(0.09),h)
 		_part(z,deck,Vector3(0,h+0.22,center.y),Vector3(w+0.65,0.44,d+0.65),ROOFS[v])
 	_entry(z,deck,w,d,center)
+	# A recessed-looking covered entrance and a porch support give houses depth.
+	var entrance_z:float=center.y+d*0.5
+	if pd*0.46>entrance_z+1.3:
+		_part(z,deck,Vector3(0,2.57,entrance_z+0.65),Vector3(minf(3.2,w*0.40),0.22,1.7),ROOFS[v])
+		for side in [-1.0,1.0]:
+			_part(z,deck,Vector3(side*minf(1.33,w*0.16),1.25,entrance_z+1.22),Vector3(0.18,2.5,0.18),Color("#d5d3c7"),"detail")
 	if pw>=17 and pd>=17:
 		# Separate garage / driveway with yard, rather than another tiny house.
 		var gx:=pw*0.32
@@ -191,6 +200,14 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 	_part(z,deck,Vector3(mx+w*0.27,mast,mz),Vector3(w*0.82,0.36,0.42),Color("#d1a443"))
 	_part(z,deck,Vector3(mx+w*0.60,mast*0.75,mz),Vector3(0.08,mast*0.5,0.08),DARK)
 	_part(z,deck,Vector3(w*0.25,0.48,d*0.25),Vector3(2.1,0.96,2.0),Color("#bd8c45"))
+	# Construction materials, temporary site hut and crane counterweight.
+	for i in range(3):
+		_part(z,deck,Vector3(w*0.30,0.22+float(i)*0.23,-d*0.32),Vector3(minf(w*0.17,2.1),0.21,2.0),Color("#b8a68b"),"detail")
+	_part(z,deck,Vector3(mx-w*0.10,mast-0.28,mz),Vector3(minf(w*0.15,2.4),0.75,0.82),Color("#8a8981"),"detail")
+	if w>=20 and d>=20:
+		_part(z,deck,Vector3(w*0.31,1.1,d*0.29),Vector3(2.4,2.2,3.6),Color("#9daeb1"))
+		_part(z,deck,Vector3(w*0.31,2.25,d*0.29),Vector3(2.55,0.19,3.75),Color("#687d84"))
+		_part(z,deck,Vector3(w*0.31,1.37,d*0.29+1.83),Vector3(1.3,0.83,0.08),GLASS,"detail")
 
 func draw(parent:Node3D,plots:Dictionary,development)->void:
 	batches.clear()

@@ -171,3 +171,26 @@ func route_length(points:Array)->float:
 	var length:=0.0
 	for i in range(points.size()-1):length+=Vector2(points[i]).distance_to(Vector2(points[i+1]))
 	return length
+
+## Background through-traffic is strictly highway-only, never on a local ramp/dead end.
+func through_routes()->Array:
+	var result:Array=[]
+	for start in gateways:
+		var queue:Array[int]=[start];var visited:Dictionary={start:-1};var head:=0
+		var end:=-1
+		while head<queue.size():
+			var node:int=queue[head];head+=1
+			if node!=start and gateways.has(node):
+				end=node;break
+			for e_id in outgoing.get(node,[]):
+				var e:Dictionary=edges[e_id]
+				if not str(roads[e.road].kind).begins_with("highway") or visited.has(e.b):continue
+				visited[e.b]=e_id;queue.append(e.b)
+		if end<0:continue
+		var route:Array[int]=[]
+		var cursor:=end
+		while cursor!=start:
+			var edge_id:int=visited[cursor]
+			route.push_front(edge_id);cursor=edges[edge_id].a
+		if not route.is_empty():result.append(route)
+	return result

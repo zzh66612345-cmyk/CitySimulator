@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.7"
+const VERSION := "0.8"
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -441,7 +441,7 @@ func _build_toolbar() -> void:
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
 	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	categories.add_theme_constant_override("separation",8)
-	for pair in [["browse","浏览"],["road","道路"],["water","市政设施"],["building","分区"]]:
+	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"]]:
 		var id:String=pair[0]
 		var b:=_icon_button(id,pair[1],func(): _select_category(id))
 		b.toggle_mode=true;categories.add_child(b);category_buttons[id]=b
@@ -501,7 +501,8 @@ func _select_category(id:String)->void:
 	var choices:Array=[]
 	match id:
 		"road":choices=[["road_one","单行道"],["road_small","双车道"],["road_wide","四车道"],["highway_2","双道高速"],["highway_4","四道高速"]]
-		"water":choices=[["utility_view","管网"],["pump","取水站 3500"],["sewage","污水站 4800"],["power","发电站 6000"]]
+		"water":choices=[["utility_view","管网"],["intake","取水泵 3500"],["water_house","取水房 4400"],["outfall","排污口 3200"],["recycling","污水回收站 9200"]]
+		"energy":choices=[["utility_view","管网"],["wind","风力发电 4200"],["diesel","柴油发电 7800"]]
 		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["zone_erase","清除"]]
 		_:choices=[["browse","浏览"]]
 	for choice in choices:
@@ -1011,12 +1012,69 @@ func _self_test() -> void:
 	assert(sky_material!=null and game_env.background_mode==Environment.BG_SKY)
 	show_population()
 	print("CITY_POPULATION_GATEWAY_OK")
+	_test_v08_facilities()
 	pause_menu()
 	show_settings()
 	show_logs()
 	show_menu()
 	print("CITY_SELF_TEST_OK")
 	get_tree().quit()
+
+func _test_v08_facilities()->void:
+	start_game({}, {}, true)
+	var c=construction
+	assert(c.network.through_routes().size()==2 and c.cars.size()>=20 and c.local_traffic_size==0)
+	assert(c.demography.total==0 and c.demography.pending.is_empty())
+	# Repeatedly move background cars through highway junctions and world exits.
+	for step in range(18):
+		for car in c.cars:car.distance=float(c.network.edges[int(car.edge)].length)-0.01
+		c._advance_traffic(0.25)
+		for car in c.cars:
+			assert(not car.local and int(c.network.edges[int(car.edge)].road)==0)
+	c.demography.tick(25.0,c.development.plots)
+	assert(c.demography.total==0 and c.demography.pending.is_empty())
+	print("CITY_THROUGH_TRAFFIC_OK")
+	var z:=160.0
+	var x:float=terrain.river_x(z)+terrain.river_width(z)+60.0
+	var z2:=310.0
+	var x2:float=terrain.river_x(z2)+terrain.river_width(z2)+60.0
+	assert(c.place_road(Vector2(850,z),Vector2(x,z),"road_small"))
+	assert(c.place_road(Vector2(x,z),Vector2(x2,z2),"road_small"))
+	assert(c.place_building(Vector2(x,z),"intake"))
+	assert(c.water_capacity==0 and not c.utilities.facility_state[0].active)
+	assert(c.place_building(Vector2(1030,220),"wind"))
+	assert(c.wind_rotors.size()==1 and c.electricity_capacity>0 and c.water_capacity==180)
+	assert(c.place_building(Vector2(1150,220),"diesel"))
+	assert(c.electricity_capacity>420)
+	assert(c.place_building(Vector2(980,100),"water_house"))
+	assert(c.water_capacity==360)
+	assert(c.place_building(Vector2(x2,z2),"outfall"))
+	assert(c.sewage_capacity==220)
+	assert(c.place_building(Vector2(1040,105),"house"))
+	assert(c.utilities.manual_service[-1]==[true,true,true] and c.utilities.pollution_sites.size()==1)
+	assert(c.place_building(Vector2(1155,75),"recycling"))
+	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty())
+	assert(c.demography.accessible_capacity==12)
+	var before_fuel:int=c.funds
+	c.fuel_billed_hour=-1;c._tick_utilities()
+	assert(c.funds==before_fuel-35)
+	c._tick_utilities();assert(c.funds==before_fuel-35)
+	for i in range(48):c.demography.tick(3.1,c.development.plots)
+	assert(c.demography.total>0)
+	c._sync_local_traffic();assert(c.local_traffic_size>0)
+	var saved_city:Dictionary=c.snapshot()
+	assert(save_game());show_menu();load_game();c=construction
+	assert(c.buildings.size()==7 and c.demography.total>0 and c.wind_rotors.size()==1)
+	assert(c.funds==int(saved_city.funds))
+	for i in range(c.buildings.size()):
+		var actual:Dictionary=c.buildings[i];var saved:Dictionary=saved_city.buildings[i]
+		assert(actual.kind==saved.kind and int(actual.cost)==int(saved.cost))
+		assert(Vector2(actual.x,actual.z).distance_to(Vector2(saved.x,saved.z))<0.001)
+		assert(absf(float(actual.rotation)-float(saved.rotation))<0.00001)
+	_select_category("energy");assert(category_buttons.has("energy") and tool_row.get_child_count()==3)
+	_select_category("water");assert(tool_row.get_child_count()==5)
+	_select_category("browse")
+	print("CITY_V08_FACILITIES_OK")
 
 func _preview() -> void:
 	await get_tree().create_timer(2).timeout
@@ -1125,4 +1183,30 @@ func _preview() -> void:
 	construction.demography.hour=18.3;_update_sky()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-sunset.png")
+	start_game({}, {}, true)
+	var x:float=terrain.river_x(160)+terrain.river_width(160)+60.0
+	var x2:float=terrain.river_x(310)+terrain.river_width(310)+60.0
+	construction.place_road(Vector2(850,160),Vector2(x,160),"road_small")
+	construction.place_road(Vector2(x,160),Vector2(x2,310),"road_small")
+	assert(construction.place_building(Vector2(x,160),"intake"))
+	assert(construction.place_building(Vector2(1030,220),"wind"))
+	assert(construction.place_building(Vector2(1150,220),"diesel"))
+	assert(construction.place_building(Vector2(980,100),"water_house"))
+	assert(construction.place_building(Vector2(x2,310),"outfall"))
+	assert(construction.place_building(Vector2(1155,75),"recycling"))
+	construction.demography.hour=11.0;_update_sky()
+	camera.view_mode="auto";camera.focus=Vector3(1060,0,152);camera.distance=260;camera.yaw=0.2;camera.update_pose()
+	_select_category("energy")
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-energy.png")
+	_select_category("water")
+	var loc:Dictionary=construction.buildings[0];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=80;camera.yaw=-1.65;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-intake.png")
+	loc=construction.buildings[4];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=85;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-outfall.png")
+	loc=construction.buildings[5];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=115;camera.yaw=0.4;camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-recycling.png")
 	get_tree().quit()

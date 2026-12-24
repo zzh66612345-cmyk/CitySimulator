@@ -1,6 +1,12 @@
 extends RefCounted
+## Water, sewage and energy follow connected roads. New pumping/treatment equipment consumes power.
 const GEO=preload("res://scripts/road_geometry.gd")
-const SOURCE_CAP:={"pump":Vector3i(180,0,0),"sewage":Vector3i(0,260,0),"power":Vector3i(0,0,320)}
+const SOURCE_CAP:={
+	"pump":Vector3i(180,0,0),"sewage":Vector3i(0,260,0),"power":Vector3i(0,0,320),
+	"wind":Vector3i(0,0,160),"diesel":Vector3i(0,0,420),"intake":Vector3i(180,0,0),
+	"water_house":Vector3i(180,0,0),"outfall":Vector3i(0,220,0),"recycling":Vector3i(0,420,0)
+}
+const FACILITY_LOAD:={"intake":14,"water_house":18,"outfall":6,"recycling":26}
 var capacity:=Vector3i.ZERO
 var used:=Vector3i.ZERO
 var road_service:Array=[]
@@ -12,6 +18,14 @@ var remaining:Dictionary={}
 var road_water_group:Array[int]=[]
 var pipe_groups:Array[int]=[]
 var parents:Array[int]=[]
+var facility_state:Dictionary={}
+var pollution_sites:Array=[]
+var wind_factor:=0.8
+var water_reserve:Dictionary={}
+var sewage_treatment:Dictionary={}
+var outfall_load:Dictionary={}
+var polluted_groups:Dictionary={}
+var manual_water_group:Array[int]=[]
 
 func _root(i:int)->int:
 	while parents[i]!=i:
@@ -32,17 +46,23 @@ func _near_paths(a:Array[Vector2],b:Array[Vector2],d:float)->bool:
 
 func _consume(group:String,need:int)->bool:
 	if int(remaining.get(group,0))<need:return false
-	remaining[group]=int(remaining[group])-need
+	remaining[group]=int(remaining.get(group,0))-need
 	return true
 
-func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary)->void:
+func _add(group:String,value:int)->void:
+	if value<=0:return
+	components[group]=int(components.get(group,0))+value
+	remaining[group]=int(remaining.get(group,0))+value
+
+func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true)->void:
 	capacity=Vector3i.ZERO;used=Vector3i.ZERO;components.clear();remaining.clear();road_service.clear();manual_service.clear();zone_service.clear();pipe_power.clear();parents.clear();road_water_group.clear();pipe_groups.clear()
+	facility_state.clear();pollution_sites.clear();water_reserve.clear();sewage_treatment.clear();outfall_load.clear();polluted_groups.clear();manual_water_group.clear()
+	wind_factor=clampf(0.74+0.18*sin((float(day)*24+hour)*0.27)+0.08*sin(hour*0.93),0.48,1.0)
 	var count:=roads.size()
 	var pipe_paths:Array=[]
 	for p in pipes:pipe_paths.append(GEO.points(p))
 	for i in range(count+pipes.size()):parents.append(i)
-	for i in range(count):
-		_merge(i,network.component(i))
+	for i in range(count):_merge(i,network.component(i))
 	for i in range(pipes.size()):
 		var pp:Array[Vector2]=pipe_paths[i]
 		for r in range(count):
@@ -51,40 +71,88 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			if _near_paths(pp,pipe_paths[j],12):_merge(count+i,count+j)
 	for i in range(count):road_water_group.append(_root(i))
 	for i in range(pipes.size()):pipe_groups.append(_root(count+i))
-	# Source capacity joins exactly one connected network, never teleports to isolated roads.
-	for b in buildings:
-		if not SOURCE_CAP.has(b.kind):continue
-		var cap:Vector3i=SOURCE_CAP[b.kind]
-		capacity+=cap
+	var facility_indices:Array[int]=[]
+	for i in range(buildings.size()):
+		var b:Dictionary=buildings[i];var kind:String=b.kind
+		if not SOURCE_CAP.has(kind):continue
 		var point:=Vector2(float(b.x),float(b.z))
-		var road:int=network.nearest(point,float(b.radius)+55)
-		if b.kind=="pump":
-			var group:=road_water_group[road] if road>=0 else -1
-			var best:=22.0
-			for i in range(pipes.size()):
-				var dist:=GEO.distance(point,pipe_paths[i])
-				if dist<best:best=dist;group=pipe_groups[i]
-			if group>=0:
-				var key:="w%d"%group
-				components[key]=int(components.get(key,0))+cap.x
-		elif road>=0:
-			var key:=("s" if b.kind=="sewage" else "e")+str(network.component(road))
-			components[key]=int(components.get(key,0))+(cap.y if b.kind=="sewage" else cap.z)
-	remaining=components.duplicate()
+		var road:int=network.nearest(point,float(b.radius)+55,true)
+		# Legacy V0.7 sources were allowed to connect to a highway or separate water pipe.
+		if kind in ["pump","sewage","power"]:road=network.nearest(point,float(b.radius)+55)
+		var group:=road_water_group[road] if road>=0 else -1
+		var best:=minf(22.0, float(b.radius)+5)
+		if kind in ["pump","intake"]:
+			for j in range(pipes.size()):
+				var dist:=GEO.distance(point,pipe_paths[j])
+				if dist<best:best=dist;group=pipe_groups[j]
+		facility_state[i]={"kind":kind,"road":road,"component":network.component(road),"water_group":group,"active":false,"output":0,"load":0,"reason":"未接入道路"}
+		facility_indices.append(i)
+	# Build electricity sources first, before utility engines and buildings reserve load.
+	for i in facility_indices:
+		var s:Dictionary=facility_state[i];var kind:String=s.kind
+		if kind not in ["wind","diesel","power"]:continue
+		var cap:int=SOURCE_CAP[kind].z
+		if kind=="wind":cap=roundi(float(cap)*wind_factor)
+		if kind=="diesel" and not fuel_available:s.reason="燃料预算不足";continue
+		if kind=="power":capacity.z+=cap
+		if int(s.component)<0:continue
+		if kind!="power":capacity.z+=cap
+		_add("e%d"%s.component,cap);s.active=true;s.output=cap;s.reason="运行中"
+	# Legacy supply remains compatible. A new intake can supply 180 alone, or up to
+	# 360 when a powered pressure station on the SAME system unlocks its reserve.
+	for phase in [0,1]:
+		for i in facility_indices:
+			var s:Dictionary=facility_state[i];var kind:String=s.kind
+			if (phase==0 and kind not in ["pump","sewage","intake","outfall","recycling"]) or (phase==1 and kind!="water_house"):continue
+			var c:int=s.component;var w:int=s.water_group
+			var cap:Vector3i=SOURCE_CAP[kind]
+			if kind=="pump":
+				capacity.x+=cap.x
+				if w>=0:_add("w%d"%w,cap.x);s.active=true;s.output=cap.x;s.reason="运行中"
+				continue
+			if kind=="sewage":
+				capacity.y+=cap.y
+				if c>=0:
+					_add("s%d"%c,cap.y);s.active=true;s.output=cap.y;s.reason="运行中"
+					sewage_treatment[c]=int(sewage_treatment.get(c,0))+cap.y
+				continue
+			if c<0:continue
+			if kind in ["intake","water_house"] and w<0:s.reason="未接入供水管网";continue
+			var extra:=0
+			if kind=="water_house":
+				extra=mini(cap.x,int(water_reserve.get(w,0)))
+				if extra<=0:s.reason="无可加压的取水水源";continue
+			var load:int=FACILITY_LOAD[kind]
+			if not _consume("e%d"%c,load):s.reason="缺电";continue
+			used.z+=load;s.load=load;s.active=true;s.reason="运行中"
+			if kind=="intake":
+				_add("w%d"%w,cap.x);capacity.x+=cap.x;s.output=cap.x
+				water_reserve[w]=int(water_reserve.get(w,0))+cap.x
+			elif kind=="water_house":
+				water_reserve[w]=int(water_reserve[w])-extra
+				_add("w%d"%w,extra);capacity.x+=extra;s.output=extra
+			else:
+				_add("s%d"%c,cap.y);capacity.y+=cap.y;s.output=cap.y
+				if kind=="recycling":sewage_treatment[c]=int(sewage_treatment.get(c,0))+cap.y
 	for i in range(count):
 		var c:int=network.component(i)
 		road_service.append([int(components.get("w%d"%road_water_group[i],0))>0,int(components.get("s%d"%c,0))>0,int(components.get("e%d"%c,0))>0])
 	for i in range(pipes.size()):pipe_power.append(int(components.get("w%d"%pipe_groups[i],0))>0)
-	for b in buildings:
-		if SOURCE_CAP.has(b.kind):manual_service.append([true,true,true]);continue
+	for i in range(buildings.size()):
+		var b:Dictionary=buildings[i]
+		if SOURCE_CAP.has(b.kind):
+			var s:Dictionary=facility_state[i];var c:int=s.component;var w:int=s.water_group
+			manual_water_group.append(w)
+			manual_service.append([w>=0 and int(components.get("w%d"%w,0))>0,c>=0 and int(components.get("s%d"%c,0))>0,c>=0 and int(components.get("e%d"%c,0))>0]);continue
 		var p:=Vector2(float(b.x),float(b.z))
 		var road:int=network.nearest(p,float(b.radius)+55)
 		var water_group:=road_water_group[road] if road>=0 else -1
 		var best:=float(b.radius)+42
-		for i in range(pipes.size()):
-			if not pipe_power[i]:continue
-			var dist:=GEO.distance(p,pipe_paths[i])
-			if dist<best:best=dist;water_group=pipe_groups[i]
+		for j in range(pipes.size()):
+			if not pipe_power[j]:continue
+			var dist:=GEO.distance(p,pipe_paths[j])
+			if dist<best:best=dist;water_group=pipe_groups[j]
+		manual_water_group.append(water_group)
 		var demand:int=types.get(b.kind,{"demand":0}).demand
 		manual_service.append(_allocate(water_group,network.component(road),Vector3i(demand,demand,maxi(2,demand/2))))
 	for id in zones:
@@ -95,6 +163,29 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var cell_count:int=z.get("cells",[id]).size()
 		var demand:=maxi(2,roundi(float(cell_count)*(2.5 if z.kind=="res_low" else (7.0 if z.kind=="res_high" else (3.5 if z.kind=="com_low" else (5.0 if z.kind=="ind_low" else 8.0))))))
 		zone_service[id]=_allocate(road_water_group[road],network.component(road),Vector3i(demand,demand,maxi(3,demand/2)))
+	# Treatment is prioritised over untreated discharges, per joined road system.
+	for i in facility_indices:
+		var s:Dictionary=facility_state[i]
+		if s.kind!="outfall" or not s.active:continue
+		var c:int=s.component;var key:="s%d"%c
+		var actual:=maxi(0,int(components.get(key,0))-int(remaining.get(key,0))-int(sewage_treatment.get(c,0))-int(outfall_load.get(c,0)))
+		var flow:=mini(int(s.output),actual);outfall_load[c]=int(outfall_load.get(c,0))+flow
+		s.discharge=flow
+		if flow>0:pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z,"amount":flow})
+	# A downstream intake within the visible contamination reach taints its own water network.
+	for i in facility_indices:
+		var s:Dictionary=facility_state[i]
+		if s.kind not in ["intake","pump"] or not s.active:continue
+		for source in pollution_sites:
+			var delta:float=float(buildings[i].z)-float(source.z)
+			if delta>0 and delta<minf(310.0,65.0+float(source.amount)*2.2):
+				polluted_groups[int(s.water_group)]=true;s.polluted=true;break
+
+func polluted_road(road:int)->bool:
+	return road>=0 and road<road_water_group.size() and polluted_groups.has(road_water_group[road])
+
+func polluted_manual(index:int)->bool:
+	return index>=0 and index<manual_water_group.size() and polluted_groups.has(manual_water_group[index])
 
 func _allocate(water:int,component:int,demand:Vector3i)->Array:
 	var w:=water>=0 and _consume("w%d"%water,demand.x)

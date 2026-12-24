@@ -66,12 +66,12 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		var p:Dictionary=plots[id]
 		var hc:=_home_capacity(p);var jc:=_job_capacity(p)
 		var service:Array=utilities.zone_service.get(id,[false,false,false])
-		if hc>0:_add_home(id,p,hc,network,service)
+		if hc>0:_add_home(id,p,hc,network,service,utilities.polluted_road(int(p.road)))
 		if jc>0:_add_job(id,p,jc,network)
 	for i in range(buildings.size()):
 		var p:Dictionary=buildings[i].duplicate();p.road=network.nearest(Vector2(p.x,p.z),float(p.radius)+55,true)
 		var id:="m:%d"%i
-		if p.kind=="house":_add_home(id,p,12,network,utilities.manual_service[i])
+		if p.kind=="house":_add_home(id,p,12,network,utilities.manual_service[i],utilities.polluted_manual(i))
 		var jc:=_job_capacity(p)
 		if jc>0:_add_job(id,p,jc,network)
 	# A demolished home is not a ghost resident: move the household, or leave the city.
@@ -97,10 +97,10 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 	_stats(active_plots)
 	initialized=true
 
-func _add_home(id:String,p:Dictionary,cap:int,network,service:Array)->void:
+func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:bool=false)->void:
 	var road:=int(p.road)
 	var route:Array[Vector2]=network.arrival_route(road,Vector2(p.x,p.z))
-	homes[id]={"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"route":route,"eligible":route.size()>1 and service[0] and service[2]}
+	homes[id]={"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"route":route,"polluted":polluted,"eligible":route.size()>1 and service[0] and service[2]}
 
 func _add_job(id:String,p:Dictionary,cap:int,network)->void:
 	workplaces[id]={"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"road":p.road}
@@ -180,13 +180,14 @@ func _day_tick()->void:
 		var home:Dictionary=homes.get(h.home,{})
 		if home.is_empty():continue
 		var service:Array=home.service
-		var happy_target:=80+(7 if service[1] else -15)+(6 if service[0] else -22)+(5 if service[2] else -20)
+		var polluted:bool=home.get("polluted",false)
+		var happy_target:=80-(16 if polluted else 0)+(7 if service[1] else -15)+(6 if service[0] else -22)+(5 if service[2] else -20)
 		var adults:=0
 		for idx in range(h.members.size()-1,-1,-1):
 			var p:Dictionary=h.members[idx]
 			p.age=float(p.age)+0.02 # 50 simulated days per year.
 			p.happy=clampi(roundi(lerpf(float(p.happy),happy_target-(12 if float(p.age)>=18 and float(p.age)<65 and str(p.job).is_empty() else 0),0.2)),0,100)
-			p.health=clampi(int(p.health)+(1 if service[0] and service[1] else -1),15,100)
+			p.health=clampi(int(p.health)+(-2 if polluted else (1 if service[0] and service[1] else -1)),15,100)
 			if float(p.age)>75 and rng.randf()<0.0015+maxf(0.0,float(p.age)-80)*0.001:
 				h.members.remove_at(idx);deaths+=1
 			elif float(p.age)>=20 and float(p.age)<45:adults+=1

@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.7'
-      GAME_VERSION_CODE: '8'
+      GAME_VERSION: '0.8'
+      GAME_VERSION_CODE: '9'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -40,6 +40,8 @@ jobs:
           godot --headless --editor --import --quit 2>&1 | tee build/import.log
           XDG_DATA_HOME="$(mktemp -d)" timeout 180 godot --headless --path . -- --self-test 2>&1 | tee build/test.log
           grep -q CITY_SELF_TEST_OK build/test.log
+          grep -q CITY_THROUGH_TRAFFIC_OK build/test.log
+          grep -q CITY_V08_FACILITIES_OK build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
       - name: Pack and verify V0.1.1 compatibility
         run: |
@@ -62,32 +64,32 @@ jobs:
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.6 to V0.7 upgrade and old save
+      - name: Verify V0.7 to V0.8 upgrade and old save
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v06" d3112d103112c6017891a786a5050fd1afac3cb4
-          godot --headless --path "$RUNNER_TEMP/city-v06" --editor --import --quit 2>&1 | tee build/v06-import.log
-          mkdir -p "$RUNNER_TEMP/v06-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v06" --script tools/make_update_pack.gd -- 7 0.6 "$RUNNER_TEMP/v06-pack"
+          git worktree add --detach "$RUNNER_TEMP/city-v07" fe5a870ac4b848905e80619deec95ee21e356c5b
+          godot --headless --path "$RUNNER_TEMP/city-v07" --editor --import --quit 2>&1 | tee build/v07-import.log
+          mkdir -p "$RUNNER_TEMP/v07-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v07" --script tools/make_update_pack.gd -- 8 0.7 "$RUNNER_TEMP/v07-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v06-pack/city-update-v7.json" "$RUNNER_TEMP/v06-pack/city-update-v7.pck" 2>&1 | tee build/install-v06.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.6' build/install-v06.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v07-pack/city-update-v8.json" "$RUNNER_TEMP/v07-pack/city-update-v8.pck" 2>&1 | tee build/install-v07.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.7' build/install-v07.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v8.json" "$PWD/build/city-update-v8.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v9.json" "$PWD/build/city-update-v9.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
-          ! grep -E 'SCRIPT ERROR|Parse Error' build/v06-import.log build/install-v06.log build/chain.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/v07-import.log build/install-v07.log build/chain.log
       - name: Render preview
         run: |
           set -euo pipefail
           XDG_DATA_HOME="$(mktemp -d)" timeout 420 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
           ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/render-preview.log
-          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png build/
+          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.7-Update
+          name: CitySimulator-V0.8-Update
           path: |
-            build/city-update-v8.json
-            build/city-update-v8.pck
+            build/city-update-v9.json
+            build/city-update-v9.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -107,10 +109,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.7-Update
+          name: CitySimulator-V0.8-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.7-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.7)" --notes "新地图对外高速、家庭和居民人口、真实路线迁入车辆、就业、工业分区、动态需求、近景原创亚洲居民、天空云层昼夜。兼容 V0.6 存档，游戏内更新。" release/*
+          gh release create "v0.8-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.8)" --notes "高速过境车辆与迁入车辆分离；六种原创3D公共设施、独立电力和水系统、供电负荷、风力、柴油燃料、污水回收与河流污染、建筑施工细节。兼容 V0.7 存档，游戏内更新。" release/*
