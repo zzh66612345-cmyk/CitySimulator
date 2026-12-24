@@ -1,6 +1,6 @@
 extends Camera3D
 var focus := Vector3(350.0,20.0,150.0)
-var distance := 5800.0
+var distance := 4700.0
 var yaw := deg_to_rad(22.0)
 var pitch := deg_to_rad(57.0)
 var touches := {}
@@ -84,7 +84,7 @@ func snapshot() -> Dictionary:
 func restore(data: Dictionary) -> void:
 	focus.x = float(data.get("x",350))
 	focus.z = float(data.get("z",150))
-	distance = float(data.get("distance",5800))
+	distance = float(data.get("distance",4700))
 	yaw = float(data.get("yaw",deg_to_rad(22.0)))
 	pitch = float(data.get("pitch",deg_to_rad(57.0)))
 	update_pose()

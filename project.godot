@@ -3,10 +3,16 @@ config_version=5
 
 [application]
 config/name="城市模拟器"
-config/version="0.1"
-run/main_scene="res://main.tscn"
+config/version="0.1.1"
+run/main_scene="res://bootstrap.tscn"
 config/features=PackedStringArray("4.5","GL Compatibility")
 config/icon="res://assets/icon.png"
+
+[autoload]
+UpdateManager="*res://scripts/update_manager.gd"
+
+[citysimulator]
+base_version_code=2
 
 [display]
 window/size/viewport_width=1280
@@ -26,4 +32,4 @@ renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
 textures/default_filters/use_nearest_mipmap_filter=false
 anti_aliasing/quality/msaa_3d=0
-environment/defaults/default_clear_color=Color(0.65,0.76,0.83,1)
+environment/defaults/default_clear_color=Color(0.20,0.34,0.40,1)

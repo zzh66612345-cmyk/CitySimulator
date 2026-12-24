@@ -1,0 +1,71 @@
+extends SceneTree
+## Build a self-contained small gameplay PCK. Bootstrap and native APK are excluded.
+func _initialize() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.size()<3:
+		push_error("Usage: --script tools/make_update_pack.gd -- CODE VERSION OUTPUT_DIRECTORY")
+		quit(1)
+		return
+	var code := int(args[0])
+	var version := args[1]
+	var out := ProjectSettings.globalize_path(args[2])
+	if not out.is_absolute_path():
+		out=ProjectSettings.globalize_path("res://"+out)
+	DirAccess.make_dir_recursive_absolute(out)
+	var stage := out.path_join("stage")
+	DirAccess.make_dir_recursive_absolute(stage)
+	var ignore := FileAccess.open(stage.path_join(".gdignore"),FileAccess.WRITE)
+	if ignore:
+		ignore.close()
+	var prefix := "res://updates/v%d/"%code
+	var pack_name := "city-update-v%d.pck"%code
+	var pack_path := out.path_join(pack_name)
+	var pack := PCKPacker.new()
+	if pack.pck_start(pack_path)!=OK:
+		quit(2)
+		return
+	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader"]
+	for name in files:
+		var content := FileAccess.get_file_as_string("res://scripts/"+name)
+		if content.is_empty():
+			push_error("Missing source: "+name)
+			quit(3)
+			return
+		content=content.replace("res://scripts/",prefix+"scripts/")
+		content=content.replace("res://assets/ui-font.otf",prefix+"ui-font.res")
+		if name=="main.gd":
+			var regex:=RegEx.new()
+			regex.compile('const VERSION := "[^"]+"')
+			content=regex.sub(content,'const VERSION := "'+version+'"')
+		var path := stage.path_join(name)
+		var f := FileAccess.open(path,FileAccess.WRITE)
+		f.store_string(content)
+		f.close()
+		if pack.add_file(prefix+"scripts/"+name,path)!=OK:
+			quit(4)
+			return
+	var scene_content := FileAccess.get_file_as_string("res://main.tscn").replace("res://scripts/",prefix+"scripts/")
+	var scene_path := stage.path_join("main.tscn")
+	var f := FileAccess.open(scene_path,FileAccess.WRITE)
+	f.store_string(scene_content)
+	f.close()
+	if pack.add_file(prefix+"main.tscn",scene_path)!=OK:
+		quit(4)
+		return
+	var font := load("res://assets/ui-font.otf")
+	var font_path := stage.path_join("ui-font.res")
+	if ResourceSaver.save(font,font_path,ResourceSaver.FLAG_COMPRESS)!=OK:
+		quit(5)
+		return
+	if pack.add_file(prefix+"ui-font.res",font_path)!=OK or pack.flush()!=OK:
+		quit(6)
+		return
+	var pf := FileAccess.open(pack_path,FileAccess.READ)
+	var size := pf.get_length()
+	pf.close()
+	var manifest := {"schema":1,"min_base_code":2,"version_code":code,"version":version,"pack_name":pack_name,"entry":prefix+"main.tscn","bytes":size,"sha256":FileAccess.get_sha256(pack_path)}
+	var meta := FileAccess.open(out.path_join("city-update-v%d.json"%code),FileAccess.WRITE)
+	meta.store_string(JSON.stringify(manifest,"\t"))
+	meta.close()
+	print("CITY_PACK_OK ",pack_path," ",size)
+	quit()

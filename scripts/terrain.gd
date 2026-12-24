@@ -50,14 +50,14 @@ func _terrain_color(x: float, z: float, h: float, normal: Vector3) -> Color:
 	var d: float = abs(x-river_x(z))/river_width(z)
 	var n: float = noise.get_noise_2d(x*3.7,z*3.7) * 0.5 + 0.5
 	var f: float = detail.get_noise_2d(x,z) * 0.5 + 0.5
-	var color: Color = Color("#536f39").lerp(Color("#91a75c"), n)
-	color = color.lerp(Color("#698347"), f * 0.28)
+	var color: Color = Color("#375628").lerp(Color("#77964a"), n)
+	color = color.lerp(Color("#54763c"), f * 0.28)
 	if h > 220.0:
-		color = color.lerp(Color("#747664"), smoothstep(220.0,510.0,h)*0.55)
+		color = color.lerp(Color("#696b58"), smoothstep(220.0,510.0,h)*0.55)
 	if normal.y < 0.88:
-		color = color.lerp(Color("#828075"), smoothstep(0.88,0.55,normal.y)*0.85)
+		color = color.lerp(Color("#777666"), smoothstep(0.88,0.55,normal.y)*0.85)
 	if d < 1.45:
-		color = Color("#807557").lerp(color, smoothstep(0.98,1.45,d))
+		color = Color("#766748").lerp(color, smoothstep(0.98,1.45,d))
 	return color
 
 func _build_terrain() -> void:
@@ -168,12 +168,12 @@ func _build_vegetation() -> void:
 			continue
 		if abs(x-850)<720 and abs(z)<1000 and rng.randf()>0.10:
 			continue
-		var height := rng.randf_range(12.0,24.0)
+		var height := rng.randf_range(15.0,27.0)
 		var angle := rng.randf_range(0,TAU)
 		var rotation := Basis(Vector3.UP,angle)
 		trunks.append(Transform3D(rotation.scaled(Vector3(height*0.065,height*0.55,height*0.065)),Vector3(x,h+height*0.275,z)))
 		trunk_colors.append(Color("#63503a").lerp(Color("#887459"),rng.randf()*0.6))
-		var green := Color("#344e29").lerp(Color("#688449"),rng.randf())
+		var green := Color("#244b27").lerp(Color("#557d37"),rng.randf())
 		leaves.append(Transform3D(rotation.scaled(Vector3(height*0.63,height*0.70,height*0.63)),Vector3(x,h+height*0.62,z)))
 		leaf_colors.append(green)
 		leaves.append(Transform3D(rotation.scaled(Vector3(height*0.44,height*0.53,height*0.44)),Vector3(x+height*0.10,h+height*0.84,z-height*0.09)))

@@ -7,8 +7,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.1"
-const RELEASE_API := "https://api.github.com/repos/zzh66612345-cmyk/CitySimulator/releases/latest"
+const VERSION := "0.1.1"
 
 var world: Node3D
 var interface: CanvasLayer
@@ -18,9 +17,9 @@ var terrain: Node3D
 var scene_mode := "menu"
 var preferences := {"quality":1,"music":0.7,"sound":0.8}
 var log_lines: Array[String] = []
-var request: HTTPRequest
 var update_label: Label
-var update_url := ""
+var update_progress: ProgressBar
+var update_action: Button
 var current_dialog: Control
 var title_theme: Theme
 
@@ -33,7 +32,12 @@ func _ready() -> void:
 			log_lines.append(line)
 	_log("启动 V"+VERSION)
 	title_theme = _theme()
+	UpdateManager.changed.connect(_refresh_update_ui)
 	show_menu()
+	UpdateManager.mark_ready()
+	if "--update-test" in OS.get_cmdline_user_args():
+		call_deferred("_update_test")
+		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
 	elif "--preview" in OS.get_cmdline_user_args():
@@ -101,9 +105,6 @@ func _clear() -> void:
 	if is_instance_valid(interface):
 		remove_child(interface)
 		interface.queue_free()
-	if is_instance_valid(request):
-		request.cancel_request()
-		request.queue_free()
 	current_dialog=null
 	camera=null
 	terrain=null
@@ -120,7 +121,8 @@ func _clear() -> void:
 func _lighting() -> void:
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
-	e.background_mode=Environment.BG_SKY
+	e.background_mode=Environment.BG_SKY if scene_mode=="menu" else Environment.BG_COLOR
+	e.background_color=Color("#24434c")
 	var sky := Sky.new()
 	var material := ProceduralSkyMaterial.new()
 	material.sky_top_color=Color("#6fa2cc")
@@ -130,17 +132,18 @@ func _lighting() -> void:
 	sky.sky_material=material
 	e.sky=sky
 	e.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
-	e.ambient_light_color=Color("#c5d5de")
-	e.ambient_light_energy=0.68
-	e.fog_enabled=true
-	e.fog_light_color=Color("#c7dbe2")
-	e.fog_density=0.000075 if scene_mode=="game" else 0.00010
+	e.ambient_light_color=Color("#d2e2ed") if scene_mode=="menu" else Color("#b5c3ce")
+	e.ambient_light_energy=0.58 if scene_mode=="menu" else 0.38
+	# No distance fog on the 6 km playable map: Compatibility fog washed out the entire view.
+	e.fog_enabled=scene_mode=="menu"
+	e.fog_light_color=Color("#b9cdd8")
+	e.fog_density=0.000018
 	env.environment=e
 	world.add_child(env)
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees=Vector3(-48,-31,0)
 	sun.light_color=Color("#fff2d9")
-	sun.light_energy=1.05
+	sun.light_energy=1.0 if scene_mode=="menu" else 0.87
 	sun.shadow_enabled=scene_mode=="menu"
 	sun.directional_shadow_max_distance=2000
 	world.add_child(sun)
@@ -430,47 +433,48 @@ func show_logs() -> void:
 	col.add_child(row)
 
 func check_update() -> void:
-	var col := _new_dialog(520,240)
-	col.add_child(_label("检查更新",31))
-	update_label=_label("正在检查版本……",21)
+	var col := _new_dialog(550,300)
+	col.add_child(_label("游戏内更新",31))
+	update_label=_label("",21)
 	update_label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
 	update_label.custom_minimum_size.y=65
 	col.add_child(update_label)
-	var open:=_button("打开下载页面",func():
-		if not update_url.is_empty():
-			OS.shell_open(update_url)
-	)
-	open.disabled=true
-	col.add_child(open)
-	col.add_child(_button("返回",show_settings))
-	if is_instance_valid(request):
-		request.cancel_request()
-		request.queue_free()
-	request=HTTPRequest.new()
-	request.timeout=12
-	add_child(request)
-	request.request_completed.connect(func(result:int,code:int,_headers:PackedStringArray,body:PackedByteArray):
-		if not is_instance_valid(update_label) or not is_instance_valid(open):
-			return
-		if result!=HTTPRequest.RESULT_SUCCESS:
-			update_label.text="网络连接失败，请重试。"
-		elif code==404:
-			update_label.text="暂无正式发布版本。"
-		elif code==200:
-			var data=JSON.parse_string(body.get_string_from_utf8())
-			if data is Dictionary:
-				var tag:=str(data.get("tag_name",""))
-				update_label.text="当前 V"+VERSION+"  ·  最新 "+tag
-				update_url=str(data.get("html_url",""))
-				open.disabled=update_url.is_empty()
-			else:
-				update_label.text="版本信息无效。"
+	update_progress=ProgressBar.new()
+	update_progress.max_value=100
+	update_progress.custom_minimum_size.y=35
+	col.add_child(update_progress)
+	update_action=_button("检查更新",func():
+		if UpdateManager.state=="available":
+			UpdateManager.download_and_apply()
 		else:
-			update_label.text="检查失败，状态码 "+str(code)
+			UpdateManager.check_for_update()
 	)
-	var err := request.request(RELEASE_API,["Accept: application/vnd.github+json"])
-	if err!=OK:
-		update_label.text="无法发起网络请求。"
+	col.add_child(update_action)
+	col.add_child(_button("返回",show_settings))
+	_refresh_update_ui()
+	if UpdateManager.state=="idle" or UpdateManager.state=="error" or UpdateManager.state=="current":
+		UpdateManager.check_for_update()
+
+func _refresh_update_ui() -> void:
+	if not is_instance_valid(update_label) or not is_instance_valid(update_progress) or not is_instance_valid(update_action):
+		return
+	update_label.text=UpdateManager.message if not UpdateManager.message.is_empty() else "当前版本 V"+UpdateManager.version()
+	update_progress.value=UpdateManager.progress*100.0
+	update_progress.visible=UpdateManager.state=="downloading" or UpdateManager.state=="applying"
+	update_action.disabled=UpdateManager.state in ["checking","downloading","applying"]
+	update_action.text="下载并更新" if UpdateManager.state=="available" else "重新检查"
+
+func _update_test() -> void:
+	var args := OS.get_cmdline_user_args()
+	if UpdateManager.current_code()>UpdateManager.base_code:
+		assert(VERSION==UpdateManager.version())
+		assert(scene_mode=="menu")
+		print("CITY_UPDATE_TEST_OK "+VERSION)
+		get_tree().quit()
+		return
+	var idx := args.find("--update-test")
+	assert(idx>=0 and idx+2<args.size())
+	assert(UpdateManager.test_local_pack(args[idx+1],args[idx+2]))
 
 func _notification(what: int) -> void:
 	if what==NOTIFICATION_APPLICATION_PAUSED and is_instance_valid(camera):
@@ -487,6 +491,7 @@ func _self_test() -> void:
 	assert(scene_mode=="menu")
 	start_game({})
 	assert(terrain.terrain_tiles==36)
+	assert(not (world.get_child(0) as WorldEnvironment).environment.fog_enabled)
 	assert(terrain.tree_count>1000)
 	assert(terrain.height_at(terrain.river_x(0),0)<terrain.WATER_LEVEL)
 	assert(terrain.height_at(1100,0)>terrain.WATER_LEVEL)

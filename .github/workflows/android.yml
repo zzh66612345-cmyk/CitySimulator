@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 35
     env:
       GODOT_VERSION: '4.5.1'
+      GAME_VERSION: '0.1.1'
+      GAME_VERSION_CODE: '2'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -54,6 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.config/godot" "$HOME/.android" build
+          touch build/.gdignore
           keytool -genkeypair -keystore "$RUNNER_TEMP/city-debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=CitySimulator Test,O=Development,C=US" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
           cat > "$HOME/.config/godot/editor_settings-4.5.tres" <<SETTINGS
           [gd_resource type="EditorSettings" format=3]
@@ -72,6 +75,36 @@ jobs:
           timeout 90 godot --headless --path . -- --self-test 2>&1 | tee build/test.log
           grep -q 'CITY_SELF_TEST_OK' build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/test.log
+      - name: Build and test in-game update package
+        run: |
+          set -euo pipefail
+          godot --headless --path . --script tools/make_update_pack.gd -- "$GAME_VERSION_CODE" "$GAME_VERSION" "$PWD/build"
+          # A local-only higher-version pack tests real loading, persistence and rollback.
+          next_code=$((GAME_VERSION_CODE + 1))
+          next_version="0.1.2"
+          godot --headless --path . --script tools/make_update_pack.gd -- "$next_code" "$next_version" "$PWD/build/testpack"
+          test_data="$(mktemp -d)"
+          manifest="$PWD/build/testpack/city-update-v${next_code}.json"
+          pack="$PWD/build/testpack/city-update-v${next_code}.pck"
+          XDG_DATA_HOME="$test_data" timeout 90 godot --headless --path . -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-test.log
+          grep -q "CITY_UPDATE_TEST_OK $next_version" build/update-test.log
+          XDG_DATA_HOME="$test_data" timeout 90 godot --headless --path . -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-persistence.log
+          grep -q "CITY_UPDATE_TEST_OK $next_version" build/update-persistence.log
+          installed="$(find "$test_data" -name "city-update-v${next_code}.pck" -print -quit)"
+          test -f "$installed"
+          printf corrupt > "$installed"
+          XDG_DATA_HOME="$test_data" timeout 90 godot --headless --path . -- --self-test 2>&1 | tee build/update-rollback.log
+          grep -q "CITY_SELF_TEST_OK" build/update-rollback.log
+          grep -q "启动 V$GAME_VERSION" build/update-rollback.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/update-*.log
+      - name: Render preview (software OpenGL)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if command -v xvfb-run >/dev/null; then
+            XDG_DATA_HOME="$(mktemp -d)" timeout 70 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
+            cp /tmp/city-menu.png /tmp/city-map.png build/
+          fi
       - name: Build and verify APK
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -79,7 +112,7 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          apk="build/城市模拟器(V0.1).apk"
+          apk="build/城市模拟器(V0.1.1).apk"
           if [[ -n "$RELEASE_KEYSTORE_BASE64" && -n "$RELEASE_KEY_ALIAS" && -n "$RELEASE_KEY_PASSWORD" ]]; then
             umask 077
             echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
@@ -98,17 +131,22 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.1-APK
+          name: CitySimulator-V0.1.1-APK
           path: |
             build/*.apk
             build/SHA256SUMS.txt
+            build/city-update-v*.pck
+            build/city-update-v*.json
           if-no-files-found: error
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: build/*.log
+          path: |
+            build/*.log
+            build/city-menu.png
+            build/city-map.png
           if-no-files-found: ignore
   release:
     needs: android
@@ -119,7 +157,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.1-APK
+          name: CitySimulator-V0.1.1-APK
           path: release
       - name: Publish test release
         env:
@@ -127,6 +165,6 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-            tag="v0.1-test-${GITHUB_RUN_NUMBER}"
+            tag="v0.1.1-test-${GITHUB_RUN_NUMBER}"
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.1) 测试版" --notes "Initial Android test build; device verification required. If debug signed, upgrades are not guaranteed." release/*
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.1.1) 测试版" --notes "Map fog and lighting fix; in-game PCK updater. First install requires APK. Later compatible updates are downloaded inside the game. Device verification required." release/*
