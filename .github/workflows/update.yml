@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.9'
-      GAME_VERSION_CODE: '10'
+      GAME_VERSION: '0.9.1'
+      GAME_VERSION_CODE: '11'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -43,6 +43,7 @@ jobs:
           grep -q CITY_THROUGH_TRAFFIC_OK build/test.log
           grep -q CITY_V08_FACILITIES_OK build/test.log
           grep -q CITY_V09_ECONOMY_COMMUTE_OK build/test.log
+          grep -q CITY_V091_VISUALS_OK build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
       - name: Pack and verify V0.1.1 compatibility
         run: |
@@ -65,32 +66,33 @@ jobs:
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.8 to V0.9 upgrade and old save
+      - name: Verify V0.9 to V0.9.1 upgrade and old save
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v08" e6915a01eb99a11eeda58375f954fc9308fbb8bd
-          godot --headless --path "$RUNNER_TEMP/city-v08" --editor --import --quit 2>&1 | tee build/v08-import.log
-          mkdir -p "$RUNNER_TEMP/v08-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v08" --script tools/make_update_pack.gd -- 9 0.8 "$RUNNER_TEMP/v08-pack"
+          git worktree add --detach "$RUNNER_TEMP/city-v09" bba5a551e330307c87305f4fe7ec4612020f5b56
+          godot --headless --path "$RUNNER_TEMP/city-v09" --editor --import --quit 2>&1 | tee build/v09-import.log
+          mkdir -p "$RUNNER_TEMP/v09-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 10 0.9 "$RUNNER_TEMP/v09-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v08-pack/city-update-v9.json" "$RUNNER_TEMP/v08-pack/city-update-v9.pck" 2>&1 | tee build/install-v08.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.8' build/install-v08.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v10.json" "$RUNNER_TEMP/v09-pack/city-update-v10.pck" 2>&1 | tee build/install-v09.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.9' build/install-v09.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v10.json" "$PWD/build/city-update-v10.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v11.json" "$PWD/build/city-update-v11.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
-          ! grep -E 'SCRIPT ERROR|Parse Error' build/v08-import.log build/install-v08.log build/chain.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
       - name: Render preview
         run: |
           set -euo pipefail
           XDG_DATA_HOME="$(mktemp -d)" timeout 420 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
+          grep -q 'CITY_TOOL_MODELS_RENDERED' build/render-preview.log
           ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/render-preview.log
-          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png build/
+          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.9-Update
+          name: CitySimulator-V0.9.1-Update
           path: |
-            build/city-update-v10.json
-            build/city-update-v10.pck
+            build/city-update-v11.json
+            build/city-update-v11.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -110,10 +112,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.9-Update
+          name: CitySimulator-V0.9.1-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.9-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9)" --notes "城市财政、住宅商业工业税率、道路和公共设施维护、柴油燃料统一按小时结算；按真实住宅与工作地点抽样通勤，检查单行道路方向；暂停及1/2/3倍时间。保留 V0.8 存档，游戏内更新。" release/*
+          gh release create "v0.9.1-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.9.1)" --notes "污水负荷驱动三道动态排放、水面渐变扩散；道路自动路灯，已入住住宅供电后夜间窗灯；修正风机轴向；道路、水务、电力实际3D模型缩略图。保留 V0.9 存档，游戏内更新。" release/*

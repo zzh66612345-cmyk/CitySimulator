@@ -8,7 +8,8 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.9"
+const VERSION := "0.9.1"
+const PREVIEWS=preload("res://scripts/tool_previews.gd")
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -51,6 +52,7 @@ var update_progress: ProgressBar
 var update_action: Button
 var current_dialog: Control
 var title_theme: Theme
+var tool_previews:Node
 
 func _ready() -> void:
 	var stored := _read_json(SETTINGS_PATH)
@@ -61,6 +63,7 @@ func _ready() -> void:
 			log_lines.append(line)
 	_log("启动 V"+VERSION)
 	title_theme = _theme()
+	tool_previews=PREVIEWS.new();add_child(tool_previews)
 	UpdateManager.changed.connect(_refresh_update_ui)
 	show_menu()
 	UpdateManager.mark_ready()
@@ -205,6 +208,7 @@ func _update_sky()->void:
 	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
 	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
 	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
+	construction.update_night_lighting(1.0-smoothstep(-0.17,0.10,direction.y))
 
 func _label(text: String,size: int=21) -> Label:
 	var item := Label.new()
@@ -489,14 +493,14 @@ func _process(_delta:float)->void:
 	measure_label.text="%d 米   %s %d°"%[roundi(float(construction.draft_result.get("length",0))),construction.draft_angle_name,construction.draft_angle]
 	road_measure.reset_size()
 	var rect:=get_viewport().get_visible_rect().size
-	road_measure.position=Vector2(clampf(wanted.x,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-175-road_measure.size.y))
+	road_measure.position=Vector2(clampf(wanted.x,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-234-road_measure.size.y))
 
 func _select_category(id:String)->void:
 	selected_category=id
 	if is_instance_valid(camera):camera.set_navigation(false)
 	move_button=null
 	tool_row.visible=id!="browse"
-	toolbar_panel.offset_top=-150 if id!="browse" else -88
+	toolbar_panel.offset_top=-214 if id in ["road","water","energy"] else (-150 if id!="browse" else -88)
 	status_pill.visible=id!="browse"
 	for key in category_buttons:
 		category_buttons[key].set_pressed_no_signal(key==id)
@@ -516,9 +520,17 @@ func _select_category(id:String)->void:
 		b.add_theme_font_size_override("font_size",16)
 		b.toggle_mode=true;b.set_meta("tool_id",tool_id)
 		b.tooltip_text=choice[1]
+		if id in ["road","water","energy"]:
+			b.icon=tool_previews.texture_for(tool_id)
+			b.icon_alignment=HORIZONTAL_ALIGNMENT_CENTER
+			b.vertical_icon_alignment=VERTICAL_ALIGNMENT_TOP
+			b.expand_icon=true;b.add_theme_constant_override("icon_max_width",110)
+			b.custom_minimum_size=Vector2(108,99)
+			b.text_overrun_behavior=TextServer.OVERRUN_NO_TRIMMING
 		var small:=b.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
 		small.content_margin_left=9;small.content_margin_right=9
 		small.content_margin_top=7;small.content_margin_bottom=7
+		if id in ["road","water","energy"]:small.bg_color=Color("#1d3544");small.content_margin_left=7;small.content_margin_right=7
 		if construction.ZONE_TYPES.has(tool_id):
 			small.bg_color=construction.ZONE_TYPES[tool_id].darkened(0.47)
 			small.border_color=construction.ZONE_TYPES[tool_id]
@@ -1033,6 +1045,11 @@ func _self_test() -> void:
 	assert(construction.demography.pending.size()>0 and construction.demography.total==0)
 	for i in range(44):construction.demography.tick(3.1,construction.development.plots)
 	assert(construction.demography.total>0 and construction.demography.moved_in>0)
+	construction.update_night_lighting(1.0)
+	assert(construction.zone_models.lit_window_count>0 and construction.city_lights.enabled_lamps>0)
+	assert(float(construction.zone_models.window_material.get_shader_parameter("night"))==1.0)
+	construction.update_night_lighting(0.0)
+	assert(float(construction.zone_models.window_material.get_shader_parameter("night"))==0.0)
 	# Build real industrial plots and assign jobs to actual adults.
 	_select_category("building")
 	construction.select_tool("ind_low");construction.set_zone_mode("fill")
@@ -1115,6 +1132,7 @@ func _test_v08_facilities()->void:
 	var c=construction
 	assert(c.network.through_routes().size()==2 and c.cars.size()>=20 and c.local_traffic_size==0)
 	assert(c.demography.total==0 and c.demography.pending.is_empty())
+	assert(c.city_lights.lamps.size()>0 and c.city_lights.enabled_lamps==0)
 	# Repeatedly move background cars through highway junctions and world exits.
 	for step in range(18):
 		for car in c.cars:car.distance=float(c.network.edges[int(car.edge)].length)-0.01
@@ -1134,6 +1152,11 @@ func _test_v08_facilities()->void:
 	assert(c.water_capacity==0 and not c.utilities.facility_state[0].active)
 	assert(c.place_building(Vector2(1030,220),"wind"))
 	assert(c.wind_rotors.size()==1 and c.electricity_capacity>0 and c.water_capacity==180)
+	var rotor:Dictionary=c.wind_rotors[0]
+	var shaft:Vector3=rotor.node.basis.y;var blade:Vector3=rotor.node.basis.x
+	c._process(0.10)
+	assert(rotor.node.basis.y.distance_to(shaft)<0.0001 and rotor.node.basis.x.distance_to(blade)>0.001)
+	assert(c.city_lights.enabled_lamps>0)
 	assert(c.place_building(Vector2(1150,220),"diesel"))
 	assert(c.electricity_capacity>420)
 	assert(c.place_building(Vector2(980,100),"water_house"))
@@ -1142,6 +1165,12 @@ func _test_v08_facilities()->void:
 	assert(c.sewage_capacity==220)
 	assert(c.place_building(Vector2(1040,105),"house"))
 	assert(c.utilities.manual_service[-1]==[true,true,true] and c.utilities.pollution_sites.size()==1)
+	assert(c.pollution_visual.get_child_count()==4 and c.effluent_materials.size()==2)
+	assert(c.utilities.facility_state[4].discharge>0)
+	var stream:MeshInstance3D=c.pollution_visual.get_child(0)
+	var stream_uv:PackedVector2Array=stream.mesh.surface_get_arrays(0)[Mesh.ARRAY_TEX_UV]
+	assert(stream_uv.size()>0 and stream_uv[0].y==0.0 and stream_uv[-1].y==1.0)
+	c.update_night_lighting(1.0);assert(c.manual_lit_windows==0)
 	assert(c.utilities.air_pollution_at(Vector2(1040,105))>0.0)
 	# Verify a real operating upstream outfall contaminates a nearby downstream intake.
 	var old_outfall:Dictionary=c.buildings[4].duplicate(true)
@@ -1152,7 +1181,7 @@ func _test_v08_facilities()->void:
 	c.buildings[4]=old_outfall;c._calculate_water()
 	assert(not c.utilities.facility_state[0].get("polluted",false))
 	assert(c.place_building(Vector2(1155,75),"recycling"))
-	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty())
+	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty() and c.pollution_visual.get_child_count()==0)
 	assert(c.demography.accessible_capacity==12)
 	var before_fuel:int=c.funds
 	c.economy.last_slot=c.economy.slot(c.demography)-1
@@ -1164,6 +1193,8 @@ func _test_v08_facilities()->void:
 	for i in range(48):c.demography.tick(3.1,c.development.plots)
 	assert(c.demography.total>0)
 	c._sync_local_traffic();assert(c.local_traffic_size>0)
+	c.update_night_lighting(1.0);assert(c.manual_lit_windows>0)
+	c.update_night_lighting(0.0)
 	var saved_city:Dictionary=c.snapshot()
 	assert(save_game());show_menu();load_game();c=construction
 	assert(c.buildings.size()==7 and c.demography.total>0 and c.wind_rotors.size()==1)
@@ -1174,9 +1205,26 @@ func _test_v08_facilities()->void:
 		assert(Vector2(actual.x,actual.z).distance_to(Vector2(saved.x,saved.z))<0.001)
 		assert(absf(float(actual.rotation)-float(saved.rotation))<0.00001)
 	_select_category("energy");assert(category_buttons.has("energy") and tool_row.get_child_count()==3)
+	for b in tool_row.get_children():assert(b.icon!=null)
 	_select_category("water");assert(tool_row.get_child_count()==5)
+	for b in tool_row.get_children():assert(b.icon!=null)
+	_select_category("road")
+	for i in range(5):assert(tool_row.get_child(i).icon!=null)
 	_select_category("browse")
 	print("CITY_V08_FACILITIES_OK")
+	print("CITY_V091_VISUALS_OK")
+
+func _verify_tool_images(ids:Array)->void:
+	for id in ids:
+		var texture:Texture2D=tool_previews.texture_for(id)
+		var img:=texture.get_image()
+		assert(not img.is_empty())
+		var covered:=0
+		for y in range(0,img.get_height(),4):
+			for x in range(0,img.get_width(),4):
+				if img.get_pixel(x,y).a>0.4:covered+=1
+		assert(covered>12)
+	print("CITY_TOOL_MODELS_RENDERED ",ids)
 
 func _preview() -> void:
 	await get_tree().create_timer(2).timeout
@@ -1295,22 +1343,46 @@ func _preview() -> void:
 	assert(construction.place_building(Vector2(1150,220),"diesel"))
 	assert(construction.place_building(Vector2(980,100),"water_house"))
 	assert(construction.place_building(Vector2(x2,310),"outfall"))
+	assert(construction.place_building(Vector2(1040,105),"house"))
+	construction.demography.hour=13.0;_update_sky()
+	var discharge:Dictionary=construction.buildings[4]
+	camera.view_mode="auto";camera.focus=Vector3(discharge.x,0,discharge.z+12);camera.distance=103;camera.yaw=-1.65;camera.update_pose()
+	_select_category("browse")
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-outfall-flow.png")
+	camera.focus=Vector3(discharge.x,0,discharge.z+60);camera.distance=250;camera.update_pose()
+	await get_tree().create_timer(1).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-plume.png")
+	for i in range(48):construction.demography.tick(3.1,construction.development.plots)
+	construction.demography.hour=20.3;_update_sky()
+	camera.focus=Vector3(1040,0,145);camera.distance=125;camera.yaw=0.15;camera.update_pose()
+	await get_tree().create_timer(1.5).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-night.png")
 	assert(construction.place_building(Vector2(1155,75),"recycling"))
 	construction.demography.hour=11.0;_update_sky()
 	camera.view_mode="auto";camera.focus=Vector3(1060,0,152);camera.distance=260;camera.yaw=0.2;camera.update_pose()
 	_select_category("energy")
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-energy.png")
+	_verify_tool_images(["utility_view","wind","diesel"])
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-energy-tools.png")
 	_select_category("water")
 	var loc:Dictionary=construction.buildings[0];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=80;camera.yaw=-1.65;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-intake.png")
+	_verify_tool_images(["intake","water_house","outfall","recycling"])
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-water-tools.png")
 	loc=construction.buildings[4];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=85;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-outfall.png")
-	loc=construction.buildings[5];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=115;camera.yaw=0.4;camera.update_pose()
+	loc=construction.buildings[6];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=115;camera.yaw=0.4;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-recycling.png")
+	_select_category("road")
+	camera.focus=Vector3(1060,0,152);camera.distance=260;camera.yaw=0.2;camera.update_pose()
+	await get_tree().create_timer(1).timeout
+	_verify_tool_images(["road_one","road_small","road_wide","highway_2","highway_4"])
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-road-tools.png")
 	show_finance()
 	await get_tree().create_timer(1).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v09-finance.png")

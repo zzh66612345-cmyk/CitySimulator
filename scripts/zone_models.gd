@@ -2,6 +2,13 @@ extends RefCounted
 ## Original city architecture, metres rather than tile-sized copies. Instanced for mobile.
 var terrain:Node3D
 var batches:Dictionary={}
+var track_windows:=false
+var current_home:=""
+var window_material:=ShaderMaterial.new()
+var window_batches:Array=[]
+var window_states:Dictionary={}
+var lit_window_count:=0
+const NIGHT=preload("res://scripts/night_lights.gdshader")
 const WALLS:=[Color("#d9cbb0"),Color("#d4d6d1"),Color("#bd9e84"),Color("#b1b9b7"),Color("#e1d6c4"),Color("#b7afa1")]
 const ROOFS:=[Color("#8a5344"),Color("#555f63"),Color("#906e55"),Color("#68635b"),Color("#a06b55"),Color("#4e595a")]
 const GLASS:=Color("#476a7c")
@@ -13,13 +20,14 @@ func _add(key:String,color:Color,p:Vector3,size:Vector3,angle:float)->void:
 	if minf(size.x,minf(size.y,size.z))<=0.015:return
 	var chunk:=Vector3(floorf(p.x/500.0)*500+250,0,floorf(p.z/500.0)*500+250)
 	var id:=key+color.to_html()+"@%d:%d"%[roundi(chunk.x),roundi(chunk.z)]
-	if not batches.has(id):batches[id]={"color":color,"transforms":[],"chunk":chunk}
+	if not batches.has(id):batches[id]={"color":color,"transforms":[],"chunk":chunk,"owners":[]}
 	batches[id].transforms.append(Transform3D(Basis(Vector3.UP,angle).scaled_local(size),p-chunk))
+	if key=="window":batches[id].owners.append(current_home)
 
 func _part(z:Dictionary,deck:float,offset:Vector3,size:Vector3,color:Color,key:String="box",turn:float=0.0)->void:
 	var ang:float=z.rotation
 	var center:=Vector3(float(z.x),deck,float(z.z))
-	_add(key,color,center+Basis(Vector3.UP,ang)*offset,size,ang+turn)
+	_add("window" if track_windows and not current_home.is_empty() and color==GLASS else key,color,center+Basis(Vector3.UP,ang)*offset,size,ang+turn)
 
 func _deck(z:Dictionary)->float:
 	var w:float=z.width;var d:float=z.depth
@@ -209,10 +217,15 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 		_part(z,deck,Vector3(w*0.31,2.25,d*0.29),Vector3(2.55,0.19,3.75),Color("#687d84"))
 		_part(z,deck,Vector3(w*0.31,1.37,d*0.29+1.83),Vector3(1.3,0.83,0.08),GLASS,"detail")
 
-func draw(parent:Node3D,plots:Dictionary,development)->void:
-	batches.clear()
+func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
+	batches.clear();track_windows=finished
+	if finished:
+		window_batches.clear();window_states.clear();lit_window_count=0
+		if window_material.shader==null:
+			window_material.shader=NIGHT;window_material.set_shader_parameter("off_color",GLASS)
 	for id in plots:
 		var z:Dictionary=plots[id]
+		current_home=str(id) if finished and str(z.kind).begins_with("res") else ""
 		var deck:=_deck(z)
 		var stage:int=development.stage(z)
 		if stage<4:_site(z,deck,stage)
@@ -234,12 +247,39 @@ func draw(parent:Node3D,plots:Dictionary,development)->void:
 		else:
 			var box:=BoxMesh.new();box.size=Vector3.ONE;mesh=box
 		var material:=StandardMaterial3D.new();material.albedo_color=b.color;material.roughness=0.91
-		mesh.surface_set_material(0,material)
-		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.mesh=mesh;mm.instance_count=b.transforms.size()
-		for i in range(b.transforms.size()):mm.set_instance_transform(i,b.transforms[i])
+		var windows:bool=id.begins_with("window")
+		mesh.surface_set_material(0,window_material if windows else material)
+		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_custom_data=windows;mm.mesh=mesh;mm.instance_count=b.transforms.size()
+		for i in range(b.transforms.size()):
+			mm.set_instance_transform(i,b.transforms[i])
+			if windows:mm.set_instance_custom_data(i,Color(0,0,0,1))
 		var instance:=MultiMeshInstance3D.new();instance.multimesh=mm;instance.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		instance.position=b.chunk
-		if id.begins_with("detail") or id.begins_with("sphere"):
+		if id.begins_with("detail") or id.begins_with("sphere") or windows:
 			instance.visibility_range_end=1550.0
 			instance.visibility_range_end_margin=100.0
 		parent.add_child(instance)
+		if windows:window_batches.append({"mm":mm,"owners":b.owners,"active":[]})
+
+func update_windows(demography,night:float)->void:
+	if window_material.shader==null:return
+	window_material.set_shader_parameter("night",night)
+	var state:Dictionary={}
+	for id in demography.homes:
+		var home:Dictionary=demography.homes[id]
+		var count:int=int(demography.resident_count.get(id,0))
+		if count>0 and bool(home.service[2]):
+			state[id]=clampf(float(count)/maxi(1,int(home.capacity))*0.9+0.10,0.14,0.93)
+	if state==window_states:return
+	window_states=state;lit_window_count=0
+	var seen:Dictionary={}
+	for batch in window_batches:
+		var mm:MultiMesh=batch.mm
+		for i in range(batch.owners.size()):
+			var id:String=batch.owners[i]
+			var ordinal:int=int(seen.get(id,0));seen[id]=ordinal+1
+			var fraction:float=float(state.get(id,0.0))
+			var active:=fraction>0.0 and (ordinal==0 or float(posmod(hash(id)*17+ordinal*479,1000))/1000.0<fraction)
+			if active:lit_window_count+=1
+			if i>=batch.active.size():batch.active.append(active);mm.set_instance_custom_data(i,Color(1 if active else 0,0,0,1))
+			elif bool(batch.active[i])!=active:batch.active[i]=active;mm.set_instance_custom_data(i,Color(1 if active else 0,0,0,1))

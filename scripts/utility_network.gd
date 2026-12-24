@@ -173,7 +173,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var actual:=maxi(0,int(components.get(key,0))-int(remaining.get(key,0))-int(sewage_treatment.get(c,0))-int(outfall_load.get(c,0)))
 		var flow:=mini(int(s.output),actual);outfall_load[c]=int(outfall_load.get(c,0))+flow
 		s.discharge=flow
-		if flow>0:pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z,"amount":flow})
+		if flow>0:pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z,"amount":flow,"index":i})
 	# A downstream intake within the visible contamination reach taints its own water network.
 	for i in facility_indices:
 		var s:Dictionary=facility_state[i]

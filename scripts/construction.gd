@@ -10,6 +10,8 @@ const ECONOMY=preload("res://scripts/economy.gd")
 const DEMOGRAPHY=preload("res://scripts/demography.gd")
 const PEOPLE=preload("res://scripts/people_view.gd")
 const DEVELOPMENT=preload("res://scripts/development.gd")
+const CITY_LIGHTS=preload("res://scripts/city_lights.gd")
+const EFFLUENT=preload("res://scripts/effluent.gdshader")
 const FACILITIES=preload("res://scripts/facility_models.gd")
 const ZONE_MODELS=preload("res://scripts/zone_models.gd")
 const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"ind_low":Color("#d5ab46"),"zone_erase":Color("#d8c8aa")}
@@ -122,6 +124,15 @@ var fuel_billed_hour:=-1
 var fuel_enabled:=true
 var wind_rotors:Array=[]
 var pollution_visual:Node3D
+var city_lights:Node3D
+var night_amount:=0.0
+var outfall_sites:Dictionary={}
+var effluent_materials:Array[ShaderMaterial]=[]
+var effluent_time:=0.0
+var manual_windows:Dictionary={}
+var manual_window_glow:=StandardMaterial3D.new()
+var manual_window_dark:=StandardMaterial3D.new()
+var manual_lit_windows:=0
 var local_traffic_size:=0
 var traffic_batch:MultiMeshInstance3D
 var traffic_render_clock:=0.0
@@ -138,6 +149,9 @@ func _ready()->void:
 	site_visual=Node3D.new();zone_visual.add_child(site_visual)
 	traffic_visual=Node3D.new();add_child(traffic_visual)
 	pollution_visual=Node3D.new();add_child(pollution_visual)
+	city_lights=CITY_LIGHTS.new();add_child(city_lights)
+	manual_window_dark.albedo_color=Color("#4b6c79");manual_window_dark.roughness=0.65
+	manual_window_glow.albedo_color=Color("#ffce82");manual_window_glow.emission_enabled=true;manual_window_glow.emission=Color("#ffd49a")
 	people=PEOPLE.new();add_child(people)
 	zone_models.terrain=terrain
 	traffic_rng.seed=51296
@@ -1279,7 +1293,8 @@ func _redraw_development(redraw_complete:bool=true)->void:
 	if redraw_complete:
 		for node in finished_visual.get_children():
 			finished_visual.remove_child(node);node.queue_free()
-		zone_models.draw(finished_visual,development.completed_plots(),development)
+		zone_models.draw(finished_visual,development.completed_plots(),development,true)
+		update_night_lighting(night_amount)
 	zone_visual.visible=not is_zone_tool()
 
 func _process(delta:float)->void:
@@ -1296,6 +1311,7 @@ func _process(delta:float)->void:
 		if demography.arrivals_changed:commute_rebuild=true
 		_sync_local_traffic()
 		_sync_commuters()
+		update_night_lighting(night_amount)
 		if economy.slot(demography)>economy.last_slot:_tick_utilities()
 		if not inspected_plot.is_empty():_inspect_plot()
 		else:changed.emit()
@@ -1305,7 +1321,11 @@ func _process(delta:float)->void:
 		if not buildings.is_empty():_tick_utilities()
 	for rotor in wind_rotors:
 		if is_instance_valid(rotor.node):
-			rotor.node.rotate_object_local(Vector3.FORWARD,minf(delta,0.1)*time_speed*0.92*utilities.wind_factor)
+			rotor.angle=fposmod(float(rotor.angle)+minf(delta,0.1)*time_speed*1.05*utilities.wind_factor,TAU)
+			# GLB rotor geometry is in its local XZ plane: local Y is the shaft.
+			rotor.node.basis=rotor.rest*Basis(Vector3.UP,float(rotor.angle))
+	effluent_time+=minf(delta,0.1)*time_speed
+	for mat in effluent_materials:mat.set_shader_parameter("flow_time",effluent_time)
 	if is_instance_valid(people):people.draw_frame(minf(delta,0.15)*time_speed,city_camera,demography,network,terrain,population_clock)
 	if network.edges.is_empty():return
 	for step in range(time_speed):
@@ -1414,9 +1434,9 @@ func _building_draw(d:Dictionary,index:int)->void:
 				var roof:=_box(site,Vector3(side*3.2,8.9,0),Vector3(8.1,0.65,11.5),Color("#885b48"))
 				roof.rotation.z=-side*0.33
 				for z in [-2.7,2.7]:
-					_box(site,Vector3(side*6.52,4.8,z),Vector3(0.12,2.0,1.75),Color("#466875"))
+					_manual_window(index,_box(site,Vector3(side*6.52,4.8,z),Vector3(0.12,2.0,1.75),Color("#466875")))
 			for x in [-4.0,4.0]:
-				_box(site,Vector3(x,4.0,5.04),Vector3(2.3,2.1,0.12),Color("#4b6c79"))
+				_manual_window(index,_box(site,Vector3(x,4.0,5.04),Vector3(2.3,2.1,0.12),Color("#4b6c79")))
 				_box(site,Vector3(x,3.0,5.14),Vector3(2.6,0.19,0.33),Color("#d0c9ae"))
 			_box(site,Vector3(0,1.8,5.08),Vector3(2.0,3.2,0.2),Color("#625344"))
 			_box(site,Vector3(0,0.09,6.45),Vector3(2.7,0.20,3.3),Color("#c7bba3"))
@@ -1478,7 +1498,8 @@ func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary
 	site.add_child(model)
 	if kind=="wind":
 		var rotor:=model.find_child("Rotor",true,false) as Node3D
-		if rotor!=null:wind_rotors.append({"node":rotor,"index":index})
+		if rotor!=null:wind_rotors.append({"node":rotor,"index":index,"rest":rotor.basis,"angle":0.0})
+	if kind=="outfall":outfall_sites[index]=site
 	if kind=="pump":
 		# Saved pumps are set back from the river: retain their original water inlet pipe.
 		var shore:=Vector2(terrain.river_x(p.y)+signf(p.x-terrain.river_x(p.y))*terrain.river_width(p.y)*0.82,p.y)
@@ -1492,19 +1513,86 @@ func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary
 	var marker_node:=_box(info_visual,Vector3(p.x,deck+(80 if kind=="wind" else 18),p.y),Vector3(3,2.5,3),Color("#53bd87") if utilities.facility_state.get(index,{}).get("active",false) else Color("#e1b15e"))
 	facility_markers[index]=marker_node
 
+func _manual_window(index:int,node:MeshInstance3D)->void:
+	if not manual_windows.has(index):manual_windows[index]=[]
+	manual_windows[index].append(node);node.material_override=manual_window_dark
+
+func update_night_lighting(night:float)->void:
+	night_amount=clampf(night,0,1)
+	zone_models.update_windows(demography,night_amount)
+	manual_window_glow.emission_energy_multiplier=night_amount*1.65
+	manual_window_glow.albedo_color=Color("#4b6c79").lerp(Color("#ffce82"),night_amount)
+	manual_lit_windows=0
+	for index in manual_windows:
+		var id:="m:%d"%index
+		var home:Dictionary=demography.homes.get(id,{})
+		var residents:int=int(demography.resident_count.get(id,0))
+		var fraction:=clampf(float(residents)/maxi(1,int(home.get("capacity",1)))+0.2,0.0,1.0)
+		var on:bool=residents>0 and not home.is_empty() and bool(home.service[2])
+		for i in range(manual_windows[index].size()):
+			var window:MeshInstance3D=manual_windows[index][i]
+			var lit:=on and i<ceili(fraction*manual_windows[index].size())
+			window.material_override=manual_window_glow if lit else manual_window_dark
+			if lit:manual_lit_windows+=1
+	if is_instance_valid(city_lights):city_lights.update(self,night_amount)
+
+func _effluent_mesh(rows:Array,material:ShaderMaterial)->void:
+	# One continuous, UV-mapped surface. The shader supplies smooth alpha & moving foam.
+	var verts:=PackedVector3Array();var uv:=PackedVector2Array();var ns:=PackedVector3Array();var indices:=PackedInt32Array()
+	for i in range(rows.size()):
+		var row:Dictionary=rows[i]
+		for j in range(5):
+			var u:=float(j)/4.0;var p:Vector3=row.center+row.right*(u-0.5)*float(row.width)
+			verts.append(p);uv.append(Vector2(u,float(i)/maxi(1,rows.size()-1)));ns.append(Vector3.UP)
+		if i>0:
+			for j in range(4):
+				var k:=(i-1)*5+j
+				indices.append_array(PackedInt32Array([k,k+5,k+1,k+1,k+5,k+6]))
+	if indices.is_empty():return
+	var arr:=[];arr.resize(Mesh.ARRAY_MAX);arr[Mesh.ARRAY_VERTEX]=verts;arr[Mesh.ARRAY_TEX_UV]=uv;arr[Mesh.ARRAY_NORMAL]=ns;arr[Mesh.ARRAY_INDEX]=indices
+	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr)
+	var node:=MeshInstance3D.new();node.mesh=mesh;node.material_override=material;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	pollution_visual.add_child(node)
+
+func _flow_mat(strength:float,chute:bool)->ShaderMaterial:
+	var material:=ShaderMaterial.new();material.shader=EFFLUENT
+	material.set_shader_parameter("flow_strength",strength);material.set_shader_parameter("chute",chute);material.set_shader_parameter("flow_time",effluent_time)
+	effluent_materials.append(material);return material
+
 func _draw_pollution()->void:
 	for n in pollution_visual.get_children():pollution_visual.remove_child(n);n.queue_free()
-	# Positive z is downstream. Draw only in the river, not on the bank or buildings.
-	for site in utilities.pollution_sites:
-		var z:float=site.z;var side:=1.0 if float(site.x)>terrain.river_x(z) else -1.0
-		var length:=minf(310.0,65.0+float(site.amount)*2.2)
-		var previous:=Vector2(terrain.river_x(z)+side*terrain.river_width(z)*0.91,z)
-		for i in range(1,9):
-			var zz:=minf(2992.0,z+length*float(i)/8.0)
-			var q:=Vector2(terrain.river_x(zz)+side*terrain.river_width(zz)*lerpf(0.89,0.48,float(i)/8.0),zz)
-			if previous.distance_to(q)>0.1:
-				_ribbon(pollution_visual,previous,q,lerpf(5.0,15.0,float(i)/8.0),Color("#667345").lerp(Color("#3d7376"),float(i)/8.0),0,0.07,false,true)
-			previous=q
+	effluent_materials.clear()
+	# In the river, smooth transparent turbulence follows downstream, never opaque ribbons.
+	for source in utilities.pollution_sites:
+		var index:=int(source.get("index",-1));var amount:=float(source.amount)
+		if amount<=0 or not outfall_sites.has(index):continue
+		var site:Node3D=outfall_sites[index]
+		var strength:=clampf(amount/180.0,0.12,1.0)
+		var stream_mat:=_flow_mat(strength,true)
+		for x in [-6.3,0.0,6.3]:
+			var rows:Array=[]
+			for i in range(17):
+				var t:=float(i)/16.0;var z:=lerpf(5.65,13.5,t)
+				var local:=Vector3(x,-0.30,z)
+				var center:=site.position+site.basis*local
+				var level:float=terrain.WATER_LEVEL+0.075
+				# Follow the channel floor, then descend into the river at its lip.
+				center.y=lerpf(maxf(site.position.y-0.30,level),level,smoothstep(0.55,1.0,t))
+				rows.append({"center":center,"right":site.basis.x.normalized(),"width":lerpf(1.6,3.8,strength)*(1.0+0.13*t)})
+			_effluent_mesh(rows,stream_mat)
+		var origin:=site.position+site.basis*Vector3(0,0,12.7)
+		var z0:=origin.z;var side:=1.0 if origin.x>terrain.river_x(z0) else -1.0
+		var length:=minf(310.0,65.0+amount*2.2)
+		var start_factor:=clampf(absf(origin.x-terrain.river_x(z0))/terrain.river_width(z0),0.20,0.95)
+		var plume:Array=[]
+		for i in range(33):
+			var t:=float(i)/32.0;var z:=minf(2995.0,z0+t*length)
+			var rw:float=terrain.river_width(z)
+			var width:=lerpf(18.0,25.0+strength*25.0,smoothstep(0.0,0.85,t))*(1.0-0.46*smoothstep(0.65,1.0,t))
+			var factor:=lerpf(start_factor,0.43,smoothstep(0.0,1.0,t))
+			var offset:=minf(rw-width*0.5-1.4,rw*factor)
+			plume.append({"center":Vector3(terrain.river_x(z)+side*maxf(0.0,offset),terrain.WATER_LEVEL+0.055,z),"right":Vector3.RIGHT,"width":width})
+		_effluent_mesh(plume,_flow_mat(strength,false))
 
 func _refresh_utility_overlays()->void:
 	for n in pipe_visual.get_children():pipe_visual.remove_child(n);n.queue_free()
@@ -1516,6 +1604,7 @@ func _refresh_utility_overlays()->void:
 		var m:MeshInstance3D=facility_markers[i]
 		if is_instance_valid(m):m.material_override=_mat(Color("#53bd87") if utilities.facility_state.get(i,{}).get("active",false) else Color("#e1b15e"))
 	_draw_pollution()
+	update_night_lighting(night_amount)
 
 func _rebuild()->void:
 	for parent in [visual,pipe_visual,info_visual,traffic_visual,pollution_visual]:
@@ -1526,8 +1615,9 @@ func _rebuild()->void:
 	commute_rebuild=true
 	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
 	_calculate_water()
-	signal_heads.clear();cars.clear();wind_rotors.clear();facility_markers.clear();local_traffic_size=0
+	signal_heads.clear();cars.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear();local_traffic_size=0
 	for road in roads:_road_draw(road)
+	city_lights.rebuild(self)
 	for j in junctions:
 		_junction_disc(j.p,float(j.width)*0.57,Color("#a6a8a0"),0.04,j.bridge)
 		_junction_disc(j.p,float(j.width)*0.57-1.05,Color("#3a4248"),0.20,j.bridge)
