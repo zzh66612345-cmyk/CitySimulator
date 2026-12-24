@@ -3,6 +3,7 @@ extends Node3D
 signal changed
 const ROAD_GEOMETRY=preload("res://scripts/road_geometry.gd")
 const GRID_SIZE:=10.0
+const ACCESS=preload("res://scripts/lot_access.gd")
 const LOTS=preload("res://scripts/road_lots.gd")
 const NETWORK=preload("res://scripts/city_network.gd")
 const UTILITIES=preload("res://scripts/utility_network.gd")
@@ -139,6 +140,14 @@ var traffic_batch:MultiMeshInstance3D
 var traffic_render_clock:=0.0
 var facility_markers:Dictionary={}
 var vehicle_batches:Dictionary={}
+var access_visual:Node3D
+var parking_slots:Dictionary={}
+var slots_by_lot:Dictionary={}
+var parking_owner:Dictionary={}
+var traffic_gateway_cursor:=0
+var resident_cars_seeded:=false
+var parked_registry:Dictionary={}
+var building_access_count:=0
 var junction_owner:Dictionary={}
 var road_signature:=-1
 var through_routes_cache:Array=[]
@@ -155,6 +164,7 @@ func _ready()->void:
 	finished_visual=Node3D.new();zone_visual.add_child(finished_visual)
 	site_visual=Node3D.new();zone_visual.add_child(site_visual)
 	traffic_visual=Node3D.new();add_child(traffic_visual)
+	access_visual=Node3D.new();add_child(access_visual)
 	pollution_visual=Node3D.new();add_child(pollution_visual)
 	city_lights=CITY_LIGHTS.new();add_child(city_lights)
 	manual_window_dark.albedo_color=Color("#4b6c79");manual_window_dark.roughness=0.65
@@ -1095,7 +1105,7 @@ func _new_car(edge_id:int,distance:float,route:Array,route_pos:int,local:bool)->
 	var body:=Node3D.new();traffic_visual.add_child(body)
 	var colors:=[Color("#d8dedc"),Color("#466c93"),Color("#ae654c"),Color("#d3ad66"),Color("#9ca7ad"),Color("#557063")]
 	var color:Color=colors[traffic_rng.randi_range(0,colors.size()-1)]
-	var car:={"edge":edge_id,"distance":distance,"body":body,"route":route,"route_pos":route_pos,"local":local,"lane":traffic_rng.randi_range(0,1),"color":color,"velocity":0.0 if local else float(network.edges[edge_id].speed),"turn":{},"reserved":-1,"scale":traffic_rng.randf_range(0.92,1.09)}
+	var car:={"edge":edge_id,"distance":distance,"body":body,"route":route,"route_pos":route_pos,"local":local,"lane":1,"color":color,"velocity":0.0,"turn":{},"reserved":-1,"scale":traffic_rng.randf_range(0.92,1.09)}
 	cars.append(car)
 	_position_car(car)
 
@@ -1151,129 +1161,226 @@ func _spawn_traffic(preserved:Array=[])->void:
 	if network.edges.is_empty():return
 	_prepare_traffic_batch()
 	through_routes_cache=network.through_routes();through_target=0
-	var per_route:=mini(16,40/maxi(1,through_routes_cache.size()))
+	var per_route:=mini(14,32/maxi(1,through_routes_cache.size()))
+	for route in through_routes_cache:
+		var total:=0.0
+		for id in route:total+=float(network.edges[id].length)
+		through_target+=mini(per_route,maxi(2,ceili(total/410.0)))
+	# Only remap already existing highway cars after the road graph changes.
+	# On a new game (or empty load), every new car enters at an external gateway.
 	for old in preserved:
 		var best:=INF;var match_edge:=-1;var match_route:Array=[];var match_leg:=0;var match_dist:=0.0
 		for route in through_routes_cache:
 			for j in range(route.size()):
 				var id:int=route[j];var e:Dictionary=network.edges[id]
-				if _direction(id).dot(old.dir)<0.65:continue
+				if _direction(id).dot(old.dir)<0.85:continue
 				var a:Vector2=network.nodes[e.a];var b:Vector2=network.nodes[e.b]
 				var q:=Geometry2D.get_closest_point_to_segment(old.point,a,b);var score:float=q.distance_to(old.point)
 				if score<best:best=score;match_edge=id;match_route=route;match_leg=j;match_dist=a.distance_to(q)
-		if match_edge>=0 and best<25.0 and _lane_clear(match_edge,match_dist):
+		if match_edge>=0 and best<18.0 and _lane_clear(match_edge,match_dist):
 			_new_car(match_edge,match_dist,match_route,match_leg,false)
 			cars[-1].color=old.color;cars[-1].lane=old.lane;cars[-1].velocity=old.velocity;_position_car(cars[-1])
-	for route in through_routes_cache:
-		var total:=0.0
-		for id in route:total+=float(network.edges[id].length)
-		var number:=mini(per_route,maxi(2,ceili(total/360.0)));through_target+=number
-		if not preserved.is_empty():continue
-		for j in range(number):
-			var distance:float=(float(j)+0.35)*total/number
-			var pos:=0
-			while pos<route.size()-1 and distance>=float(network.edges[route[pos]].length):
-				distance-=float(network.edges[route[pos]].length);pos+=1
-			_new_car(route[pos],distance,route,pos,false)
 	_redraw_traffic_batch()
 
-func _lane_clear(edge_id:int,distance:float)->bool:
+func _lane_clear(edge_id:int,distance:float,except:Dictionary={},lane:int=-1)->bool:
 	for c in cars:
-		if not c.has("parked") and int(c.edge)==edge_id and absf(float(c.distance)-distance)<10.0:return false
+		if c==except or c.has("parked"):continue
+		if int(c.edge)==edge_id and absf(float(c.distance)-distance)<10.0:
+			if lane<0 or int(c.lane)==lane or c.has("lane_change"):return false
+		if not c.turn.is_empty() and int(c.turn.next)==edge_id and absf(float(c.turn.entry)-distance)<10.0:return false
 	return true
 
+func _slot_available(key:String)->bool:
+	return parking_slots.has(key) and not parking_owner.has(key)
+
+func _claim_slot(key:String,car:Dictionary)->void:
+	parking_owner[key]=car.body.get_instance_id()
+
+func _release_slot(key:String,car:Dictionary)->void:
+	if parking_owner.get(key,-1)==car.body.get_instance_id():parking_owner.erase(key)
+
+func _find_slot(lot:String,permanent:bool,home:bool=true)->String:
+	for key in slots_by_lot.get(lot,[]):
+		if not _slot_available(key) or not bool(parking_slots[key].get("legal",false)):continue
+		if permanent and home and bool(parking_slots[key].temporary):continue
+		if not permanent and not bool(parking_slots[key].temporary):continue
+		return key
+	return ""
+
+func _park_at_slot(car:Dictionary,key:String)->void:
+	var slot:Dictionary=parking_slots[key]
+	var front:Array=network.parking_frontage(int(slot.road),slot.point,true)
+	if front.is_empty():front=network.parking_frontage(int(slot.road),slot.point,false)
+	if not front.is_empty():
+		car.edge=int(front[0].edge);car.distance=float(front[0].distance)
+	var dir:=_direction(int(car.edge))
+	var p:Vector2=slot.point
+	car.body.position=Vector3(p.x,_access_height(p,int(slot.road))+0.05,p.y)
+	car.body.rotation.y=atan2(dir.x,dir.y)
+	car.parked=0.0;car.velocity=0.0;car.current_slot=key;car.turn={};car.erase("access");car.erase("target_slot")
+	_claim_slot(key,car)
+
+func _seed_saved_resident_cars()->void:
+	# Restore resident car inventory in real parking bays, never on a road.
+	if resident_cars_seeded:return
+	resident_cars_seeded=true
+	for family in demography.households.values():
+		if parked_registry.size()>=12 or cars.size()>=60:break
+		var lot:=str(family.home);var key:=_find_slot(lot,true)
+		if key.is_empty():continue
+		var slot:Dictionary=parking_slots[key]
+		var front:Array=network.parking_frontage(int(slot.road),slot.point,true)
+		if front.is_empty():continue
+		var owner:=-1
+		for p in family.members:
+			if float(p.age)>=18 and float(p.age)<65:
+				owner=int(p.id)
+				if not str(p.job).is_empty():break
+		if owner<0 or parked_registry.has(owner):continue
+		_new_car(int(front[0].edge),float(front[0].distance),[],0,true)
+		var car:Dictionary=cars[-1];car.resident=owner;car.home_lot=lot
+		_park_at_slot(car,key);parked_registry[owner]=car
+
 func _sync_local_traffic()->void:
-	# New residents enter through a real gateway, never from a second visual-only route.
-	var active:Dictionary={}
-	var pending_ids:Dictionary={}
+	_seed_saved_resident_cars()
+	var active:Dictionary={};var pending_ids:Dictionary={}
 	for trip in demography.pending:pending_ids[int(trip.members[0].id)]=true
 	for i in range(cars.size()-1,-1,-1):
 		var c:Dictionary=cars[i]
 		if c.has("arrival"):
 			if not pending_ids.has(int(c.arrival)) and not c.has("parked"):_retire_car(i)
 			else:active[int(c.arrival)]=true
+		elif c.has("resident") and c.has("parked") and not parking_slots.has(str(c.get("current_slot",""))):_retire_car(i)
 	for trip in demography.pending:
 		var id:=int(trip.members[0].id)
 		if active.has(id) or cars.size()>=60 or float(trip.progress)>=1.0:continue
 		var home:Dictionary=demography.homes.get(trip.home,{})
 		if home.is_empty() or not home.eligible:continue
-		var plan:=network.arrival_plan(int(home.road),Vector2(home.x,home.z))
-		if plan.is_empty():continue
-		var leg:=0;var distance:=float(trip.progress)*float(plan.length)
-		while leg<plan.route.size()-1 and distance>=float(network.edges[plan.route[leg]].length):
-			distance-=float(network.edges[plan.route[leg]].length);leg+=1
-		if not _lane_clear(int(plan.route[leg]),distance):continue
-		_new_car(int(plan.route[leg]),distance,plan.route,leg,true)
-		cars[-1]["arrival"]=id;cars[-1]["destination"]=plan.end;cars[-1]["trip"]=trip;cars[-1]["route_length"]=plan.length
-	# Maintain through traffic only by spawning new cars at external map entrances.
+		var key:=""
+		var plan:Dictionary={}
+		var any_access:=false
+		# Find a legal round trip in an actual bay. Occupied bays are waiting capacity,
+		# not an excuse to spawn on the street or to block all other pending households.
+		for candidate in slots_by_lot.get(str(trip.home),[]):
+			var slot:Dictionary=parking_slots[candidate]
+			if not bool(slot.legal):continue
+			if not slot.has("arrival_plan"):
+				slot.arrival_plan=network.parking_arrival(int(slot.road),slot.point)
+				slot.exit_plan=network.parking_exit(int(slot.road),slot.point)
+			if slot.arrival_plan.is_empty() or slot.exit_plan.is_empty():continue
+			any_access=true
+			if not _slot_available(candidate):continue
+			if not bool(slot.temporary) and parked_registry.size()<14:
+				key=candidate;plan=slot.arrival_plan;break
+			if bool(slot.temporary) and key.is_empty():
+				key=candidate;plan=slot.arrival_plan
+		if not any_access:
+			demography.blocked_access[str(trip.home)]=true
+			home.eligible=false
+			continue
+		if key.is_empty():continue
+		var resident_vehicle:=not bool(parking_slots[key].temporary)
+		if not _lane_clear(int(plan.route[0]),0.0):continue
+		trip.progress=0.0
+		_new_car(int(plan.route[0]),0.0,plan.route,0,true)
+		var car:Dictionary=cars[-1]
+		car.arrival=id;car.destination=plan.end;car.trip=trip;car.route_length=plan.length;car.target_slot=key
+		car.keep_resident=resident_vehicle;car.home_lot=str(trip.home)
+		_claim_slot(key,car)
+	# Release pending requests for inaccessible plots; reconsider after road edits.
+	for i in range(demography.pending.size()-1,-1,-1):
+		if demography.blocked_access.has(str(demography.pending[i].home)):
+			demography.pending.remove_at(i)
+	# Only outside gateways spawn through traffic; round-robin both directions.
 	var through:=0
 	for c in cars:
 		if not c.local:through+=1
 	local_traffic_size=cars.size()-through
-	if through<through_target and cars.size()<60:
-		for route in through_routes_cache:
-			if _lane_clear(int(route[0]),0):
-				_new_car(int(route[0]),0.0,route,0,false);break
-
-func _local_next(edge_id:int)->int:
-	var edge:Dictionary=network.edges[edge_id]
-	var choices:Array[int]=[];var reverse_edges:Array[int]=[]
-	for id in network.outgoing.get(edge.b,[]):
-		var e:Dictionary=network.edges[id]
-		if str(roads[e.road].kind).begins_with("highway"):continue
-		if e.b==edge.a:reverse_edges.append(id)
-		else:choices.append(id)
-	if choices.is_empty():choices=reverse_edges
-	return -1 if choices.is_empty() else choices[traffic_rng.randi_range(0,choices.size()-1)]
+	if through<through_target and cars.size()<60 and not through_routes_cache.is_empty() and traffic_spawn_clock>=2.5:
+		for i in range(through_routes_cache.size()):
+			var r:=(traffic_gateway_cursor+i)%through_routes_cache.size()
+			var route:Array=through_routes_cache[r]
+			if not _lane_clear(int(route[0]),0.0):continue
+			_new_car(int(route[0]),0.0,route,0,false)
+			traffic_gateway_cursor=(r+1)%through_routes_cache.size();traffic_spawn_clock=0.0;break
 
 func _direction(edge_id:int)->Vector2:
 	var e:Dictionary=network.edges[edge_id]
 	return (network.nodes[e.b]-network.nodes[e.a]).normalized()
 
-func _lane_point(edge_id:int,distance:float,lane:int)->Vector2:
+func _lane_point(edge_id:int,distance:float,lane:float)->Vector2:
 	var e:Dictionary=network.edges[edge_id];var dir:=_direction(edge_id)
 	var p:Vector2=network.nodes[e.a]+dir*clampf(distance,0.0,float(e.length))
 	var road:Dictionary=roads[e.road]
 	if road.kind!="road_one":
 		var fraction:=0.22
-		if int(ROAD_TYPES[road.kind].lanes)==4:fraction=0.125 if lane==0 else 0.345
+		if int(ROAD_TYPES[road.kind].lanes)==4:fraction=lerpf(0.125,0.345,clampf(lane,0.0,1.0))
 		p+=Vector2(-dir.y,dir.x)*(float(road.width)*fraction)
 	return p
 
 func _pose_car(car:Dictionary,p:Vector2,dir:Vector2)->void:
 	var edge:Dictionary=network.edges[int(car.edge)]
-	car.body.position=Vector3(p.x,_road_y(p,bool(roads[edge.road].bridge))+0.17,p.y)
+	var y:=_road_y(p,bool(roads[edge.road].bridge))+0.17
+	if car.has("access"):y=_access_height(p,int(edge.road))+0.05
+	car.body.position=Vector3(p.x,y,p.y)
 	if dir.length_squared()>0.01:car.body.rotation.y=atan2(dir.x,dir.y)
 
 func _position_car(car:Dictionary)->void:
-	_pose_car(car,_lane_point(int(car.edge),float(car.distance),int(car.lane)),_direction(int(car.edge)))
+	_pose_car(car,_lane_point(int(car.edge),float(car.distance),float(car.get("lane_blend",car.lane))),_direction(int(car.edge)))
 
 func _make_turn(car:Dictionary,next:int,trim_in:float,trim_out:float)->Dictionary:
 	var edge:Dictionary=network.edges[int(car.edge)]
 	var a:=_lane_point(int(car.edge),float(edge.length)-trim_in,int(car.lane))
-	var b:=_lane_point(next,trim_out,int(car.lane))
 	var d1:=_direction(int(car.edge));var d2:=_direction(next)
+	var entry_lane:=int(car.lane)
+	if int(ROAD_TYPES[roads[network.edges[next].road].kind].lanes)==4:
+		if d1.cross(d2)>0.18:entry_lane=1
+		elif d1.cross(d2)<-0.18:entry_lane=0
+	var b:=_lane_point(next,trim_out,float(entry_lane))
 	var c1:=a+d1*maxf(0.5,trim_in*0.66);var c2:=b-d2*maxf(0.5,trim_out*0.66)
 	var points:Array[Vector2]=[a];var lengths:Array[float]=[0.0];var length:=0.0
 	for j in range(1,17):
 		var t:=float(j)/16.0;var q:=a.bezier_interpolate(c1,c2,b,t)
 		length+=points[-1].distance_to(q);points.append(q);lengths.append(length)
-	return {"points":points,"lengths":lengths,"length":maxf(0.01,length),"progress":0.0,"next":next,"entry":trim_out,"speed":float(edge.speed) if d1.dot(d2)>0.97 and not network.signals.has(edge.b) else 8.0}
+	return {"points":points,"lengths":lengths,"length":maxf(0.01,length),"progress":0.0,"next":next,"entry":trim_out,"entry_lane":entry_lane,"speed":float(edge.speed) if d1.dot(d2)>0.97 and not network.signals.has(edge.b) else 8.0}
 
 func _access_path(car:Dictionary,leaving:bool)->Dictionary:
-	var id:=int(car.edge);var e:Dictionary=network.edges[id];var d:=_direction(id);var n:=Vector2(-d.y,d.x)
-	var center:Vector2=network.nodes[e.a]+d*clampf(float(car.distance),0,float(e.length))
-	var road:Dictionary=roads[e.road]
-	var lane:=_lane_point(id,float(car.distance),int(car.lane))
-	var curb:=center+n*(float(road.width)*0.5+2.0)+d*(3.0 if leaving else -3.0)
-	var a:=lane if leaving else curb;var b:=curb if leaving else lane
-	var dir:=d if leaving else -n
-	var c1:=a+dir*2.0;var c2:=b-(n if leaving else d)*2.0
+	var id:=int(car.edge);var d:=_direction(id)
+	var key:=str(car.get("target_slot","") if leaving else car.get("current_slot",""))
+	if not parking_slots.has(key):return {}
+	var slot:Dictionary=parking_slots[key]
+	var lane:=_lane_point(id,float(car.distance),1.0)
+	var bay:Vector2=slot.point
+	var a:=lane if leaving else bay;var b:=bay if leaving else lane
+	var c1:=a+d*2.7;var c2:=b-d*2.7
 	var points:Array[Vector2]=[a];var lengths:Array[float]=[0.0];var length:=0.0
-	for j in range(1,13):
-		var q:=a.bezier_interpolate(c1,c2,b,float(j)/12.0)
+	for j in range(1,21):
+		var q:=a.bezier_interpolate(c1,c2,b,float(j)/20.0)
 		length+=points[-1].distance_to(q);points.append(q);lengths.append(length)
-	return {"points":points,"lengths":lengths,"length":length,"progress":0.0,"leaving":leaving}
+	return {"points":points,"lengths":lengths,"length":maxf(0.01,length),"progress":0.0,"leaving":leaving,"slot":key}
+
+func _begin_departure(car:Dictionary,plan:Dictionary,target:String="")->bool:
+	if plan.is_empty() or not car.has("parked") or not parking_slots.has(str(car.get("current_slot",""))):return false
+	var first:=int(plan.route[0])
+	if not _lane_clear(first,float(plan.start),car,1):return false
+	car.edge=first;car.distance=float(plan.start);car.route=plan.route;car.route_pos=0;car.destination=float(plan.end);car.lane=1
+	car.erase("lane_blend");car.erase("lane_change");car.turn={};car.velocity=0.0
+	var path:=_access_path(car,false)
+	if path.is_empty():return false
+	if not target.is_empty():car.target_slot=target;_claim_slot(target,car)
+	car.access=path;car.erase("parked")
+	return true
+
+func _complete_parking(car:Dictionary,key:String)->void:
+	if car.has("arrival"):
+		car.trip.progress=1.0
+		if bool(car.get("keep_resident",false)):
+			car.resident=int(car.arrival);parked_registry[int(car.resident)]=car
+		else:car.shuttle=true
+		car.erase("arrival");car.erase("trip");car.erase("keep_resident")
+	if car.has("commute"):
+		commuters_finished+=1;car.erase("commute")
+	_park_at_slot(car,key)
 
 func _release_junction(car:Dictionary)->void:
 	var node:=int(car.reserved)
@@ -1282,6 +1389,8 @@ func _release_junction(car:Dictionary)->void:
 
 func _retire_car(i:int)->void:
 	var car:Dictionary=cars[i];_release_junction(car)
+	for key in [str(car.get("current_slot","")),str(car.get("target_slot",""))]:_release_slot(key,car)
+	if car.has("resident"):parked_registry.erase(int(car.resident))
 	car.body.queue_free();cars.remove_at(i)
 
 func _travel_progress(car:Dictionary)->void:
@@ -1295,8 +1404,13 @@ func _advance_traffic(delta:float)->void:
 		var car:Dictionary=cars[i]
 		var edge:Dictionary=network.edges[int(car.edge)]
 		if car.has("parked"):
-			car.parked=float(car.parked)+delta
-			if float(car.parked)>=8.0:_retire_car(i)
+			if car.has("shuttle"):
+				car.parked=float(car.parked)+delta
+				var key:=str(car.get("current_slot",""))
+				if not parking_slots.has(key):_retire_car(i);continue
+				if float(car.parked)>=3.0:
+					var slot:Dictionary=parking_slots[key]
+					_begin_departure(car,network.parking_exit(int(slot.road),slot.point))
 			continue
 		if car.has("access"):
 			var access:Dictionary=car.access
@@ -1308,10 +1422,9 @@ func _advance_traffic(delta:float)->void:
 			_pose_car(car,pa.lerp(pb,u),(pb-pa).normalized())
 			if float(access.progress)>=float(access.length):
 				if access.leaving:
-					if car.has("arrival"):car.trip.progress=1.0
-					if car.has("commute"):commuters_finished+=1
-					car.parked=0.0;car.velocity=0.0
-				car.erase("access")
+					_complete_parking(car,str(access.slot))
+				else:
+					_release_slot(str(access.slot),car);car.erase("current_slot");car.erase("access")
 			continue
 		var turn:Dictionary=car.turn
 		if not turn.is_empty():
@@ -1323,7 +1436,7 @@ func _advance_traffic(delta:float)->void:
 			var t:=clampf((float(turn.progress)-float(turn.lengths[j-1]))/maxf(0.001,float(turn.lengths[j])-float(turn.lengths[j-1])),0,1)
 			_pose_car(car,a.lerp(b,t),(b-a).normalized())
 			if float(turn.progress)>=float(turn.length):
-				car.edge=turn.next;car.distance=turn.entry;car.route_pos=int(car.route_pos)+1;car.turn={};_release_junction(car);_travel_progress(car)
+				car.edge=turn.next;car.distance=turn.entry;car.lane=int(turn.entry_lane);car.erase("lane_blend");car.erase("lane_change");car.route_pos=int(car.route_pos)+1;car.turn={};_release_junction(car);_travel_progress(car)
 			continue
 		var route:Array=car.route
 		var last_leg:bool=not route.is_empty() and int(car.route_pos)>=route.size()-1
@@ -1331,9 +1444,7 @@ func _advance_traffic(delta:float)->void:
 		var next:=-1
 		if not last_leg:
 			if not route.is_empty():next=int(route[int(car.route_pos)+1])
-			else:
-				if not car.has("next"):car.next=_local_next(int(car.edge))
-				next=int(car.next)
+			else:next=-1
 		var node:=int(edge.b);var dir:=_direction(int(car.edge))
 		var trim_in:=0.0;var trim_out:=0.0
 		var signalized:bool=network.signals.has(node)
@@ -1345,6 +1456,21 @@ func _advance_traffic(delta:float)->void:
 		if next>=0:trim_in=minf(trim_in,maxf(0.0,float(edge.length)-float(car.distance)))
 		var end:=destination-trim_in if next>=0 else destination
 		var limit:=end;var speed:=float(edge.speed)
+		var wide:bool=int(ROAD_TYPES[roads[edge.road].kind].lanes)==4
+		var desired:=int(car.lane)
+		if wide and car.local:
+			desired=1
+			if next>=0 and dir.cross(_direction(next)) < -0.18:desired=0
+		if wide and desired!=int(car.lane) and not car.has("lane_change") and _lane_clear(int(car.edge),float(car.distance),car,desired):
+			car.lane_change={"target":desired,"progress":0.0}
+		if car.has("lane_change"):
+			var change:Dictionary=car.lane_change
+			if _lane_clear(int(car.edge),float(car.distance),car,int(change.target)):
+				change.progress=minf(1.0,float(change.progress)+delta*0.65)
+				car.lane_blend=lerpf(float(car.lane),float(change.target),smoothstep(0.0,1.0,float(change.progress)))
+				if float(change.progress)>=1.0:car.lane=int(change.target);car.erase("lane_change");car.erase("lane_blend")
+		if wide and (int(car.lane)!=desired or car.has("lane_change")):
+			limit=minf(limit,maxf(float(car.distance),end-4.0))
 		if next>=0 and not junction and not _lane_clear(next,trim_out):limit=minf(limit,maxf(float(car.distance),end-1.0))
 		if next>=0 and (signalized or junction):
 			var stop:=maxf(0.0,float(edge.length)-maxf(trim_in+1.5,network.stop_distance(node)))
@@ -1357,7 +1483,7 @@ func _advance_traffic(delta:float)->void:
 			if int(car.reserved)!=node and float(car.distance)<stop:limit=minf(limit,stop)
 		for other in cars:
 			if other==car or other.has("parked") or int(other.edge)!=int(car.edge):continue
-			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane):continue
+			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane) and not car.has("lane_change") and not other.has("lane_change"):continue
 			var gap:=float(other.distance)-float(car.distance)
 			if gap>0:limit=minf(limit,maxf(float(car.distance),float(other.distance)-6.5))
 		if next>=0 and (junction or dir.dot(_direction(next))<0.97) and end-float(car.distance)<18.0:speed=minf(speed,8.0)
@@ -1368,10 +1494,17 @@ func _advance_traffic(delta:float)->void:
 		_position_car(car);_travel_progress(car)
 		if float(car.distance)>=end-0.01:
 			if next>=0:
+				if (signalized or junction) and int(car.reserved)!=node:car.velocity=0.0;continue
+				if not network.legal_transition(int(car.edge),next):_retire_car(i);continue
 				car.turn=_make_turn(car,next,trim_in,trim_out);car.erase("next")
-			elif car.has("commute") or car.has("arrival"):
-				car.access=_access_path(car,true);car.velocity=2.5;_release_junction(car)
-			elif not car.local:_retire_car(i)
+			elif car.has("target_slot"):
+				var path:=_access_path(car,true)
+				if path.is_empty():_retire_car(i);continue
+				car.access=path;car.velocity=2.5;_release_junction(car)
+			elif car.has("commute"):
+				# Compatibility for isolated test journeys without a parked destination.
+				commuters_finished+=1;_retire_car(i)
+			elif not car.local or car.has("shuttle"):_retire_car(i)
 			else:car.velocity=0.0
 
 func _sync_commuters()->void:
@@ -1401,20 +1534,26 @@ func _sync_commuters()->void:
 	for sample in commute_samples:
 		var id:int=sample.key
 		var offset:=float(posmod(id*47,90))/60.0
-		if commute_seen.has(id) or hour<(17.0 if evening else 7.0)+offset or cars.size()>=60:continue
+		if commute_seen.has(id) or hour<(17.0 if evening else 7.0)+offset:continue
 		var a:Dictionary=sample.work if evening else sample.home
 		var b:Dictionary=sample.home if evening else sample.work
-		var route:=network.commute_route(int(a.road),Vector2(a.x,a.z),int(b.road),Vector2(b.x,b.z))
-		if route.is_empty():commute_seen[id]=true;continue
-		if not _lane_clear(int(route.route[0]),float(route.start)):continue
-		commute_seen[id]=true
-		if float(route.length)<35.0:
-			commuters_walked+=1;continue
-		_new_car(int(route.route[0]),float(route.start),route.route,0,true)
-		cars[-1]["commute"]=id;cars[-1]["destination"]=route.end
-		cars[-1].access=_access_path(cars[-1],false)
-		var path:Array=cars[-1].access.points;_pose_car(cars[-1],path[0],(path[1]-path[0]).normalized())
-		commuters_started+=1
+		var car:Dictionary=parked_registry.get(id,{})
+		if car.is_empty():
+			var direct:=Vector2(a.x,a.z).distance_to(Vector2(b.x,b.z))
+			if direct<=180.0:commuters_walked+=1
+			commute_seen[id]=true;continue
+		if not car.has("parked"):continue
+		var source:=str(car.get("current_slot",""))
+		if not parking_slots.has(source):continue
+		var dest_lot:=str(b.get("id",""))
+		if dest_lot.is_empty() or str(parking_slots[source].lot)==dest_lot:commute_seen[id]=true;continue
+		var target:=_find_slot(dest_lot,true,evening)
+		if target.is_empty():continue
+		var src:Dictionary=parking_slots[source];var dst:Dictionary=parking_slots[target]
+		var plan:=network.parking_commute(int(src.road),src.point,int(dst.road),dst.point)
+		if plan.is_empty():continue
+		if _begin_departure(car,plan,target):
+			car.commute=id;commute_seen[id]=true;commuters_started+=1
 
 func _tick_utilities()->void:
 	economy.settle(self)
@@ -1457,12 +1596,14 @@ func _redraw_development(redraw_complete:bool=true)->void:
 		for node in finished_visual.get_children():
 			finished_visual.remove_child(node);node.queue_free()
 		zone_models.draw(finished_visual,development.completed_plots(),development,true)
+		_rebuild_access()
 		update_night_lighting(night_amount)
 	zone_visual.visible=not is_zone_tool()
 
 func _process(delta:float)->void:
 	if simulation_paused or time_speed==0:return
 	var elapsed:=minf(delta,0.25)*time_speed
+	traffic_spawn_clock+=elapsed
 	development_clock+=elapsed
 	if development_clock>=0.55:
 		var seconds:=development_clock;development_clock=0.0
@@ -1501,6 +1642,86 @@ func _process(delta:float)->void:
 	if traffic_render_clock>=0.033:traffic_render_clock=0.0;_redraw_traffic_batch()
 
 
+func _access_height(p:Vector2,road:int)->float:
+	if road<0 or road>=roads.size():return terrain.surface_height_at(p.x,p.y)+0.10
+	var r:Dictionary=roads[road]
+	var dist:=ROAD_GEOMETRY.distance(p,ROAD_GEOMETRY.points(r))
+	var edge:=float(r.width)*0.5
+	return lerpf(_road_y(p,bool(r.bridge))+0.16,terrain.surface_height_at(p.x,p.y)+0.10,smoothstep(edge-0.3,edge+3.5,dist))
+
+func _access_strip(st:SurfaceTool,a:Vector2,b:Vector2,width:float,road:int,color:Color)->void:
+	var length:=a.distance_to(b)
+	if length<0.04:return
+	var n:=Vector2(-(b-a).normalized().y,(b-a).normalized().x)
+	var steps:=maxi(1,ceili(length/1.8));var across:=maxi(1,ceili(width/2.0))
+	for i in range(steps):
+		for j in range(across):
+			for uv in [Vector2(0,0),Vector2(0,1),Vector2(1,0),Vector2(1,0),Vector2(0,1),Vector2(1,1)]:
+				var q:Vector2=a.lerp(b,(float(i)+uv.y)/steps)+n*((float(j)+uv.x)/across-0.5)*width
+				st.set_normal(Vector3.UP);st.set_color(color);st.add_vertex(Vector3(q.x,_access_height(q,road)+0.02,q.y))
+
+func _access_mark(st:SurfaceTool,a:Vector2,b:Vector2,road:int)->void:
+	var n:=Vector2(-(b-a).normalized().y,(b-a).normalized().x)*0.055
+	for q in [a-n,b-n,a+n,a+n,b-n,b+n]:
+		st.set_color(Color("#c7c8be"));st.set_normal(Vector3.UP);st.add_vertex(Vector3(q.x,_access_height(q,road)+0.065,q.y))
+
+func _rebuild_access()->void:
+	if not is_instance_valid(access_visual):return
+	for child in access_visual.get_children():access_visual.remove_child(child);child.queue_free()
+	var previous_slots:=parking_slots.duplicate()
+	parking_slots.clear();slots_by_lot.clear();building_access_count=0
+	var parcels:Dictionary=development.completed_plots()
+	for i in range(buildings.size()):
+		var b:Dictionary=buildings[i]
+		if b.kind not in ["house","shop","factory"]:continue
+		var z:=b.duplicate();var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30)}[b.kind]
+		var face:=_building_face(Vector2(b.x,b.z))
+		if int(face.road)<0:continue
+		z.width=size.x;z.depth=size.y;z.manual=true;z.road=face.road;z.rotation=face.rotation
+		parcels["m:%d"%i]=z
+	var chunks:Dictionary={}
+	for id in parcels:
+		var plot:Dictionary=parcels[id]
+		var road:=int(plot.road)
+		if road<0 or road>=roads.size() or str(roads[road].kind).begins_with("highway"):continue
+		var layout:=ACCESS.layout(plot);var center:Vector2=layout.center;var face:Vector2=layout.face
+		var rface:=_building_face(center,road)
+		if int(rface.road)<0 or float(rface.distance)>120:continue
+		var edge:Vector2=Vector2(rface.nearest)-face*(float(rface.road_width)*0.5-1.45)
+		var key:=Vector2i(floori(center.x/500),floori(center.y/500))
+		if not chunks.has(key):
+			var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);chunks[key]=st
+		var st:SurfaceTool=chunks[key]
+		var width:float=float(layout.width)*0.92
+		var back:Vector2=layout.back
+		if layout.manual:
+			# Existing setback buildings receive a paved frontage and driveway.
+			var apron_end:Vector2=Vector2(layout.front)+face*4.0
+			_access_strip(st,back,apron_end,width,road,Color("#50585b"))
+			_access_strip(st,apron_end,edge,width,road,Color("#4b5357"))
+		else:_access_strip(st,back,edge,width,road,Color("#4d5559"))
+		building_access_count+=1;slots_by_lot[str(id)]=[]
+		for i in range(layout.slots.size()):
+			var p:Vector2=layout.slots[i];var along:Vector2=layout.along
+			var slot:=""+str(id)+"/"+str(i)
+			# Parallel bays are directly connected to the paved frontage, not decorative grass.
+			var legal:bool=not network.parking_frontage(road,p,false).is_empty() and not network.parking_frontage(road,p,true).is_empty()
+			parking_slots[slot]={"point":p,"road":road,"lot":str(id),"temporary":i==0,"along":along,"legal":legal,"signature":road_signature}
+			var previous:Dictionary=previous_slots.get(slot,{})
+			if previous.get("signature",-2)==road_signature and previous.get("point",Vector2.INF)==p and previous.has("arrival_plan"):
+				parking_slots[slot].arrival_plan=previous.arrival_plan;parking_slots[slot].exit_plan=previous.exit_plan
+			slots_by_lot[str(id)].append(slot)
+			for side in [-1.0,1.0]:
+				_access_mark(st,p+face*float(side)*1.35-along*2.8,p+face*float(side)*1.35+along*2.8,road)
+				_access_mark(st,p+along*float(side)*2.8-face*1.35,p+along*float(side)*2.8+face*1.35,road)
+	for st in chunks.values():
+		var node:=MeshInstance3D.new();node.mesh=st.commit()
+		var mat:=StandardMaterial3D.new();mat.vertex_color_use_as_albedo=true;mat.roughness=0.98;mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+		node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;access_visual.add_child(node)
+	# Drop only stale reservations; normal development does not reset moving cars.
+	for key in parking_owner.keys():
+		if not parking_slots.has(key):parking_owner.erase(key)
+
 func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 	if kind=="pump" or FACILITIES.is_shore(kind) or not BUILD_TYPES.has(kind):return p.snapped(Vector2(5,5))
 	var nearest_dist:=75.0
@@ -1521,26 +1742,29 @@ func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 				var longitudinal:=roundf((travelled+a.distance_to(q))/10.0)*10.0-travelled
 				var station:=a+direction*clampf(longitudinal,0,length)
 				var side:=1.0 if (p-q).dot(normal)>=0 else -1.0
-				var offset:=maxf(roundf((dist-float(road.width)*0.5)/10.0)*10.0,ceilf((float(BUILD_TYPES[kind].radius)+2.0)/10.0)*10.0)
+				var offset:=float(BUILD_TYPES[kind].radius)+2.75
 				best=station+normal*side*(float(road.width)*0.5+offset+0.65)
 				nearest_dist=dist
 			travelled+=length
 	return best
 
-func _building_face(p:Vector2)->Dictionary:
+func _building_face(p:Vector2,preferred:int=-1)->Dictionary:
 	var best:=INF
+	var road_id:=-1
 	var nearest:=p+Vector2(0,30)
 	var road_width:=0.0
-	for road in roads:
+	for r in range(roads.size()):
+		var road:Dictionary=roads[r]
+		if (preferred>=0 and r!=preferred) or str(road.kind).begins_with("highway"):continue
 		var path:=ROAD_GEOMETRY.points(road)
 		for i in range(path.size()-1):
 			var q:=Geometry2D.get_closest_point_to_segment(p,path[i],path[i+1])
 			var distance:=q.distance_to(p)
 			if distance<best:
-				nearest=q;best=distance;road_width=road.width
+				nearest=q;best=distance;road_width=road.width;road_id=r
 	var direction:Vector2=(nearest-p).normalized()
 	if direction.length_squared()<0.01:direction=Vector2(0,1)
-	return {"rotation":atan2(direction.x,direction.y),"nearest":nearest,"distance":best,"road_width":road_width}
+	return {"rotation":atan2(direction.x,direction.y),"nearest":nearest,"distance":best,"road_width":road_width,"road":road_id}
 
 func _ground_footing(p:Vector2,angle:float,size:Vector2,color:Color)->float:
 	# Sample the real rendered ground along the entire footprint. A continuous skirt
@@ -1641,7 +1865,7 @@ func _building_draw(d:Dictionary,index:int)->void:
 			for side in [-1.0,1.0]:
 				_box(site,Vector3(side*8,12,-4),Vector3(2.5,24,2.5),Color("#8b6e61"))
 			_box(site,Vector3(0,2,9.05),Vector3(5,4,0.2),Color("#51636b"))
-	if kind!="pump" and float(face.distance)<120.0:
+	if kind not in ["pump","house","shop","factory"] and float(face.distance)<120.0:
 		var facing:=Vector2(sin(angle),cos(angle))
 		var front:=p+facing*size.y*0.5
 		var roadside:Vector2=Vector2(face.nearest)-facing*(float(face.road_width)*0.5+0.4)
@@ -1780,6 +2004,8 @@ func _rebuild()->void:
 					var pos:Vector3=car.body.position;var dir:=_direction(int(car.edge))
 					preserve.append({"point":Vector2(pos.x,pos.z),"dir":dir,"color":car.color,"lane":car.lane,"velocity":car.velocity})
 		parents.append(traffic_visual);cars.clear();junction_owner.clear();people.agents.clear();local_traffic_size=0
+		parking_owner.clear();parked_registry.clear();resident_cars_seeded=false;traffic_spawn_clock=2.5
+		demography.blocked_access.clear()
 	road_signature=hash(roads)
 	for parent in parents:
 		for node in parent.get_children():

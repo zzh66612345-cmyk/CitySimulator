@@ -24,7 +24,7 @@ func _initialize() -> void:
 	if pack.pck_start(pack_path)!=OK:
 		quit(2)
 		return
-	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader","facility_models.gd","economy.gd","city_lights.gd","night_lights.gdshader","effluent.gdshader","tool_previews.gd","street_pool.gdshader","vehicle_models.gd"]
+	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader","facility_models.gd","economy.gd","city_lights.gd","night_lights.gdshader","effluent.gdshader","tool_previews.gd","street_pool.gdshader","vehicle_models.gd","lot_access.gd"]
 	for name in files:
 		var content := FileAccess.get_file_as_string("res://scripts/"+name)
 		if content.is_empty():

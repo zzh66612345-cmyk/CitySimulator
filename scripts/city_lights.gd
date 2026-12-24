@@ -1,8 +1,8 @@
 extends Node3D
-## Baked-in geometry batched by neighbourhood; a small pool of nearby real lights.
+## Fixed world-space light footprints, batched by neighbourhood.
 const GEO=preload("res://scripts/road_geometry.gd")
 const NIGHT=preload("res://scripts/night_lights.gdshader")
-const MAX_REAL_LIGHTS:=8
+const MAX_REAL_LIGHTS:=0
 var lens_material:=ShaderMaterial.new()
 var lamps:Array=[]
 var lenses:Array=[]
@@ -67,7 +67,7 @@ func rebuild(city)->void:
 						_part(chunk,"body",pos+Vector3(0,height,0)+Vector3(inward.x,0,inward.y)*arm_length*0.5,basis,Vector3(0.16,0.18,arm_length))
 						_part(chunk,"body",end,basis,Vector3(0.67,0.24,1.15))
 						_part(chunk,"lens",end-Vector3(0,0.10,0),basis,Vector3(0.71,0.12,1.09),r)
-						lamps.append({"road":r,"position":end-Vector3(0,0.30,0),"center":p+normal*float(side)*float(road.width)*0.12,"direction":dir,"width":float(road.width),"bridge":bool(road.bridge)})
+						lamps.append({"road":r,"position":end-Vector3(0,0.30,0),"road_center":p,"center":p+normal*float(side)*float(road.width)*0.23,"direction":dir,"width":float(road.width),"bridge":bool(road.bridge)})
 				station+=1;next+=spacing
 			distance+=length
 	for key in batches:
@@ -83,7 +83,7 @@ func rebuild(city)->void:
 		mm.use_custom_data=b.kind=="lens";mm.mesh=mesh;mm.instance_count=b.transforms.size()
 		for i in range(b.transforms.size()):mm.set_instance_transform(i,b.transforms[i])
 		var inst:=MultiMeshInstance3D.new();inst.multimesh=mm;inst.position=b.chunk;inst.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		inst.visibility_range_end=2600;inst.visibility_range_end_margin=100;add_child(inst)
+		add_child(inst)
 		if b.kind=="lens":lenses.append({"mm":mm,"roads":b.roads})
 	batches.clear()
 	pools=Node3D.new();add_child(pools)
@@ -104,11 +104,17 @@ func _rebuild_pools(city,power:Array)->void:
 			for ix in range(5):
 				for v in [Vector2(0,0),Vector2(0,1),Vector2(1,0),Vector2(1,0),Vector2(0,1),Vector2(1,1)]:
 					var uv:Vector2=(Vector2(ix,iz)+v)/5.0
-					var q:Vector2=p+dir*(uv.y-0.5)*26.0+side*(uv.x-0.5)*(float(lamp.width)*0.96)
-					st.set_uv(uv);st.add_vertex(Vector3(q.x,city._road_y(q,bool(lamp.bridge))+0.44,q.y))
+					var q:Vector2=p+dir*(uv.y-0.5)*31.0+side*(uv.x-0.5)*(float(lamp.width)*0.83+12.0)
+					# Road and terrain are both illuminated by a fixed conforming footprint.
+					var y:float=city._road_y(q,bool(lamp.bridge))+0.41
+					if not bool(lamp.bridge):
+						var road:Dictionary=city.roads[int(lamp.road)]
+						var dist:float=absf((q-Vector2(lamp.road_center)).dot(side))
+						y=lerpf(y,city.terrain.surface_height_at(q.x,q.y)+0.09,smoothstep(float(road.width)*0.5,float(road.width)*0.5+3.0,dist))
+					st.set_uv(uv);st.add_vertex(Vector3(q.x,y,q.y))
 	for st in chunks.values():
 		var mesh:=MeshInstance3D.new();mesh.mesh=st.commit();mesh.material_override=pool_material;mesh.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mesh.visibility_range_end=1900;pools.add_child(mesh)
+		pools.add_child(mesh)
 
 func update(city,night:float)->void:
 	lens_material.set_shader_parameter("night",night)
@@ -124,12 +130,4 @@ func update(city,night:float)->void:
 				var r:int=b.roads[i];var on:bool=r<power.size() and power[r]
 				b.mm.set_instance_custom_data(i,Color(1,0,0,1) if on else Color(0,0,0,1))
 				if on:enabled_lamps+=1
-	for light in actual_lights:light.hide()
-	if night<0.04 or not is_instance_valid(city.city_camera) or city.city_camera.distance>600.0:return
-	var focus:Vector3=city.city_camera.focus;var near:Array=[]
-	for lamp in lamps:
-		var pos:Vector3=lamp.position;var d:=Vector2(pos.x-focus.x,pos.z-focus.z).length_squared()
-		if lamp.road<power.size() and power[lamp.road] and d<240.0*240.0:near.append({"distance":d,"position":pos})
-	near.sort_custom(func(a,b):return a.distance<b.distance)
-	for i in range(mini(actual_lights.size(),near.size())):
-		var light:=actual_lights[i];light.position=near[i].position;light.light_energy=night*5.0;light.show()
+	# No camera-following real lights: every powered lamp has the same persistent night footprint.

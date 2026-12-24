@@ -305,3 +305,86 @@ func commute_route(road_a:int,point_a:Vector2,road_b:int,point_b:Vector2)->Dicti
 			if distance<best:
 				best=distance;result={"route":route,"start":st.distance,"end":en.distance,"length":distance}
 	return result
+
+## A parking trip is directed to the actual roadside bay. Never enter the
+## opposite side of a two-way street or make a U-turn at a signal/interchange.
+func parking_frontage(road:int,p:Vector2,departure:bool)->Array:
+	var result:Array=[];var best:=INF
+	if road<0 or road>=roads.size() or str(roads[road].kind).begins_with("highway"):return result
+	for id in road_edges.get(road,[]):
+		var e:Dictionary=edges[id];var a:Vector2=nodes[e.a];var b:Vector2=nodes[e.b];var dir:Vector2=(b-a).normalized()
+		var q:=Geometry2D.get_closest_point_to_segment(p,a,b)
+		if str(roads[road].kind)!="road_one" and (p-q).dot(Vector2(-dir.y,dir.x))<=0.1:continue
+		var raw:=a.distance_to(q)
+		var station:=raw+(4.5 if departure else -4.5)
+		var low:=maxf(2.2,stop_distance(int(e.a))+1.5) if approaches.get(e.a,[]).size()>=3 else 0.3
+		var high:=float(e.length)-(maxf(2.2,stop_distance(int(e.b))+1.5) if approaches.get(e.b,[]).size()>=3 else 0.3)
+		if high<=low or station<low-1.0 or station>high+1.0:continue
+		var dist:=p.distance_to(q)
+		if dist<best-0.1:best=dist;result.clear()
+		if dist<=best+0.1:result.append({"edge":id,"distance":clampf(station,low,high)})
+	return result
+
+func legal_transition(from:int,to:int)->bool:
+	var a:Dictionary=edges[from];var b:Dictionary=edges[to]
+	if int(a.b)!=int(b.a):return false
+	if int(a.a)!=int(b.b):return true
+	return approaches.get(a.b,[]).size()<=1 and not str(roads[a.road].kind).begins_with("highway")
+
+func _path_from_edges(starts:Array,ends:Dictionary)->Array:
+	# Multi-source edge-state search. Opposite directions are distinct states.
+	var queue:Array=[];var previous:Dictionary={}
+	for id in starts:
+		if not previous.has(id):previous[id]=-1;queue.append(id)
+	var cursor:=0;var found:=-1
+	while cursor<queue.size():
+		var id:int=queue[cursor];cursor+=1
+		if ends.has(id):found=id;break
+		for next in outgoing.get(edges[id].b,[]):
+			if previous.has(next) or not legal_transition(id,next):continue
+			previous[next]=id;queue.append(next)
+	if found<0:return []
+	var result:Array=[]
+	while found>=0:result.push_front(found);found=int(previous[found])
+	return result
+
+func _parking_result(route:Array,start:float,end:float)->Dictionary:
+	if route.is_empty():return {}
+	var length:=end-start
+	for i in range(route.size()-1):length+=float(edges[route[i]].length)
+	return {"route":route,"start":start,"end":end,"length":maxf(0.0,length)}
+
+func parking_arrival(road:int,p:Vector2)->Dictionary:
+	var starts:Array=[]
+	for gateway in gateways:starts.append_array(outgoing.get(gateway,[]))
+	var ends:Dictionary={}
+	for s in parking_frontage(road,p,false):ends[s.edge]=s.distance
+	var route:=_path_from_edges(starts,ends)
+	if route.is_empty():return {}
+	return _parking_result(route,0.0,float(ends[route[-1]]))
+
+func parking_exit(road:int,p:Vector2)->Dictionary:
+	var ends:Dictionary={}
+	for i in range(edges.size()):
+		if gateways.has(int(edges[i].b)):ends[i]=true
+	for st in parking_frontage(road,p,true):
+		var route:=_path_from_edges([st.edge],ends)
+		if not route.is_empty():return _parking_result(route,float(st.distance),float(edges[route[-1]].length))
+	return {}
+
+func parking_commute(road_a:int,p:Vector2,road_b:int,q:Vector2)->Dictionary:
+	var best:Dictionary={};var best_len:=INF
+	for st in parking_frontage(road_a,p,true):
+		for en in parking_frontage(road_b,q,false):
+			var route:Array=[]
+			if int(st.edge)==int(en.edge) and float(en.distance)>=float(st.distance):route=[st.edge]
+			else:
+				var nexts:Array=[]
+				for next in outgoing.get(edges[st.edge].b,[]):
+					if legal_transition(int(st.edge),int(next)):nexts.append(next)
+				route=_path_from_edges(nexts,{int(en.edge):true})
+				if not route.is_empty():route.push_front(st.edge)
+			if route.is_empty():continue
+			var result:=_parking_result(route,float(st.distance),float(en.distance))
+			if float(result.length)<best_len:best_len=float(result.length);best=result
+	return best

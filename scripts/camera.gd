@@ -2,6 +2,7 @@ extends Camera3D
 signal map_tapped(position: Vector2)
 signal road_pointer(phase:String,position:Vector2)
 var road_edit:=false
+var zone_edit:=false
 var navigation:=false
 var single_dragging:=false
 var last_touch:=Vector2.ZERO
@@ -140,7 +141,7 @@ func _unhandled_input(event:InputEvent)->void:
 			if event.canceled:
 				if _editing():road_pointer.emit("abort",event.position)
 			elif route_end:road_pointer.emit("up",event.position)
-			elif tap and not multi_gesture and not road_edit:map_tapped.emit(event.position)
+			elif tap and not multi_gesture and (not road_edit or zone_edit):map_tapped.emit(event.position)
 			tap_allowed=false
 			if touches.is_empty():multi_gesture=false;single_dragging=false
 		return
@@ -180,7 +181,7 @@ func _unhandled_input(event:InputEvent)->void:
 					mouse_start=event.position;mouse_tap=true
 					if _editing():road_pointer.emit("down",event.position)
 				elif _editing():road_pointer.emit("up",event.position)
-				elif mouse_tap and mouse_start.distance_to(event.position)<8 and not road_edit:map_tapped.emit(event.position)
+				elif mouse_tap and mouse_start.distance_to(event.position)<8 and (not road_edit or zone_edit):map_tapped.emit(event.position)
 			drag_button=event.button_index if event.pressed else 0
 	elif event is InputEventMouseMotion:
 		if drag_button==MOUSE_BUTTON_LEFT:

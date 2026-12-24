@@ -8,6 +8,7 @@ var window_material:=ShaderMaterial.new()
 var window_batches:Array=[]
 var window_states:Dictionary={}
 var lit_window_count:=0
+const ACCESS=preload("res://scripts/lot_access.gd")
 const NIGHT=preload("res://scripts/night_lights.gdshader")
 const WALLS:=[Color("#d9cbb0"),Color("#d4d6d1"),Color("#bd9e84"),Color("#b1b9b7"),Color("#e1d6c4"),Color("#b7afa1")]
 const ROOFS:=[Color("#8a5344"),Color("#555f63"),Color("#906e55"),Color("#68635b"),Color("#a06b55"),Color("#4e595a")]
@@ -83,7 +84,7 @@ func _entry(z:Dictionary,deck:float,w:float,d:float,center:Vector2=Vector2.ZERO)
 	var front:float= center.y+d*0.5
 	_part(z,deck,Vector3(center.x,1.12,front+0.06),Vector3(minf(1.8,w*0.28),2.24,0.14),DARK)
 	_part(z,deck,Vector3(center.x,0.1,front+0.7),Vector3(minf(2.8,w*0.4),0.2,1.4),CONCRETE)
-	var path_len:=maxf(0.2,float(z.depth)*0.46-front-0.5)
+	var path_len:=maxf(0.2,float(z.depth)*0.5-ACCESS.front_depth(z)-front-0.5)
 	_part(z,deck,Vector3(center.x,0.06,front+0.5+path_len*0.5),Vector3(1.55,0.12,path_len),Color("#bcb9a9"))
 
 func _shrub(z:Dictionary,deck:float,x:float,zz:float,s:float)->void:
@@ -92,8 +93,8 @@ func _shrub(z:Dictionary,deck:float,x:float,zz:float,s:float)->void:
 func _house(z:Dictionary,deck:float)->void:
 	var v:int=z.variant
 	var pw:float=z.width;var pd:float=z.depth
-	var w:=minf(pw*0.74,21.0);var d:=minf(pd*0.58,15.5)
-	var center:=Vector2(0,-pd*0.03)
+	var w:=minf(pw*0.74,21.0);var d:=ACCESS.building_depth(z,minf(pd*0.68,15.5))
+	var center:=Vector2(0,ACCESS.building_center(z,d))
 	var h:=3.6+float(v%3)*2.65
 	var wall:Color=WALLS[v]
 	_block(z,deck,center,w,d,h,wall)
@@ -115,26 +116,16 @@ func _house(z:Dictionary,deck:float)->void:
 		_part(z,deck,Vector3(0,2.57,entrance_z+0.65),Vector3(minf(3.2,w*0.40),0.22,1.7),ROOFS[v])
 		for side in [-1.0,1.0]:
 			_part(z,deck,Vector3(side*minf(1.33,w*0.16),1.25,entrance_z+1.22),Vector3(0.18,2.5,0.18),Color("#d5d3c7"),"detail")
-	if pw>=17 and pd>=17:
-		# Separate garage / driveway with yard, rather than another tiny house.
-		var gx:=pw*0.32
-		var gz:=pd*0.24
-		var gw:=minf(3.5,pw*0.19)
-		_part(z,deck,Vector3(gx,1.4,gz),Vector3(gw,2.8,4.4),wall)
-		_part(z,deck,Vector3(gx,2.93,gz),Vector3(gw+0.25,0.26,4.6),ROOFS[v])
-		_part(z,deck,Vector3(gx,1.1,gz+2.24),Vector3(gw*0.78,2.15,0.1),Color("#777e7c"))
-		_part(z,deck,Vector3(gx,0.06,pd*0.40),Vector3(gw,0.12,pd*0.12),CONCRETE)
 	for side in [-1.0,1.0]:
-		_shrub(z,deck,side*pw*0.35,-pd*0.35,1.1)
-		if pd>16:_shrub(z,deck,side*pw*0.37,pd*0.37,0.82)
+		_shrub(z,deck,side*pw*0.38,-pd*0.38,0.95)
 	# Low hedge marks the rear boundary without blocking the road-facing driveway.
 	_part(z,deck,Vector3(0,0.43,-pd*0.43),Vector3(pw*0.83,0.86,0.7),Color("#597e48"))
 
 func _low_shop(z:Dictionary,deck:float)->void:
 	var v:int=z.variant
 	var pw:float=z.width;var pd:float=z.depth
-	var w:=pw*0.81;var d:=pd*0.54
-	var c:=Vector2(0,-pd*0.13);var h:=4.5+float(v%3)*2.6
+	var w:=pw*0.81;var d:=ACCESS.building_depth(z,pd*0.62)
+	var c:=Vector2(0,ACCESS.building_center(z,d));var h:=4.5+float(v%3)*2.6
 	_block(z,deck,c,w,d,h,WALLS[(v+2)%6])
 	_windows(z,deck,c,w,d,h,0,false)
 	var front:=c.y+d*0.5
@@ -145,17 +136,10 @@ func _low_shop(z:Dictionary,deck:float)->void:
 	_part(z,deck,Vector3(0,3.5,front+0.55),Vector3(w*0.97,0.4,1.25),ROOFS[v])
 	_part(z,deck,Vector3(0,3.93,front+0.09),Vector3(w*0.58,0.45,0.14),Color("#bdad85") if v%2==0 else Color("#668b95"))
 	_part(z,deck,Vector3(0,h+0.65,c.y-d*0.2),Vector3(w*0.24,1.1,d*0.30),Color("#939a97"))
-	# Front parking apron and painted bay markings.
-	if pd>=16:
-		var apron:=maxf(2.0,pd*0.44-front-0.7)
-		_part(z,deck,Vector3(0,0.055,front+0.7+apron*0.5),Vector3(pw*0.84,0.11,apron),Color("#727975"))
-		for i in range(maxi(1,bays-1)):
-			_part(z,deck,Vector3(-pw*0.37+pw*0.74*(i+0.5)/maxi(1,bays-1),0.13,front+0.7+apron*0.5),Vector3(0.11,0.025,apron*0.82),Color("#d4d6c6"))
-
 func _tower(z:Dictionary,deck:float,residential:bool)->void:
 	var v:int=z.variant;var pw:float=z.width;var pd:float=z.depth
-	var w:=pw*0.72;var d:=pd*0.66
-	var c:=Vector2(0,-pd*0.045)
+	var w:=pw*0.72;var d:=ACCESS.building_depth(z,pd*0.66)/1.12
+	var c:=Vector2(0,ACCESS.building_center(z,d*1.12))
 	var base:=3.4 if residential else 4.8
 	var floors:=clampi(roundi((pw*pd)/180.0)+v+3,5,14)
 	var h:=float(floors)*3.2
@@ -174,16 +158,15 @@ func _tower(z:Dictionary,deck:float,residential:bool)->void:
 		_part(z,deck,Vector3(side*w*0.36,base+h+0.55,c.y+d*0.27),Vector3(w*0.16,0.9,d*0.23),Color("#687d82"))
 		if not residential:
 			_part(z,deck,Vector3(side*w*0.35,base+h*0.5,c.y+d*0.5+0.07),Vector3(0.20,h,0.22),Color("#d0d4ce"))
-		_shrub(z,deck,side*pw*0.36,pd*0.38,1.2)
+		_shrub(z,deck,side*pw*0.36,-pd*0.40,1.0)
 	_entry(z,deck,w*1.15,d*1.12,c)
 
 func _industry(z:Dictionary,deck:float)->void:
-	var w:float=float(z.width)*0.80;var d:float=float(z.depth)*0.58
-	var c:=Vector2(0,-float(z.depth)*0.11)
+	var w:float=float(z.width)*0.80;var d:float=ACCESS.building_depth(z,float(z.depth)*0.62)
+	var c:=Vector2(0,ACCESS.building_center(z,d))
 	var h:=6.5+float(int(z.variant)%3)*1.6
 	_block(z,deck,c,w,d,h,Color("#a9aaa1"))
 	_part(z,deck,Vector3(0,h+0.85,c.y),Vector3(w+0.45,1.7,d+0.4),Color("#777d81"),"roof")
-	_part(z,deck,Vector3(0,0.08,float(z.depth)*0.28),Vector3(float(z.width)*0.85,0.16,float(z.depth)*0.30),Color("#727773"))
 	for i in range(maxi(2,int(w/5))):
 		var x:float=-w*0.44+w*(float(i)+0.5)/maxi(2,int(w/5))
 		_part(z,deck,Vector3(x,1.7,c.y+d*0.5+0.06),Vector3(2.6,3.3,0.16),Color("#57646a"))

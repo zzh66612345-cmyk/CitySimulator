@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.9.2"
+const VERSION := "0.9.3"
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
@@ -497,7 +497,7 @@ func _process(_delta:float)->void:
 
 func _select_category(id:String)->void:
 	selected_category=id
-	if is_instance_valid(camera):camera.set_navigation(false)
+	if is_instance_valid(camera):camera.set_navigation(id=="building")
 	move_button=null
 	tool_row.visible=id!="browse"
 	toolbar_panel.offset_top=-214 if id in ["road","water","energy"] else (-150 if id!="browse" else -88)
@@ -556,7 +556,7 @@ func _select_category(id:String)->void:
 			b.custom_minimum_size=Vector2(52,40);b.add_theme_font_size_override("font_size",21)
 			b.add_theme_stylebox_override("normal",style_action(b==confirm_road));tool_row.add_child(b)
 	if id in ["road","building"]:
-		move_button=_button("移动",func():
+		move_button=_button("涂色" if id=="building" else "移动",func():
 			camera.set_navigation(not camera.navigation)
 			_refresh_construction())
 		move_button.toggle_mode=true;move_button.custom_minimum_size=Vector2(65,40)
@@ -595,11 +595,15 @@ func _refresh_construction()->void:
 	tool_status.text=construction.status
 	if construction.is_road_tool() and construction.draft_path.size()>1:
 		tool_status.text="预计 %d  ·  %s"%[int(construction.draft_result.get("cost",0)),"确认或取消" if construction.draft_result.get("ok",false) else construction.draft_result.get("reason","")]
-	camera.set_road_edit(construction.is_road_tool() or construction.is_zone_tool())
+	var zoning:bool=construction.is_zone_tool()
+	if camera.zone_edit!=zoning:
+		camera.cancel_gesture();camera.zone_edit=zoning;camera.set_navigation(zoning)
+	camera.set_road_edit(construction.is_road_tool() or zoning)
 	if is_instance_valid(move_button):
-		move_button.set_pressed_no_signal(camera.navigation)
+		move_button.set_pressed_no_signal(not camera.navigation if zoning else camera.navigation)
 		move_button.disabled=not camera.road_edit
-		if camera.navigation:tool_status.text="移动模式 · 再点移动恢复建设"
+		if zoning:tool_status.text="点击建设 · 单指移动地图" if camera.navigation else "涂色模式 · 再点恢复移动"
+		elif camera.navigation:tool_status.text="移动模式 · 再点移动恢复建设"
 	if selected_category=="building" and is_instance_valid(brush_button):
 		brush_button.set_pressed_no_signal(construction.zone_mode=="brush")
 		fill_button.set_pressed_no_signal(construction.zone_mode=="fill")
@@ -886,7 +890,7 @@ func _self_test() -> void:
 	assert(terrain.height_at(1100,0)>terrain.WATER_LEVEL)
 	assert(absf(terrain.height_at(terrain.river_x(0)+terrain.river_width(0),0)-terrain.WATER_LEVEL)<0.01)
 	assert(construction.place_road(Vector2(650,-100),Vector2(1000,-100),"road_small"))
-	assert(construction._snap_build_lot(Vector2(802,-67),"house").distance_to(Vector2(800,-63.35))<2.0)
+	assert(construction._snap_build_lot(Vector2(802,-67),"house").distance_to(Vector2(800,-79.6))<2.0)
 	assert(construction.place_building(Vector2(800,-65),"house"))
 	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
 	assert(construction.place_building(pump,"pump"))
@@ -1130,7 +1134,9 @@ func _test_v09_economy_and_commute()->void:
 func _test_v08_facilities()->void:
 	start_game({}, {}, true)
 	var c=construction
-	assert(c.network.through_routes().size()==2 and c.cars.size()>=20 and c.local_traffic_size==0)
+	assert(c.network.through_routes().size()==2 and c.cars.is_empty() and c.local_traffic_size==0)
+	c.traffic_spawn_clock=3.0;c._sync_local_traffic()
+	assert(c.cars.size()==1 and c.network.gateways.has(int(c.network.edges[c.cars[0].edge].a)) and float(c.cars[0].distance)==0.0)
 	assert(c.demography.total==0 and c.demography.pending.is_empty())
 	assert(c.city_lights.lamps.size()>0 and c.city_lights.enabled_lamps==0)
 	# Repeatedly move background cars through highway junctions and world exits.
@@ -1198,6 +1204,8 @@ func _test_v08_facilities()->void:
 	for car in c.cars:
 		if car.has("arrival"):migration=car;break
 	assert(not migration.is_empty())
+	assert(c.network.gateways.has(int(c.network.edges[migration.edge].a)) and float(migration.distance)==0.0)
+	assert(c.parking_slots.has(str(migration.target_slot)))
 	var saved_position:Vector3=migration.body.position
 	c._rebuild()
 	assert(is_instance_valid(migration.body) and migration.body.position==saved_position)
@@ -1206,6 +1214,10 @@ func _test_v08_facilities()->void:
 		if float(trip.progress)>=1.0:break
 		c.traffic_clock+=0.15;c._advance_traffic(0.15)
 	assert(float(trip.progress)>=1.0 and c.demography.total==0)
+	assert(migration.has("parked") and c.parking_slots.has(str(migration.current_slot)))
+	var bay:Vector2=c.parking_slots[str(migration.current_slot)].point
+	assert(Vector2(migration.body.position.x,migration.body.position.z).distance_to(bay)<0.04)
+	assert(c.building_access_count>0 and c.access_visual.get_child_count()>0)
 	c.demography.tick(0.1,c.development.plots,false)
 	assert(c.demography.total>0)
 	for i in range(48):c.demography.tick(3.1,c.development.plots)
@@ -1214,6 +1226,14 @@ func _test_v08_facilities()->void:
 	c.select_tool("browse");assert(not c.committed_grid.visible)
 	c.update_night_lighting(1.0)
 	assert(c.city_lights.pools.visible and c.city_lights.pools.get_child_count()>0)
+	var pool:Node3D=c.city_lights.pools.get_child(0)
+	var light_count:int=c.city_lights.enabled_lamps
+	var old_focus:Vector3=camera.focus
+	var old_distance:float=camera.distance
+	camera.focus=Vector3(-2300,0,2300);camera.distance=3000;camera.update_pose()
+	c.update_night_lighting(1.0)
+	assert(c.city_lights.pools.get_child(0)==pool and c.city_lights.pools.visible and c.city_lights.enabled_lamps==light_count and c.city_lights.actual_lights.is_empty())
+	camera.focus=old_focus;camera.distance=old_distance;camera.update_pose()
 	c.update_night_lighting(0.0);assert(not c.city_lights.pools.visible)
 	var signal_network=c.NETWORK.new()
 	signal_network.rebuild([{"a":[-60,0],"b":[60,0],"kind":"road_small","width":12.0,"bridge":false},{"a":[0,-60],"b":[0,60],"kind":"road_small","width":12.0,"bridge":false}],[{"p":Vector2.ZERO,"width":12.0,"bridge":false}])
@@ -1224,7 +1244,24 @@ func _test_v08_facilities()->void:
 	assert(signal_network.signal_state(node,direction,15.0)==0 and signal_network.pedestrian_green(node,29.0))
 	assert(not signal_network.green(node,direction,29.0))
 	_test_v092_signal_motion(c,signal_network,node,direction)
+	for edge in signal_network.parking_frontage(0,Vector2(35,14),false):
+		var e:Dictionary=signal_network.edges[edge.edge]
+		var dir:Vector2=(signal_network.nodes[e.b]-signal_network.nodes[e.a]).normalized()
+		assert(dir.x>0.99)
+	assert(not signal_network.parking_frontage(0,Vector2(35,14),false).is_empty())
+	# Building selection: drag pans without painting; explicit paint remains available.
+	_select_category("building")
+	var before_history:int=c.history.size()
+	var focus_before:Vector3=camera.focus
+	var t:=InputEventScreenTouch.new();t.index=0;t.pressed=true;t.position=Vector2(600,300)
+	camera._unhandled_input(t)
+	var d:=InputEventScreenDrag.new();d.index=0;d.position=Vector2(730,320)
+	camera._unhandled_input(d)
+	t.pressed=false;t.position=d.position;camera._unhandled_input(t)
+	assert(camera.focus.distance_to(focus_before)>1.0 and c.history.size()==before_history and not c.zone_active)
+	_select_category("browse")
 	print("CITY_V092_TRAFFIC_LIGHTING_OK")
+	print("CITY_V093_FRONTAGE_TRAFFIC_OK")
 	c.update_night_lighting(1.0);assert(c.manual_lit_windows>0)
 	c.update_night_lighting(0.0)
 	var saved_city:Dictionary=c.snapshot()

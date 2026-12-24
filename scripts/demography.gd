@@ -7,6 +7,7 @@ var rng:=RandomNumberGenerator.new()
 var households:Dictionary={}
 var pending:Array=[]
 var homes:Dictionary={}
+var blocked_access:Dictionary={}
 var workplaces:Dictionary={}
 var serial:=0
 var person_serial:=0
@@ -100,10 +101,10 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:bool=false,air_pollution:float=0.0)->void:
 	var road:=int(p.road)
 	var route:Array[Vector2]=network.arrival_route(road,Vector2(p.x,p.z))
-	homes[id]={"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[2]}
+	homes[id]={"id":id,"kind":p.kind,"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[2] and not blocked_access.has(id)}
 
 func _add_job(id:String,p:Dictionary,cap:int,network)->void:
-	workplaces[id]={"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
+	workplaces[id]={"id":id,"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
 
 func _assign_jobs()->void:
 	var free:Dictionary={}
