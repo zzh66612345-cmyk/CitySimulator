@@ -1,6 +1,8 @@
 extends Node3D
 ## Initial city-building gameplay. Data is independent of rendering and persisted in the save.
 signal changed
+const ROAD_GEOMETRY=preload("res://scripts/road_geometry.gd")
+const GRID_SIZE:=20.0
 const START_FUNDS:=250000
 const ROAD_TYPES:={"road_small":{"width":12.0,"price":8},"road_wide":{"width":23.0,"price":15}}
 const BUILD_TYPES:={
@@ -29,11 +31,22 @@ var water_capacity:=0
 var population:=0
 var powered_pipes:Array[bool]=[]
 var supplied:Array[bool]=[]
+var road_mode:="straight"
+var draft_start:Variant=null
+var draft_end:Variant=null
+var draft_control:Variant=null
+var draft_path:Array[Vector2]=[]
+var draft_result:Dictionary={}
+var draft_visual:Node3D
+var junctions:Array=[]
+var pointer_bending:=false
+var pointer_active:=false
 
 func _ready()->void:
 	visual=Node3D.new();add_child(visual)
 	pipe_visual=Node3D.new();add_child(pipe_visual)
 	info_visual=Node3D.new();add_child(info_visual)
+	draft_visual=Node3D.new();add_child(draft_visual)
 
 func _vec(a:Array)->Vector2:
 	return Vector2(float(a[0]),float(a[1]))
@@ -49,12 +62,17 @@ func _dist(p:Vector2,a:Vector2,b:Vector2)->float:
 	return p.distance_to(Geometry2D.get_closest_point_to_segment(p,a,b))
 
 func _snap(p:Vector2,water:bool)->Vector2:
-	var result:=p.snapped(Vector2(2,2))
-	var best:=18.0 if water else 15.0
+	var result:=p.snapped(Vector2(GRID_SIZE,GRID_SIZE))
+	var best:=18.0 if water else 16.0
 	for segment in (pipes if water else roads):
-		var q:=Geometry2D.get_closest_point_to_segment(p,_vec(segment.a),_vec(segment.b))
-		if q.distance_to(p)<best:
-			result=q;best=q.distance_to(p)
+		var path:Array[Vector2]=ROAD_GEOMETRY.points(segment)
+		for j in range(path.size()-1):
+			var q:=Geometry2D.get_closest_point_to_segment(p,path[j],path[j+1])
+			if q.distance_to(p)<best:
+				result=q;best=q.distance_to(p)
+		for q in [path[0],path[-1]]:
+			if q.distance_to(p)<22:
+				result=q;best=0
 	if water:
 		for building in buildings:
 			if building.kind=="pump" and _point(building).distance_to(p)<best:
@@ -63,13 +81,14 @@ func _snap(p:Vector2,water:bool)->Vector2:
 
 func select_tool(id:String)->void:
 	tool=id
+	clear_draft(false)
 	anchor=null
 	_remove_marker()
 	show_water=id in ["pipe","pump"]
 	pipe_visual.visible=show_water
 	info_visual.visible=show_water
 	match id:
-		"road_small","road_wide":status="点击道路起点，再点击终点"
+		"road_small","road_wide":status="拖动规划道路，确认后建设"
 		"pipe":status="点击管线起点，再点击终点"
 		"pump":status="在河岸陆地点击放置取水站"
 		"house","shop","factory":status="点击道路旁的空地放置建筑"
@@ -88,7 +107,11 @@ func tap(p:Vector2)->void:
 				changed.emit()
 				return
 		return
-	if tool in ["road_small","road_wide","pipe"]:
+	if is_road_tool():
+		road_pointer_down(p)
+		road_pointer_up(p)
+		return
+	if tool=="pipe":
 		var q:=_snap(p,tool=="pipe")
 		if anchor==null:
 			if not _inside(q) or (tool!="pipe" and not _land(q)):
@@ -106,7 +129,7 @@ func tap(p:Vector2)->void:
 			status+=" · 可继续建设"
 			changed.emit()
 		return
-	place_building(p.snapped(Vector2(2,2)),tool)
+	place_building(p.snapped(Vector2(GRID_SIZE,GRID_SIZE)),tool)
 
 func _set_status(s:String)->void:
 	status=s;changed.emit()
@@ -128,41 +151,147 @@ func _mark(p:Vector2)->void:
 func _building_name(kind:String)->String:
 	return {"house":"住宅","shop":"商业","factory":"工业","pump":"取水站"}.get(kind,"建筑")
 
-func place_road(a:Vector2,b:Vector2,kind:String)->bool:
-	if not ROAD_TYPES.has(kind) or not _land(a) or not _land(b):
-		_set_status("道路两端必须位于陆地")
-		return false
-	var length:=a.distance_to(b)
+func is_road_tool()->bool:
+	return ROAD_TYPES.has(tool)
+
+func set_road_mode(mode:String)->void:
+	road_mode=mode
+	clear_draft(false)
+	_set_status("拖动规划曲线，松手后可调弯度" if mode=="curve" else "拖动规划道路，确认后建设")
+
+func clear_draft(notify:bool=true)->void:
+	draft_start=null;draft_end=null;draft_control=null;draft_path.clear();draft_result={}
+	pointer_active=false;pointer_bending=false
+	if is_instance_valid(draft_visual):
+		for child in draft_visual.get_children():
+			draft_visual.remove_child(child);child.queue_free()
+	if notify:_set_status("已取消规划")
+
+func road_pointer_down(p:Vector2)->void:
+	if not is_road_tool():return
+	pointer_active=true
+	pointer_bending=road_mode=="curve" and draft_end!=null
+	if draft_start==null:
+		draft_start=_snap(p,false)
+		draft_end=null;draft_control=null
+		_set_status("拖动选择终点")
+
+func road_pointer_move(p:Vector2)->void:
+	if not pointer_active or draft_start==null:return
+	if pointer_bending:
+		# The handle is on the actual curve: convert the midpoint to a Bezier control.
+		var target:Vector2=p*2.0-(Vector2(draft_start)+Vector2(draft_end))*0.5
+		if draft_control!=null and target.distance_to(draft_control)<1.0:return
+		draft_control=target
+	else:
+		var next:=_snap(p,false)
+		if draft_end!=null and next.distance_to(draft_end)<0.1:return
+		draft_end=next
+		if road_mode=="curve":
+			var delta:Vector2=draft_end-draft_start
+			draft_control=(Vector2(draft_start)+Vector2(draft_end))*0.5+Vector2(-delta.y,delta.x)*0.22
+	_update_draft()
+
+func road_pointer_up(p:Vector2)->void:
+	if not pointer_active:return
+	if draft_start!=null and (draft_end!=null or Vector2(draft_start).distance_to(p)>8.0):
+		road_pointer_move(p)
+	pointer_active=false
+	pointer_bending=false
+
+func road_pointer_abort()->void:
+	pointer_active=false
+	pointer_bending=false
+
+func _update_draft()->void:
+	if draft_start==null or draft_end==null:return
+	var a:Vector2=draft_start
+	var b:Vector2=draft_end
+	if a.distance_to(b)<1:
+		draft_path.clear();draft_result={"ok":false,"reason":"道路太短","length":0.0,"cost":0,"bridge":false}
+	else:
+		if road_mode=="curve" and draft_control!=null:
+			draft_path=ROAD_GEOMETRY.quadratic(a,draft_control,b)
+		else:
+			draft_path.assign([a,b])
+		draft_result=_validate_road(draft_path,tool)
+	for child in draft_visual.get_children():
+		draft_visual.remove_child(child);child.queue_free()
+	if draft_path.size()>1:
+		var color:=Color("#55d8a0") if draft_result.ok else Color("#ef7967")
+		_path_band(draft_visual,ROAD_GEOMETRY.densify(draft_path),float(ROAD_TYPES[tool].width),color,0,0.85,bool(draft_result.bridge),false,true)
+		_draft_dot(a,Color("#f2f8df"))
+		_draft_dot(b,color)
+		if road_mode=="curve":
+			_draft_dot(draft_path[draft_path.size()/2],Color("#f2d181"))
+	status="%d 米  ·  预计 %d  ·  %s"%[roundi(float(draft_result.length)),int(draft_result.cost),"确认或取消" if draft_result.ok else draft_result.reason]
+	changed.emit()
+
+func _draft_dot(p:Vector2,color:Color)->void:
+	var mesh:=CylinderMesh.new();mesh.top_radius=4;mesh.bottom_radius=4;mesh.height=0.5;mesh.radial_segments=20
+	var node:=MeshInstance3D.new();node.mesh=mesh
+	node.position=Vector3(p.x,maxf(terrain.height_at(p.x,p.y),terrain.WATER_LEVEL)+3.2,p.y)
+	node.material_override=_mat(color,true);draft_visual.add_child(node)
+
+func confirm_draft()->bool:
+	if draft_path.size()<2:return false
+	var path:=draft_path.duplicate()
+	if not place_road_path(path,tool):return false
+	clear_draft(false)
+	changed.emit()
+	return true
+
+func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
+	var length:float=ROAD_GEOMETRY.length(path)
+	var result:={"ok":false,"reason":"","length":length,"cost":0,"bridge":false}
+	if not ROAD_TYPES.has(kind) or path.size()<2 or not _land(path[0]) or not _land(path[-1]):
+		result.reason="道路两端必须位于陆地";return result
 	if length<14 or length>1800:
-		_set_status("道路长度须在 14 至 1800 米之间")
-		return false
+		result.reason="道路长度须在14至1800米之间";return result
 	var width:float=ROAD_TYPES[kind].width
+	for i in range(1,path.size()-1):
+		var a:Vector2=path[i]-path[i-1]
+		var b:Vector2=path[i+1]-path[i]
+		var angle:=absf(a.angle_to(b))
+		if angle>0.03 and minf(a.length(),b.length())/angle<width*0.65:
+			result.reason="曲线过急，请减小弯度";return result
 	for building in buildings:
-		if _dist(_point(building),a,b)<float(building.radius)+width*0.5+2:
-			_set_status("道路与现有建筑重叠");return false
+		if ROAD_GEOMETRY.distance(_point(building),path)<float(building.radius)+width*0.5+2:
+			result.reason="道路与现有建筑重叠";return result
 	for road in roads:
-		if (_vec(road.a).distance_to(a)<3 and _vec(road.b).distance_to(b)<3) or (_vec(road.a).distance_to(b)<3 and _vec(road.b).distance_to(a)<3):
-			_set_status("此处已有道路");return false
-	var bridge:=false
-	var samples:=maxi(2,ceili(length/12))
-	var last_y:float=terrain.height_at(a.x,a.y)
-	for j in range(1,samples+1):
-		var p:=a.lerp(b,float(j)/samples)
+		var existing:=ROAD_GEOMETRY.points(road)
+		var same_end:bool=(existing[0].distance_to(path[0])<3 and existing[-1].distance_to(path[-1])<3) or (existing[-1].distance_to(path[0])<3 and existing[0].distance_to(path[-1])<3)
+		var sample:Vector2=path[0].lerp(path[-1],0.5) if path.size()==2 else path[path.size()/2]
+		if same_end and ROAD_GEOMETRY.distance(sample,existing)<5:
+			result.reason="此处已有道路";return result
+	var samples:=ROAD_GEOMETRY.densify(path,10)
+	var last_y:float=terrain.height_at(samples[0].x,samples[0].y)
+	for j in range(1,samples.size()):
+		var p:=samples[j]
+		if not _inside(p):result.reason="道路超出地图";return result
 		var h:float=terrain.height_at(p.x,p.y)
-		if h<terrain.WATER_LEVEL+0.5:
-			bridge=true
-		if absf(h-last_y)>length/float(samples)*0.38 and h>terrain.WATER_LEVEL+6 and last_y>terrain.WATER_LEVEL+6:
-			_set_status("地形过陡，请调整道路路线")
-			return false
+		if h<terrain.WATER_LEVEL+0.5:result.bridge=true
+		if absf(h-last_y)>samples[j].distance_to(samples[j-1])*0.38 and h>terrain.WATER_LEVEL+6 and last_y>terrain.WATER_LEVEL+6:
+			result.reason="地形过陡，请调整道路路线";return result
 		last_y=h
-	var cost:=ceili(length*float(ROAD_TYPES[kind].price))+(500 if bridge else 0)
-	if funds<cost:
-		_set_status("资金不足");return false
-	roads.append({"a":_ary(a),"b":_ary(b),"width":width,"kind":kind,"bridge":bridge,"cost":cost})
-	funds-=cost
-	history.append("road")
+	result.cost=ceili(length*float(ROAD_TYPES[kind].price))+(500 if result.bridge else 0)
+	if funds<int(result.cost):result.reason="资金不足";return result
+	result.ok=true
+	return result
+
+func place_road(a:Vector2,b:Vector2,kind:String)->bool:
+	return place_road_path([a,b],kind)
+
+func place_road_path(path:Array[Vector2],kind:String)->bool:
+	var result:=_validate_road(path,kind)
+	if not result.ok:
+		_set_status(result.reason);return false
+	var encoded:Array=[]
+	for p in path:encoded.append(_ary(p))
+	roads.append({"a":_ary(path[0]),"b":_ary(path[-1]),"path":encoded,"width":ROAD_TYPES[kind].width,"kind":kind,"bridge":result.bridge,"cost":result.cost})
+	funds-=int(result.cost);history.append("road")
 	_rebuild()
-	_set_status("已建设 %d 米%s  −%d"%[roundi(length),"桥梁" if bridge else "道路",cost])
+	_set_status("已建设 %d 米%s  −%d"%[roundi(float(result.length)),"桥梁" if result.bridge else "道路",int(result.cost)])
 	return true
 
 func place_pipe(a:Vector2,b:Vector2)->bool:
@@ -194,7 +323,7 @@ func place_building(p:Vector2,kind:String)->bool:
 			_set_status("与现有建筑重叠");return false
 	var near_road:=false
 	for road in roads:
-		var distance:=_dist(p,_vec(road.a),_vec(road.b))
+		var distance:=ROAD_GEOMETRY.distance(p,ROAD_GEOMETRY.points(road))
 		if distance<radius+float(road.width)*0.5+2:
 			_set_status("建筑不能覆盖道路");return false
 		if distance<radius+float(road.width)*0.5+55:
@@ -215,6 +344,8 @@ func place_building(p:Vector2,kind:String)->bool:
 	return true
 
 func undo()->void:
+	if draft_start!=null:
+		clear_draft();return
 	if history.is_empty():
 		_set_status("没有可撤销的建设");return
 	var kind:String=history.pop_back()
@@ -318,20 +449,116 @@ func _ribbon(parent:Node3D,a:Vector2,b:Vector2,width:float,color:Color,offset:fl
 	var mat:=_mat(color,water);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
 	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
 
+func _junction_add(p:Vector2,width:float,bridge:bool)->void:
+	for j in junctions:
+		if p.distance_to(j.p)<3.0:
+			j.width=maxf(j.width,width)
+			j.bridge=bool(j.bridge) or bridge
+			return
+	junctions.append({"p":p,"width":width,"bridge":bridge})
+
+func _find_junctions()->void:
+	junctions.clear()
+	var paths:Array=[]
+	for road in roads:paths.append(ROAD_GEOMETRY.points(road))
+	for i in range(roads.size()):
+		for j in range(i+1,roads.size()):
+			var a:Array[Vector2]=paths[i];var b:Array[Vector2]=paths[j]
+			var width:float=maxf(roads[i].width,roads[j].width)
+			var bridge:bool=roads[i].bridge or roads[j].bridge
+			for p in [a[0],a[-1]]:
+				if ROAD_GEOMETRY.distance(p,b)<1.5:_junction_add(p,width,bridge)
+			for p in [b[0],b[-1]]:
+				if ROAD_GEOMETRY.distance(p,a)<1.5:_junction_add(p,width,bridge)
+			for k in range(a.size()-1):
+				for m in range(b.size()-1):
+					var hit=Geometry2D.segment_intersects_segment(a[k],a[k+1],b[m],b[m+1])
+					if hit is Vector2:_junction_add(hit,width,bridge)
+
+func _near_junction(p:Vector2)->bool:
+	for j in junctions:
+		if p.distance_to(j.p)<float(j.width)*0.70+2:return true
+	return false
+
+func _path_normal(path:Array[Vector2],i:int)->Vector2:
+	var a:Vector2=(path[i]-path[i-1]).normalized() if i>0 else (path[1]-path[0]).normalized()
+	var b:Vector2=(path[i+1]-path[i]).normalized() if i<path.size()-1 else a
+	var ra:=Vector2(-a.y,a.x);var rb:=Vector2(-b.y,b.x)
+	var normal:Vector2=(ra+rb).normalized()
+	if normal.length_squared()<0.01:return rb
+	return normal/clampf(normal.dot(rb),0.45,1.0)
+
+func _mesh_surface(parent:Node3D,verts:PackedVector3Array,indices:PackedInt32Array,color:Color,unshaded:bool)->void:
+	if indices.is_empty():return
+	var ns:=PackedVector3Array();ns.resize(verts.size());ns.fill(Vector3.UP)
+	var arr:=[];arr.resize(Mesh.ARRAY_MAX);arr[Mesh.ARRAY_VERTEX]=verts;arr[Mesh.ARRAY_NORMAL]=ns;arr[Mesh.ARRAY_INDEX]=indices
+	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr)
+	var node:=MeshInstance3D.new();node.mesh=mesh
+	var mat:=_mat(color,unshaded);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
+
+func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset:float,elevation:float,bridge:bool,marking:bool=false,unshaded:bool=false,dashed:bool=false)->void:
+	if path.size()<2:return
+	var verts:=PackedVector3Array();var indices:=PackedInt32Array()
+	var travel:=0.0
+	for i in range(path.size()-1):
+		var segment_length:=path[i].distance_to(path[i+1])
+		var start_distance:=travel
+		travel+=segment_length
+		if marking and _near_junction((path[i]+path[i+1])*0.5):continue
+		# Exact-length lane dashes, regardless of tessellation or curve length.
+		var intervals:Array=[]
+		if dashed:
+			var pos:=start_distance
+			while pos<travel-0.001:
+				var period:=fposmod(pos,12.0)
+				var finish:=minf(travel,pos+(7.0-period if period<7.0 else 12.0-period))
+				if finish<=pos+0.0001:finish=minf(travel,pos+0.001)
+				if period<7.0:intervals.append(Vector2((pos-start_distance)/segment_length,(finish-start_distance)/segment_length))
+				pos=finish
+		else:intervals.append(Vector2(0,1))
+		var n0:=_path_normal(path,i);var n1:=_path_normal(path,i+1)
+		for interval in intervals:
+			var base:=verts.size()
+			for t in [interval.x,interval.y]:
+				var center:=path[i].lerp(path[i+1],t)
+				var normal:=n0.lerp(n1,t)
+				for side in [-1.0,1.0]:
+					var p:Vector2=center+normal*(offset+width*float(side)*0.5)
+					verts.append(Vector3(p.x,_road_y(p,bridge)+elevation,p.y))
+			indices.append_array(PackedInt32Array([base,base+2,base+1,base+1,base+2,base+3]))
+	_mesh_surface(parent,verts,indices,color,unshaded)
+
+func _junction_disc(p:Vector2,radius:float,color:Color,elevation:float,bridge:bool)->void:
+	var verts:=PackedVector3Array([Vector3(p.x,_road_y(p,bridge)+elevation,p.y)])
+	var indices:=PackedInt32Array()
+	for i in range(33):
+		var angle:=TAU*float(i)/32
+		var q:=p+Vector2(cos(angle),sin(angle))*radius
+		verts.append(Vector3(q.x,_road_y(q,bridge)+elevation,q.y))
+		if i>0:indices.append_array(PackedInt32Array([0,i,i+1]))
+	_mesh_surface(visual,verts,indices,color,false)
+
 func _road_draw(d:Dictionary)->void:
-	var a:=_vec(d.a);var b:=_vec(d.b);var width:float=d.width;var bridge:bool=d.bridge
-	_ribbon(visual,a,b,width,Color("#b7b4a8"),0,0,bridge)
-	_ribbon(visual,a,b,width-2.6,Color("#50565b"),0,0.08,bridge)
-	_ribbon(visual,a,b,0.22,Color("#e7ddac"),0,0.16,bridge,false,true)
+	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d))
+	var width:float=d.width;var bridge:bool=d.bridge
+	_path_band(visual,path,width,Color("#a6a8a0"),0,0,bridge)
+	_path_band(visual,path,width-2.1,Color("#3a4248"),0,0.13,bridge)
+	var lane_edge:=width*0.5-1.65
+	for side in [-1.0,1.0]:
+		_path_band(visual,path,0.35,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
 	if width>17:
 		for side in [-1.0,1.0]:
-			_ribbon(visual,a,b,0.16,Color("#d6d9d5"),side*5.0,0.16,bridge,false,true)
+			_path_band(visual,path,0.35,Color("#eff0ed"),side*4.85,0.29,bridge,true,true,true)
+			_path_band(visual,path,0.30,Color("#ffe18b"),side*0.40,0.29,bridge,true,true)
+	else:
+		_path_band(visual,path,0.42,Color("#ffe29a"),0,0.29,bridge,true,true,true)
 	if bridge:
-		var steps:=maxi(1,ceili(a.distance_to(b)/45))
-		for j in range(steps+1):
-			var p:=a.lerp(b,float(j)/steps)
-			if terrain.height_at(p.x,p.y)<terrain.WATER_LEVEL:
+		var last:=path[0]
+		for p in path:
+			if p.distance_to(last)>42 and terrain.height_at(p.x,p.y)<terrain.WATER_LEVEL:
 				_box(visual,Vector3(p.x,terrain.WATER_LEVEL+2,p.y),Vector3(3,12,3),Color("#aaa99a"))
+				last=p
 
 func _building_draw(d:Dictionary,index:int)->void:
 	var p:=_point(d);var y:float=terrain.height_at(p.x,p.y);var kind:String=d.kind
@@ -373,7 +600,11 @@ func _rebuild()->void:
 		for node in parent.get_children():
 			parent.remove_child(node);node.queue_free()
 	_calculate_water()
+	_find_junctions()
 	for road in roads:_road_draw(road)
+	for j in junctions:
+		_junction_disc(j.p,float(j.width)*0.57,Color("#a6a8a0"),0.04,j.bridge)
+		_junction_disc(j.p,float(j.width)*0.57-1.05,Color("#3a4248"),0.20,j.bridge)
 	for j in range(pipes.size()):
 		var d:Dictionary=pipes[j]
 		_ribbon(pipe_visual,_vec(d.a),_vec(d.b),4.2,Color("#4adac9") if powered_pipes[j] else Color("#8daab3"),0,1.9,false,true)

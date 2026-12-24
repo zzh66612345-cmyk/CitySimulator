@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.2'
-      GAME_VERSION_CODE: '3'
+      GAME_VERSION: '0.3'
+      GAME_VERSION_CODE: '4'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -62,18 +62,32 @@ jobs:
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
+      - name: Verify V0.2 to V0.3 upgrade and old save
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/city-v02" e7be50d0e31b37302c6fd03c3ae82d9282d5e8ef
+          godot --headless --path "$RUNNER_TEMP/city-v02" --editor --import --quit 2>&1 | tee build/v02-import.log
+          mkdir -p "$RUNNER_TEMP/v02-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v02" --script tools/make_update_pack.gd -- 3 0.2 "$RUNNER_TEMP/v02-pack"
+          data="$(mktemp -d)"
+          XDG_DATA_HOME="$data" timeout 120 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v02-pack/city-update-v3.json" "$RUNNER_TEMP/v02-pack/city-update-v3.pck" 2>&1 | tee build/install-v02.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.2' build/install-v02.log
+          cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
+          XDG_DATA_HOME="$data" timeout 120 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v4.json" "$PWD/build/city-update-v4.pck" 2>&1 | tee build/chain.log
+          grep -q CITY_CHAIN_TEST_OK build/chain.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/v02-import.log build/install-v02.log build/chain.log
       - name: Render preview
-        continue-on-error: true
         run: |
           set -euo pipefail
           XDG_DATA_HOME="$(mktemp -d)" timeout 180 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
+          ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/render-preview.log
           cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.2-Update
+          name: CitySimulator-V0.3-Update
           path: |
-            build/city-update-v3.json
-            build/city-update-v3.pck
+            build/city-update-v4.json
+            build/city-update-v4.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -93,10 +107,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.2-Update
+          name: CitySimulator-V0.3-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.2-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.2)" --notes "河谷、河岸、树木细节改进；可建设道路、桥梁、供水管线和建筑。V0.1.1 游戏内更新，不需要重新安装 APK。" release/*
+          gh release create "v0.3-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.3)" --notes "连续路面、转弯与交叉口、清晰标线、曲线建设、20米全地图网格、拖动预览及确认取消。兼容 V0.1.1 和 V0.2 存档，游戏内更新。" release/*

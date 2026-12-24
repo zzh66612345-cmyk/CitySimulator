@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.2"
+const VERSION := "0.3"
 
 var world: Node3D
 var interface: CanvasLayer
@@ -18,6 +18,12 @@ var terrain: Node3D
 var construction: Node3D
 var tool_row: HBoxContainer
 var tool_status: Label
+var confirm_road:Button
+var cancel_road:Button
+var grid_button:Button
+var grid_visible:=true
+var straight_button:Button
+var curve_button:Button
 var city_status: Label
 var category_buttons: Dictionary = {}
 var selected_category := "browse"
@@ -241,6 +247,8 @@ func _new_dialog(width: float,height: float) -> VBoxContainer:
 	if is_instance_valid(camera):
 		camera.active=false
 		camera.touches.clear()
+		camera.drag_button=0
+		if is_instance_valid(construction):construction.road_pointer_abort()
 	_shade(current_dialog,Color(0.01,0.04,0.07,0.67))
 	var p := _centered_panel(width,height)
 	current_dialog.add_child(p)
@@ -290,6 +298,7 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 	world.add_child(construction)
 	construction.restore(city_data)
 	camera.map_tapped.connect(_on_map_tap)
+	camera.road_pointer.connect(_on_road_pointer)
 	if not snapshot.is_empty():
 		camera.restore(snapshot)
 	var top := HBoxContainer.new()
@@ -317,6 +326,8 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={}) -> void:
 
 func _build_toolbar() -> void:
 	selected_category="browse"
+	grid_visible=true
+	terrain.set_grid_visible(grid_visible)
 	var panel:=_panel(Color(0.025,0.065,0.085,0.96))
 	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	panel.offset_left=18
@@ -353,7 +364,18 @@ func _build_toolbar() -> void:
 		b.toggle_mode=true
 		categories.add_child(b)
 		category_buttons[id]=b
-	var undo:=_button("撤销",func(): construction.undo())
+	grid_button=_button("网格",func():
+		grid_visible=not grid_visible
+		terrain.set_grid_visible(grid_visible)
+		grid_button.set_pressed_no_signal(grid_visible))
+	grid_button.toggle_mode=true
+	grid_button.set_pressed_no_signal(grid_visible)
+	grid_button.custom_minimum_size.x=84
+	categories.add_child(grid_button)
+	var undo:=_button("撤销",func():
+		var before:int=construction.history.size()
+		construction.undo()
+		if construction.history.size()!=before:save_game())
 	undo.custom_minimum_size.x=108
 	categories.add_child(undo)
 	col.add_child(categories)
@@ -379,13 +401,35 @@ func _select_category(id:String)->void:
 		b.toggle_mode=true
 		b.set_meta("tool_id",tool_id)
 		tool_row.add_child(b)
+	if id=="road":
+		straight_button=_button("直线",func(): construction.set_road_mode("straight"))
+		curve_button=_button("曲线",func(): construction.set_road_mode("curve"))
+		for b in [straight_button,curve_button]:
+			b.custom_minimum_size=Vector2(85,42);b.toggle_mode=true
+			tool_row.add_child(b)
+		cancel_road=_button("× 取消",func(): construction.clear_draft())
+		confirm_road=_button("✓ 建设",func():
+			if construction.confirm_draft():save_game())
+		for b in [cancel_road,confirm_road]:
+			b.custom_minimum_size=Vector2(110,42)
+			b.add_theme_font_size_override("font_size",19)
+			var action_style:=style_action(b==confirm_road)
+			b.add_theme_stylebox_override("normal",action_style)
+			tool_row.add_child(b)
 	construction.select_tool(str(choices[0][0]))
 	_highlight_tool()
 	_refresh_construction()
 
+func style_action(confirm:bool)->StyleBoxFlat:
+	var s:=StyleBoxFlat.new()
+	s.bg_color=Color("#257b58") if confirm else Color("#8f4845")
+	s.set_corner_radius_all(7)
+	s.content_margin_left=12;s.content_margin_right=12
+	return s
+
 func _highlight_tool()->void:
 	for b in tool_row.get_children():
-		if b is Button:
+		if b is Button and b.has_meta("tool_id"):
 			b.set_pressed_no_signal(str(b.get_meta("tool_id",""))==construction.tool)
 
 func _refresh_construction()->void:
@@ -393,8 +437,27 @@ func _refresh_construction()->void:
 		return
 	city_status.text="资金 %d  ·  住宅容量 %d  ·  供水 %d/%d"%[construction.funds,construction.population,construction.water_used,construction.water_capacity]
 	tool_status.text=construction.status
+	camera.road_edit=construction.is_road_tool()
+	if selected_category=="road" and is_instance_valid(confirm_road):
+		confirm_road.disabled=not bool(construction.draft_result.get("ok",false))
+		cancel_road.disabled=construction.draft_start==null
+		straight_button.set_pressed_no_signal(construction.road_mode=="straight")
+		curve_button.set_pressed_no_signal(construction.road_mode=="curve")
 	if is_instance_valid(tool_row):
 		_highlight_tool()
+
+func _on_road_pointer(phase:String,screen:Vector2)->void:
+	if not is_instance_valid(construction) or is_instance_valid(current_dialog):return
+	if phase=="abort":
+		construction.road_pointer_abort();return
+	var p=camera.map_point(screen)
+	if not p is Vector2:
+		if phase=="up":construction.road_pointer_abort()
+		return
+	match phase:
+		"down":construction.road_pointer_down(p)
+		"move":construction.road_pointer_move(p)
+		"up":construction.road_pointer_up(p)
 
 func _on_map_tap(screen:Vector2)->void:
 	if not is_instance_valid(construction) or is_instance_valid(current_dialog):
@@ -409,7 +472,7 @@ func _on_map_tap(screen:Vector2)->void:
 func save_game() -> bool:
 	if not is_instance_valid(camera):
 		return false
-	var ok := _write_json(SAVE_PATH,{"schema":2,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
+	var ok := _write_json(SAVE_PATH,{"schema":3,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
 	if ok:
 		_log("游戏已保存")
 	return ok
@@ -606,11 +669,43 @@ func _self_test() -> void:
 	assert(construction.watered==1)
 	camera.pan(Vector2(35,-22))
 	var expected: Dictionary=camera.snapshot()
+	construction.roads[0].erase("path") # V0.2 legacy saves contained endpoints only.
 	assert(save_game())
 	show_menu()
 	load_game()
 	assert(absf(float(camera.snapshot().x)-float(expected.x))<0.01)
 	assert(construction.roads.size()==1 and construction.buildings.size()==2 and construction.watered==1)
+	# Legacy straight road + confirmed curved route, junction, cancellation, no pre-confirm debit.
+	_select_category("road")
+	var initial_funds:int=construction.funds
+	construction.road_pointer_down(Vector2(1000,-100))
+	construction.road_pointer_move(Vector2(1000,100))
+	construction.road_pointer_up(Vector2(1000,100))
+	assert(construction.roads.size()==1 and construction.funds==initial_funds and construction.draft_result.ok)
+	construction.clear_draft()
+	assert(construction.funds==initial_funds and construction.roads.size()==1)
+	construction.set_road_mode("curve")
+	construction.road_pointer_down(Vector2(1000,-100))
+	construction.road_pointer_move(Vector2(1200,100))
+	construction.road_pointer_up(Vector2(1200,100))
+	assert(construction.draft_result.ok and construction.draft_path.size()>8)
+	var old_control:Vector2=construction.draft_control
+	construction.road_pointer_down(Vector2(1080,40))
+	construction.road_pointer_move(Vector2(1110,20))
+	construction.road_pointer_up(Vector2(1110,20))
+	assert(construction.draft_control.distance_to(old_control)>1 and construction.draft_result.ok)
+	assert(construction.confirm_draft())
+	assert(construction.roads.size()==2 and construction.junctions.size()>0 and construction.funds<initial_funds)
+	assert(save_game())
+	show_menu()
+	load_game()
+	assert(construction.roads.size()==2 and construction.roads[1].path.size()>8)
+	construction.undo()
+	assert(construction.roads.size()==1 and construction.funds==initial_funds)
+	# Crossing a legacy segment, and invalid duplicate.
+	assert(construction.place_road(Vector2(900,-240),Vector2(900,40),"road_small"))
+	assert(construction.junctions.size()>0)
+	assert(not construction.place_road(Vector2(900,-240),Vector2(900,40),"road_small"))
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -634,13 +729,18 @@ func _preview() -> void:
 	get_viewport().get_texture().get_image().save_png("/tmp/city-trees.png")
 	construction.place_road(Vector2(650,-100),Vector2(1000,-100),"road_small")
 	construction.place_road(Vector2(1000,-100),Vector2(1000,130),"road_wide")
+	construction.place_road_path(construction.ROAD_GEOMETRY.quadratic(Vector2(650,-100),Vector2(470,-100),Vector2(510,100)),"road_small")
+	construction.place_road(Vector2(900,-260),Vector2(900,100),"road_small")
 	construction.place_building(Vector2(800,-65),"house")
 	construction.place_building(Vector2(888,-64),"shop")
 	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
 	construction.place_building(pump,"pump")
 	construction.place_pipe(pump,Vector2(800,-65))
-	camera.focus=Vector3(825,0,-30);camera.distance=300;camera.update_pose()
-	_select_category("building")
+	camera.focus=Vector3(755,0,-55);camera.distance=680;camera.update_pose()
+	_select_category("road")
+	construction.road_pointer_down(Vector2(1000,130))
+	construction.road_pointer_move(Vector2(700,130))
+	construction.road_pointer_up(Vector2(700,130))
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-build.png")
 	get_tree().quit()

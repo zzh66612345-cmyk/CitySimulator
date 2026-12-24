@@ -1,5 +1,8 @@
 extends Camera3D
 signal map_tapped(position: Vector2)
+signal road_pointer(phase:String,position:Vector2)
+var road_edit:=false
+var multi_gesture:=false
 var touch_start := Vector2.ZERO
 var tap_allowed := false
 var mouse_start := Vector2.ZERO
@@ -38,6 +41,18 @@ func pan(delta: Vector2) -> void:
 	focus += (-right*delta.x-forward*delta.y)*scale
 	update_pose()
 
+# Continue captured drags/releases even when the finger crosses the toolbar.
+func _input(event:InputEvent)->void:
+	if not active:return
+	var captured:=false
+	if event is InputEventScreenDrag or (event is InputEventScreenTouch and not event.pressed):
+		captured=touches.has(event.index)
+	elif not OS.has_feature("mobile") and drag_button!=0:
+		captured=event is InputEventMouseMotion or (event is InputEventMouseButton and not event.pressed and event.button_index==drag_button)
+	if captured:
+		_unhandled_input(event)
+		get_viewport().set_input_as_handled()
+
 func _unhandled_input(event: InputEvent) -> void:
 	if not active:
 		return
@@ -46,13 +61,20 @@ func _unhandled_input(event: InputEvent) -> void:
 			if touches.is_empty():
 				touch_start=event.position
 				tap_allowed=true
+				multi_gesture=false
+				if road_edit:road_pointer.emit("down",event.position)
 			else:
 				tap_allowed=false
+				multi_gesture=true
+				if road_edit:road_pointer.emit("abort",event.position)
 			touches[event.index] = event.position
 		else:
 			var tap:=tap_allowed and touches.size()==1 and touches.has(event.index) and touch_start.distance_to(event.position)<12
+			var route_end:=road_edit and not multi_gesture and touches.has(event.index) and touches.size()==1
 			touches.erase(event.index)
-			if tap:
+			if route_end:
+				road_pointer.emit("up",event.position)
+			elif tap and not multi_gesture and not road_edit:
 				map_tapped.emit(event.position)
 			tap_allowed=false
 		return
@@ -64,7 +86,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		var old: Vector2 = touches[event.index]
 		touches[event.index] = event.position
 		if touches.size()==1:
-			pan(event.position-old)
+			if road_edit and not multi_gesture:
+				road_pointer.emit("move",event.position)
+			else:
+				pan(event.position-old)
 		elif touches.size()==2:
 			var keys := touches.keys()
 			var other: Vector2 = touches[keys[1] if keys[0]==event.index else keys[0]]
@@ -90,6 +115,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				if event.pressed:
 					mouse_start=event.position
 					mouse_tap=true
+					if road_edit:road_pointer.emit("down",event.position)
+				elif road_edit:
+					road_pointer.emit("up",event.position)
 				elif mouse_tap and mouse_start.distance_to(event.position)<8:
 					map_tapped.emit(event.position)
 			drag_button = event.button_index if event.pressed else 0
@@ -98,7 +126,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		if drag_button == MOUSE_BUTTON_LEFT:
 			if mouse_start.distance_to(event.position)>8:
 				mouse_tap=false
-			pan(event.relative)
+			if road_edit:road_pointer.emit("move",event.position)
+			else:pan(event.relative)
 		elif drag_button == MOUSE_BUTTON_RIGHT:
 			yaw -= event.relative.x*0.006
 			pitch += event.relative.y*0.004

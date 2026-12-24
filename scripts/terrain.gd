@@ -9,7 +9,7 @@ const WATER_LEVEL := 9.5
 
 var noise := FastNoiseLite.new()
 var detail := FastNoiseLite.new()
-var terrain_material := StandardMaterial3D.new()
+var terrain_material := ShaderMaterial.new()
 var tree_count: int = 0
 var terrain_tiles: int = 0
 var tree_groups: Array[Dictionary] = []
@@ -23,8 +23,7 @@ func _ready() -> void:
 	detail.seed = 501
 	detail.frequency = 0.007
 	detail.fractal_octaves = 3
-	terrain_material.vertex_color_use_as_albedo = true
-	terrain_material.roughness = 0.95
+	terrain_material.shader = preload("res://scripts/planning_grid.gdshader")
 	_build_terrain()
 	_build_river()
 	_build_vegetation()
@@ -221,19 +220,29 @@ func update_tree_lod(focus:Vector3,distance:float) -> void:
 			group.far.visible=not close
 			group.near.visible=close
 
+func set_grid_visible(visible:bool)->void:
+	terrain_material.set_shader_parameter("show_grid",visible)
+
 func clear_construction(roads:Array,buildings:Array) -> void:
 	if roads.is_empty() and buildings.is_empty() and not had_clearance:
 		return
 	had_clearance=not roads.is_empty() or not buildings.is_empty()
+	# Precompute path bounds; curved roads clear trees along the actual route.
+	var corridors:Array=[]
+	for road in roads:
+		var points:Array=road.get("path",[road.a,road.b])
+		for k in range(points.size()-1):
+			var a:=Vector2(float(points[k][0]),float(points[k][1]))
+			var b:=Vector2(float(points[k+1][0]),float(points[k+1][1]))
+			var r:float=float(road.width)*0.5+5
+			corridors.append({"a":a,"b":b,"r":r,"bounds":Rect2(a,Vector2.ZERO).expand(b).grow(r)})
 	for group in tree_groups:
 		for j in range(group.transforms.size()):
 			var tr:Transform3D=group.transforms[j]
 			var p:=Vector2(tr.origin.x,tr.origin.z)
 			var cleared:=false
-			for road in roads:
-				var a:=Vector2(float(road.a[0]),float(road.a[1]))
-				var b:=Vector2(float(road.b[0]),float(road.b[1]))
-				if p.distance_to(Geometry2D.get_closest_point_to_segment(p,a,b))<float(road.width)*0.5+5:
+			for corridor in corridors:
+				if corridor.bounds.has_point(p) and p.distance_to(Geometry2D.get_closest_point_to_segment(p,corridor.a,corridor.b))<corridor.r:
 					cleared=true
 					break
 			if not cleared:

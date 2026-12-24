@@ -24,7 +24,7 @@ func _initialize() -> void:
 	if pack.pck_start(pack_path)!=OK:
 		quit(2)
 		return
-	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd"]
+	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader"]
 	for name in files:
 		var content := FileAccess.get_file_as_string("res://scripts/"+name)
 		if content.is_empty():
