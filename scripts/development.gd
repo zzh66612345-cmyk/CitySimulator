@@ -108,11 +108,20 @@ func advance(seconds:float,allowed:Dictionary={})->bool:
 			if next!=old:render_changed=true
 			if next==4:completed=true;active-=1
 	waiting.sort_custom(func(a,b):return int(plots[a].order)<int(plots[b].order))
+	# Demand determines priority, never permission. Reserve a crew for the oldest
+	# waiting lot, then prioritize demand. Even a city with zero demand progresses.
 	var admissions:Dictionary={}
+	if active<MAX_ACTIVE and not waiting.is_empty():
+		var oldest=waiting.pop_front()
+		plots[oldest].started=true
+		active+=1;render_changed=true
+		waiting.sort_custom(func(a,b):
+			var pa:bool=allowed.get(plots[a].kind,true);var pb:bool=allowed.get(plots[b].kind,true)
+			return pa if pa!=pb else int(plots[a].order)<int(plots[b].order))
 	for id in waiting:
 		if active>=MAX_ACTIVE:break
 		var kind:String=plots[id].kind
-		if not allowed.is_empty() and (not allowed.get(kind,false) or int(admissions.get(kind,0))>=2):continue
+		if int(admissions.get(kind,0))>=2:continue
 		admissions[kind]=int(admissions.get(kind,0))+1
 		plots[id].started=true
 		active+=1;render_changed=true

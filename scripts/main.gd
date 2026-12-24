@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.10"
+const VERSION := "0.11"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -388,6 +388,9 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	view_button.add_theme_constant_override("icon_max_width",30)
 	view_button.add_theme_font_size_override("font_size",17)
 	top.add_child(view_button)
+	camera.view_changed.connect(func():view_button.text=_view_text())
+	var gesture_button:=_button("手势",show_gestures)
+	gesture_button.custom_minimum_size.x=66;top.add_child(gesture_button)
 	_build_toolbar()
 	_build_measure()
 	construction.changed.connect(_refresh_construction)
@@ -500,7 +503,8 @@ func _process(_delta:float)->void:
 
 func _select_category(id:String)->void:
 	selected_category=id
-	if is_instance_valid(camera):camera.set_navigation(id=="building")
+	if is_instance_valid(camera):
+		camera.browse_mode=id=="browse";camera.cancel_gesture();camera.set_navigation(id=="building")
 	move_button=null
 	tool_row.visible=id!="browse"
 	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation"] else (-150 if id!="browse" else -88)
@@ -589,7 +593,7 @@ func _refresh_construction()->void:
 	if not is_instance_valid(construction) or not is_instance_valid(city_status) or not is_instance_valid(tool_status):
 		return
 	var residents=construction.demography
-	city_status.text="资金 %d · 人口 %d/%d\n就业 %d/%d · 迁入途中 %d 户\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d · 待建 %d · 完工 %d"%[construction.funds,residents.total,construction.population,residents.employed,residents.working,residents.pending.size(),construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
+	city_status.text="资金 %d · 人口 %d/%d\n就业 %d/%d · 迁入 %d 户\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d · 待建 %d · 完工 %d"%[construction.funds,residents.total,construction.population,residents.employed,residents.working,residents.pending.size(),construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
 	if is_instance_valid(date_status):date_status.text="第 %d 天  %02d:%02d"%[residents.day,int(residents.hour),int(fposmod(residents.hour,1.0)*60)]
 	if is_instance_valid(speed_button):speed_button.text="暂停" if construction.time_speed==0 else "%d×"%construction.time_speed
 	for i in range(demand_bars.size()):demand_bars[i].value=residents.demand[i]
@@ -669,22 +673,29 @@ func load_game() -> void:
 
 func show_population()->void:
 	var d=construction.demography
-	var col:=_new_dialog(540,550)
-	col.add_child(_label("人口与城市需求",29))
-	col.add_child(_label("人口 %d / %d     家庭 %d 户"%[d.total,construction.population,d.households.size()],22))
-	col.add_child(_label("儿童 %d   青少年 %d   成年 %d   老年 %d"%[d.ages.x,d.ages.y,d.ages.z,d.ages.w],17))
-	col.add_child(_label("就业 %d / %d   岗位 %d   幸福度 %d%%"%[d.employed,d.working,d.jobs,d.satisfaction],17))
-	col.add_child(_label("迁入 %d   迁出 %d   出生 %d   死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],17))
-	col.add_child(_label("本轮通勤抽样：驾车 %d  到达 %d  步行 %d"%[construction.commuters_started,construction.commuters_finished,construction.commuters_walked],17))
-	col.add_child(_label("外部入口 %d   途中家庭 %d   可入住容量 %d"%[d.gateway_count,d.pending.size(),d.accessible_capacity],17))
-	col.add_child(_label("住宅 %d%%     商业 %d%%     工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
-	if not d.households.is_empty():
-		var family:Dictionary=d.households.values()[0]
-		if not family.members.is_empty():
-			var resident:Dictionary=family.members[0]
-			col.add_child(_label("居民 %06d · %s · %d 岁 · %s"%[int(resident.id),"女" if int(resident.sex)==1 else "男",int(resident.age),"已就业" if not str(resident.job).is_empty() else "未就业"],17))
-			col.add_child(_label("健康 %d%%    幸福 %d%%    家庭 %d 人"%[int(resident.health),int(resident.happy),family.members.size()],17))
-	else:col.add_child(_label("先连通高速、建住宅并接入供水供电",17))
+	var col:=_new_dialog(810,632)
+	col.add_child(_label("人口与住宅",29))
+	col.add_child(_label("人口 %d / %d 人    家庭 %d 户    规划住宅容量 %d 人"%[d.total,d.capacity,d.households.size(),d.planned_capacity],22))
+	col.add_child(_label("已接通空位 %d · 空置容量 %d · 迁入预留 %d 人"%[d.housing_available(),maxi(0,d.capacity-d.total),d.pending_people],18))
+	var grid:=GridContainer.new();grid.columns=5;grid.add_theme_constant_override("h_separation",20);grid.add_theme_constant_override("v_separation",7);col.add_child(grid)
+	for heading in ["住宅类型","建筑数","入住人数","家庭户数","已接通空位"]:grid.add_child(_label(heading,16))
+	for kind in ["res_low","res_high","house"]:
+		var h:Dictionary=d.housing.get(kind,{"homes":0,"capacity":0,"population":0,"families":0,"units":0,"available":0})
+		for value in [{"res_low":"低密住宅","res_high":"高密住宅","house":"独立住宅"}[kind],str(h.homes),"%d/%d"%[h.population,h.capacity],"%d/%d"%[h.families,h.units],str(h.available)]:
+			grid.add_child(_label(str(value),17))
+	col.add_child(_label("儿童 %d · 青少年 %d · 成年 %d · 老年 %d    男 %d · 女 %d"%[d.ages.x,d.ages.y,d.ages.z,d.ages.w,d.sexes.x,d.sexes.y],18))
+	col.add_child(_label("就业 %d/%d · 岗位 %d · 健康 %d%% · 幸福度 %d%%"%[d.employed,d.working,d.jobs,d.average_health,d.satisfaction],18))
+	col.add_child(_label("迁入 %d · 迁出 %d · 出生 %d · 死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],18))
+	col.add_child(_label("外部入口 %d · 等待出发 %d 户 · 行驶途中 %d 户"%[d.gateway_count,d.queued_arrivals,d.traveling_arrivals],18))
+	col.add_child(_label("住宅需求 %d%% · 商业 %d%% · 工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
+	col.add_child(_label("点击已完工住宅可查看入住人数、户数和缺少的服务。",16))
+	col.add_child(_button("返回",close_dialog))
+
+func show_gestures()->void:
+	var col:=_new_dialog(710,525)
+	col.add_child(_label("触屏操作",29))
+	for line in ["单指拖动 · 移动地图（建设道路时规划路径）","双指捏合 · 缩放地图","双指旋转 · 自由旋转视角","双指同向上下滑动 · 调整俯仰角","双指同向左右滑动 · 平移地图","浏览模式双击地面 · 聚焦并放大","三指同时触摸 · 恢复自动视角与朝向","道路或涂色工具中，双指操作不会提交建设"]:
+		col.add_child(_label(line,19))
 	col.add_child(_button("返回",close_dialog))
 
 func show_civic()->void:
@@ -1097,6 +1108,7 @@ func _self_test() -> void:
 	print("CITY_POPULATION_GATEWAY_OK")
 	_test_v08_facilities()
 	_test_v10_civic()
+	_test_v11_growth_touch()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1358,6 +1370,58 @@ func _test_v10_civic()->void:
 	_select_category("browse");show_civic();close_dialog()
 	c.restore(saved_city);assert(save_game())
 	print("CITY_V10_CIVIC_OK")
+
+func _test_v11_growth_touch()->void:
+	var c=construction
+	var plan=c.development
+	var previous:Dictionary=plan.snapshot()
+	# Screenshot regression: 98 queued parcels, zero demand, funds/utilities
+	# do not make approved land permanently stuck.
+	plan.plots={};plan.serial=0
+	for j in range(98):
+		plan.plots[str(j)]={"kind":"res_low","started":false,"duration":20.0,"order":j,"progress":0.0}
+	var no_demand:Dictionary={"res_low":false}
+	for j in range(150):
+		plan.advance(5.0,no_demand)
+		assert(plan.active<=plan.MAX_ACTIVE)
+	assert(plan.finished==98 and plan.queued==0 and plan.active==0)
+	plan.restore(previous)
+	var d=c.demography
+	assert(d.total>0 and d.resident_count.values().size()==d.homes.size())
+	var total_check:=0
+	for id in d.homes:
+		total_check+=int(d.resident_count[id])
+		assert(int(d.vacancy[id])>=0)
+	assert(total_check==d.total and d.sexes.x+d.sexes.y==d.total)
+	assert(c.utilities._house_load(0).x==1 and c.utilities._house_load(12).x==12)
+	# A rejected reservation frees its unit without adding a phantom resident.
+	var old_pending:Array=d.pending.duplicate(true);var old_clock:float=d.tick_clock
+	var old_total:int=d.total
+	var home_id:String=str(d.homes.keys()[0])
+	d.pending=[{"home":home_id,"members":[{"id":-1}],"duration":50.0,"progress":0.0,"wait":46.0,"dispatched":false}]
+	d.tick_clock=-1000;d.tick(0.8,c.development.plots,false)
+	assert(d.pending.is_empty() and d.total==old_total)
+	d.pending=[{"home":home_id,"members":[{"id":-2}],"duration":50.0,"progress":0.5,"last_progress":0.5,"stalled":149.5,"dispatched":true}]
+	d.tick(0.8,c.development.plots,false)
+	assert(d.pending.size()==1 and float(d.pending[0].stalled)>150.0 and d.total==old_total)
+	var gateway:int=c.network.gateways[0]
+	var entry:int=c.network.outgoing[gateway][0]
+	var exit_route:Array=c.network.exit_from_edge(entry)
+	assert(not exit_route.is_empty() and exit_route[0]==entry and c.network.gateways.has(int(c.network.edges[exit_route[-1]].b)))
+	for j in range(exit_route.size()-1):assert(c.network.legal_transition(exit_route[j],exit_route[j+1]))
+	d.pending=old_pending;d.tick_clock=old_clock;d.arrival_cooldown.clear();d._stats(c.development.plots)
+	_select_category("browse")
+	var a:=InputEventScreenTouch.new();a.index=0;a.pressed=true;a.position=Vector2(500,280);camera._unhandled_input(a)
+	var b:=InputEventScreenTouch.new();b.index=1;b.pressed=true;b.position=Vector2(730,280);camera._unhandled_input(b)
+	var pitch_before:float=camera.pitch
+	for index in [0,1]:
+		var drag:=InputEventScreenDrag.new();drag.index=index;drag.position=Vector2(500 if index==0 else 730,300);camera._unhandled_input(drag)
+	assert(camera.multi_mode=="tilt" and camera.pitch>pitch_before and camera.view_mode=="manual")
+	var t:=InputEventScreenTouch.new();t.index=2;t.pressed=true;t.position=Vector2(620,380);camera._unhandled_input(t)
+	assert(camera.view_mode=="auto")
+	camera.cancel_gesture()
+	show_population();close_dialog();show_gestures();close_dialog()
+	print("CITY_V11_GROWTH_TOUCH_OK")
 
 func _test_v092_signal_motion(c,net,node:int,axis:Vector2)->void:
 	# Isolated controlled intersection: stop before stripe, wait for crossing,

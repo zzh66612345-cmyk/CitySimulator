@@ -283,6 +283,9 @@ func tap(p:Vector2)->void:
 				status="%s · 水%s 污水%s 电%s"%[_building_name(b.kind),"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺"]
 				if UTILITIES.SOURCE_CAP.has(b.kind):status=_facility_status(idx)
 				elif CIVIC_DATA.has(b.kind):status=_building_name(b.kind)+" · "+civic.description(idx)
+				elif b.kind=="house":
+					var id:="m:%d"%idx
+					status+=" · 入住 %d/12 人 · %d 户 · %s"%[int(demography.resident_count.get(id,0)),int(demography.family_count.get(id,0)),demography.home_status(id)]
 				elif utilities.polluted_manual(idx):status+=" · 水质污染"
 				if not FACILITIES.has(b.kind) and utilities.air_pollution_at(_point(b))>0.35:status+=" · 空气污染"
 				changed.emit()
@@ -325,7 +328,9 @@ func _inspect_plot()->void:
 	else:
 		var service:Array=utilities.zone_service.get(inspected_plot,[false,false,false])
 		var extra:=""
-		if demography.homes.has(inspected_plot):extra=" · 入住 %d/%d"%[int(demography.resident_count.get(inspected_plot,0)),int(demography.homes[inspected_plot].capacity)]
+		if demography.homes.has(inspected_plot):
+			var h:Dictionary=demography.homes[inspected_plot]
+			extra=" · 入住 %d/%d 人 · %d/%d 户 · %s"%[int(demography.resident_count.get(inspected_plot,0)),int(h.capacity),int(demography.family_count.get(inspected_plot,0)),int(h.units),demography.home_status(inspected_plot)]
 		elif demography.workplaces.has(inspected_plot):extra=" · 岗位 %d"%int(demography.workplaces[inspected_plot].capacity)
 		_set_status("%s · 已完工 · 水%s 污水%s 电%s%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺",extra])
 
@@ -885,7 +890,10 @@ func seed_external_roads()->void:
 
 func _calculate_water()->void:
 	var completed:=development.completed_plots()
-	utilities.rebuild(network,roads,pipes,buildings,completed,BUILD_TYPES,demography.day,demography.hour,fuel_enabled)
+	var resident_loads:Dictionary={}
+	for family in demography.households.values():
+		resident_loads[family.home]=int(resident_loads.get(family.home,0))+family.members.size()
+	utilities.rebuild(network,roads,pipes,buildings,completed,BUILD_TYPES,demography.day,demography.hour,fuel_enabled,resident_loads)
 	water_capacity=utilities.capacity.x;water_used=utilities.used.x
 	sewage_capacity=utilities.capacity.y;sewage_used=utilities.used.y
 	electricity_capacity=utilities.capacity.z;electricity_used=utilities.used.z
@@ -1274,6 +1282,16 @@ func _sync_local_traffic()->void:
 		var c:Dictionary=cars[i]
 		if c.has("arrival"):
 			if not pending_ids.has(int(c.arrival)) and not c.has("parked"):_retire_car(i)
+			elif float(c.trip.get("stalled",0.0))>150.0 and c.turn.is_empty() and not c.has("access"):
+				var exit:Array=network.exit_from_edge(int(c.edge))
+				if not exit.is_empty():
+					var trip:Dictionary=c.trip
+					demography.arrival_cooldown[trip.home]=45.0;demography.pending.erase(trip)
+					_release_slot(str(c.get("target_slot","")),c);_release_junction(c)
+					for field in ["arrival","trip","keep_resident","target_slot","destination"]:c.erase(field)
+					c.route=exit;c.route_pos=0;c.shuttle=true
+					demography.arrivals_changed=true
+				else:active[int(c.arrival)]=true
 			else:active[int(c.arrival)]=true
 		elif c.has("resident") and c.has("parked") and not parking_slots.has(str(c.get("current_slot",""))):_retire_car(i)
 	for trip in demography.pending:
@@ -1306,7 +1324,7 @@ func _sync_local_traffic()->void:
 		if key.is_empty():continue
 		var resident_vehicle:=not bool(parking_slots[key].temporary)
 		if not _lane_clear(int(plan.route[0]),0.0):continue
-		trip.progress=0.0
+		trip.progress=0.0;trip.dispatched=true;trip.wait=0.0;trip.stalled=0.0;trip.last_progress=0.0
 		_new_car(int(plan.route[0]),0.0,plan.route,0,true)
 		var car:Dictionary=cars[-1]
 		car.arrival=id;car.destination=plan.end;car.trip=trip;car.route_length=plan.length;car.target_slot=key
@@ -1414,6 +1432,8 @@ func _release_junction(car:Dictionary)->void:
 
 func _retire_car(i:int)->void:
 	var car:Dictionary=cars[i];_release_junction(car)
+	if car.has("trip"):
+		car.trip.dispatched=false;car.trip.progress=0.0;car.trip.wait=0.0
 	for key in [str(car.get("current_slot","")),str(car.get("target_slot",""))]:_release_slot(key,car)
 	if car.has("resident"):parked_registry.erase(int(car.resident))
 	car.body.queue_free();cars.remove_at(i)
@@ -2045,6 +2065,8 @@ func _rebuild()->void:
 		parents.append(traffic_visual);cars.clear();junction_owner.clear();people.agents.clear();local_traffic_size=0
 		parking_owner.clear();parked_registry.clear();resident_cars_seeded=false;traffic_spawn_clock=2.5
 		demography.blocked_access.clear()
+		for trip in demography.pending:
+			if float(trip.progress)<1.0:trip.dispatched=false;trip.progress=0.0;trip.wait=0.0
 	road_signature=hash(roads)
 	for parent in parents:
 		for node in parent.get_children():

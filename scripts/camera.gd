@@ -1,13 +1,21 @@
 extends Camera3D
 signal map_tapped(position: Vector2)
 signal road_pointer(phase:String,position:Vector2)
+signal view_changed
 var road_edit:=false
 var zone_edit:=false
 var navigation:=false
+var browse_mode:=true
 var single_dragging:=false
 var last_touch:=Vector2.ZERO
 var view_mode:="auto"
 var multi_gesture:=false
+var multi_mode:=""
+var multi_start:={}
+var multi_last_center:=Vector2.ZERO
+var multi_last_vector:=Vector2.ZERO
+var last_tap_ms:=-10000
+var last_tap_position:=Vector2.ZERO
 var touch_start := Vector2.ZERO
 var tap_allowed := false
 var mouse_start := Vector2.ZERO
@@ -54,6 +62,48 @@ func cycle_view()->String:
 	view_mode="plan" if view_mode in ["auto","manual"] else ("street" if view_mode=="plan" else "auto")
 	update_pose()
 	return view_mode
+
+func reset_view()->void:
+	view_mode="auto";yaw=deg_to_rad(22.0);update_pose();view_changed.emit()
+
+func _map_tap(screen:Vector2)->void:
+	# Double tap focuses/zooms only in browse mode, not when placing a building.
+	var now:=Time.get_ticks_msec()
+	if browse_mode and not road_edit and not zone_edit and not navigation and now-last_tap_ms<330 and last_tap_position.distance_to(screen)<38:
+		var point=map_point(screen)
+		if point is Vector2:
+			focus.x=point.x;focus.z=point.y;distance=maxf(55.0,distance*0.62);update_pose()
+		last_tap_ms=-10000
+		return
+	last_tap_ms=now;last_tap_position=screen
+	map_tapped.emit(screen)
+
+func _begin_multi()->void:
+	multi_mode="";multi_start=touches.duplicate()
+	var keys:=touches.keys()
+	var a:Vector2=touches[keys[0]];var b:Vector2=touches[keys[1]]
+	multi_last_center=(a+b)*0.5;multi_last_vector=b-a
+
+func _move_multi()->void:
+	var keys:=touches.keys()
+	var a:Vector2=touches[keys[0]];var b:Vector2=touches[keys[1]]
+	var center:Vector2=(a+b)*0.5;var vector:Vector2=b-a
+	if multi_mode.is_empty():
+		var d1:Vector2=a-multi_start[keys[0]];var d2:Vector2=b-multi_start[keys[1]]
+		var parallel:Vector2=(d1+d2)*0.5
+		if d1.length()>8 and d2.length()>8 and d1.normalized().dot(d2.normalized())>0.8 and absf(parallel.y)>absf(parallel.x)*1.6:
+			multi_mode="tilt";view_mode="manual";view_changed.emit()
+		elif (d1.length()>8 and d2.length()>8 and d1.normalized().dot(d2.normalized())<0.8 and (absf(vector.length()-multi_last_vector.length())>10.0 or absf(multi_last_vector.angle_to(vector))>0.08)) or absf(vector.length()-multi_last_vector.length())>45.0 or absf(multi_last_vector.angle_to(vector))>0.32:
+			multi_mode="zoom"
+		elif d1.length()>8 and d2.length()>8 and d1.normalized().dot(d2.normalized())>0.8:
+			multi_mode="pan"
+		else:return
+	if multi_mode=="tilt":
+		pitch+=deg_to_rad((center.y-multi_last_center.y)*0.22);update_pose()
+	elif multi_mode=="pan":pan_between(multi_last_center,center)
+	elif vector.length()>18 and multi_last_vector.length()>18:
+		_zoom_rotate(multi_last_center,center,multi_last_vector.length()/vector.length(),multi_last_vector.angle_to(vector))
+	multi_last_center=center;multi_last_vector=vector
 
 func _plane(screen:Vector2,height:float):
 	var origin:=project_ray_origin(screen)
@@ -102,7 +152,7 @@ func set_navigation(enabled:bool)->void:
 
 func cancel_gesture()->void:
 	if road_edit and (not touches.is_empty() or drag_button!=0):road_pointer.emit("abort",last_touch)
-	touches.clear();drag_button=0;tap_allowed=false;multi_gesture=false;single_dragging=false;mouse_tap=false
+	touches.clear();drag_button=0;tap_allowed=false;multi_gesture=false;single_dragging=false;mouse_tap=false;multi_mode="";multi_start.clear();last_tap_ms=-10000
 
 func _editing()->bool:
 	return road_edit and not navigation
@@ -134,6 +184,8 @@ func _unhandled_input(event:InputEvent)->void:
 				tap_allowed=false;multi_gesture=true;single_dragging=true
 				if _editing():road_pointer.emit("abort",event.position)
 			touches[event.index]=event.position
+			if touches.size()==2:_begin_multi()
+			elif touches.size()==3:reset_view()
 		elif touches.has(event.index):
 			var tap:=tap_allowed and touches.size()==1 and touch_start.distance_to(event.position)<10.0
 			var route_end:=_editing() and not multi_gesture and touches.size()==1
@@ -141,9 +193,10 @@ func _unhandled_input(event:InputEvent)->void:
 			if event.canceled:
 				if _editing():road_pointer.emit("abort",event.position)
 			elif route_end:road_pointer.emit("up",event.position)
-			elif tap and not multi_gesture and (not road_edit or zone_edit):map_tapped.emit(event.position)
+			elif tap and not multi_gesture and (not road_edit or zone_edit):_map_tap(event.position)
 			tap_allowed=false
-			if touches.is_empty():multi_gesture=false;single_dragging=false
+			if touches.is_empty():multi_gesture=false;single_dragging=false;multi_mode="";multi_start.clear()
+			elif touches.size()==2:_begin_multi()
 		return
 	if event is InputEventScreenDrag:
 		if not touches.has(event.index):return
@@ -159,15 +212,7 @@ func _unhandled_input(event:InputEvent)->void:
 					single_dragging=true
 					pan_between(touch_start,event.position)
 				elif single_dragging:pan_between(old,event.position)
-		elif touches.size()==2:
-			var keys:=touches.keys()
-			var other:Vector2=touches[keys[1] if keys[0]==event.index else keys[0]]
-			var ov:=old-other;var nv:Vector2=event.position-other
-			if ov.length()>18.0 and nv.length()>18.0:
-				var angle:=ov.angle_to(nv)
-				if absf(angle)<0.004:angle=0.0
-				_zoom_rotate((old+other)*0.5,(event.position+other)*0.5,ov.length()/nv.length(),angle)
-			else:pan_between((old+other)*0.5,(event.position+other)*0.5)
+		elif touches.size()==2:_move_multi()
 		return
 	if OS.has_feature("mobile"):return
 	if event is InputEventMouseButton:

@@ -55,7 +55,7 @@ func _add(group:String,value:int)->void:
 	components[group]=int(components.get(group,0))+value
 	remaining[group]=int(remaining.get(group,0))+value
 
-func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true)->void:
+func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true,residents:Dictionary={})->void:
 	capacity=Vector3i.ZERO;used=Vector3i.ZERO;components.clear();remaining.clear();road_service.clear();manual_service.clear();zone_service.clear();pipe_power.clear();parents.clear();road_water_group.clear();pipe_groups.clear()
 	facility_state.clear();pollution_sites.clear();water_reserve.clear();sewage_treatment.clear();outfall_load.clear();polluted_groups.clear();manual_water_group.clear();air_pollution_sites.clear()
 	wind_factor=clampf(0.74+0.18*sin((float(day)*24+hour)*0.27)+0.08*sin(hour*0.93),0.48,1.0)
@@ -140,6 +140,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var c:int=network.component(i)
 		road_service.append([int(components.get("w%d"%road_water_group[i],0))>0,int(components.get("s%d"%c,0))>0,int(components.get("e%d"%c,0))>0])
 	for i in range(pipes.size()):pipe_power.append(int(components.get("w%d"%pipe_groups[i],0))>0)
+	var requests:Array=[]
 	for i in range(buildings.size()):
 		var b:Dictionary=buildings[i]
 		if SOURCE_CAP.has(b.kind):
@@ -156,8 +157,11 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			if dist<best:best=dist;water_group=pipe_groups[j]
 		manual_water_group.append(water_group)
 		var demand:int=types.get(b.kind,{"demand":0}).demand
-		manual_service.append(_allocate(water_group,network.component(road),Vector3i(demand,demand,maxi(2,demand/2))))
-		if b.kind in ["landfill","incinerator"] and manual_service[-1][2]:air_pollution_sites.append({"x":b.x,"z":b.z})
+		var need:=Vector3i(demand,demand,maxi(2,demand/2))
+		var population:int=int(residents.get("m:%d"%i,0))
+		if b.kind=="house":need=_house_load(population)
+		manual_service.append([false,false,false])
+		requests.append({"id":i,"water":water_group,"component":network.component(road),"need":need,"priority":0 if b.kind=="house" and population>0 else (2 if b.kind=="house" else 1)})
 	for id in zones:
 		var z:Dictionary=zones[id]
 		var road:int=int(z.road)
@@ -165,7 +169,20 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			zone_service[id]=[false,false,false];continue
 		var cell_count:int=z.get("cells",[id]).size()
 		var demand:=maxi(2,roundi(float(cell_count)*(2.5 if z.kind=="res_low" else (7.0 if z.kind=="res_high" else (3.5 if z.kind=="com_low" else (5.0 if z.kind=="ind_low" else 8.0))))))
-		zone_service[id]=_allocate(road_water_group[road],network.component(road),Vector3i(demand,demand,maxi(3,demand/2)))
+		var need:=Vector3i(demand,demand,maxi(3,demand/2))
+		var residential:bool=str(z.kind).begins_with("res")
+		var population:int=int(residents.get(id,0))
+		if residential:need=_house_load(population)
+		requests.append({"id":id,"water":road_water_group[road],"component":network.component(road),"need":need,"priority":0 if residential and population>0 else (2 if residential else 1)})
+	# Protect current residents before non-residential and empty plots.
+	requests.sort_custom(func(a,b):return int(a.priority)<int(b.priority) if a.priority!=b.priority else str(a.id)<str(b.id))
+	for request in requests:
+		var supplied:=_allocate(request.water,request.component,request.need)
+		if request.id is int:
+			manual_service[request.id]=supplied
+			var b:Dictionary=buildings[request.id]
+			if b.kind in ["landfill","incinerator"] and supplied[2]:air_pollution_sites.append({"x":b.x,"z":b.z})
+		else:zone_service[request.id]=supplied
 	# Treatment is prioritised over untreated discharges, per joined road system.
 	for i in facility_indices:
 		var s:Dictionary=facility_state[i]
@@ -196,6 +213,11 @@ func polluted_road(road:int)->bool:
 
 func polluted_manual(index:int)->bool:
 	return index>=0 and index<manual_water_group.size() and polluted_groups.has(manual_water_group[index])
+
+# One water/sewage unit per inhabitant; vacant lots only have a standby load.
+func _house_load(people:int)->Vector3i:
+	var water:=maxi(1,people)
+	return Vector3i(water,water,maxi(1,ceili(people*0.5)))
 
 func _allocate(water:int,component:int,demand:Vector3i)->Array:
 	var w:=water>=0 and _consume("w%d"%water,demand.x)

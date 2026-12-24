@@ -34,6 +34,18 @@ var gateway_count:=0
 var vacancy:Dictionary={}
 var resident_count:Dictionary={}
 var arrivals_changed:=false
+var family_count:Dictionary={}
+var reserved_families:Dictionary={}
+var reserved_people:Dictionary={}
+var arrival_cooldown:Dictionary={}
+var housing:Dictionary={}
+var queued_arrivals:=0
+var traveling_arrivals:=0
+var pending_people:=0
+var sexes:=Vector2i.ZERO
+var average_health:=100
+var planned_capacity:=0
+var service_budget:Dictionary={}
 var initialized:=false
 
 func _init()->void:rng.seed=965214
@@ -67,6 +79,9 @@ func _job_capacity(p:Dictionary)->int:
 
 func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:Dictionary)->void:
 	homes.clear();workplaces.clear();gateway_count=network.gateways.size()
+	service_budget=utilities.remaining.duplicate()
+	var loads:Dictionary={}
+	for family in households.values():loads[family.home]=int(loads.get(family.home,0))+family.members.size()
 	for id in plots:
 		var p:Dictionary=plots[id]
 		var hc:=_home_capacity(p);var jc:=_job_capacity(p)
@@ -79,6 +94,11 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		if p.kind=="house":_add_home(id,p,12,network,utilities.manual_service[i],utilities.polluted_manual(i),utilities.air_pollution_at(Vector2(p.x,p.z)))
 		var jc:=_job_capacity(p)
 		if jc>0 and (not CIVIC_DATA.has(str(p.kind)) or (utilities.manual_service[i][0] and utilities.manual_service[i][1] and utilities.manual_service[i][2])):_add_job(id,p,jc,network)
+	for id in homes:
+		var h:Dictionary=homes[id]
+		h.load_people=int(loads.get(id,0))
+		var road:int=h.road
+		h.water_group=utilities.manual_water_group[int(str(id).substr(2))] if str(id).begins_with("m:") else (utilities.road_water_group[road] if road>=0 else -1)
 	# A demolished home is not a ghost resident: move the household, or leave the city.
 	for id in households.keys():
 		if not homes.has(households[id].home):
@@ -105,7 +125,7 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:bool=false,air_pollution:float=0.0)->void:
 	var road:=int(p.road)
 	var route:Array[Vector2]=network.arrival_route(road,Vector2(p.x,p.z))
-	homes[id]={"id":id,"kind":p.kind,"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[2] and not blocked_access.has(id)}
+	homes[id]={"id":id,"kind":p.kind,"capacity":cap,"units":maxi(1,ceili(float(cap)/4.0)),"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[1] and service[2] and not blocked_access.has(id)}
 
 func _add_job(id:String,p:Dictionary,cap:int,network)->void:
 	workplaces[id]={"id":id,"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
@@ -134,15 +154,24 @@ func _assign_jobs()->void:
 func _stats(active_plots:Dictionary)->void:
 	total=0;working=0;employed=0;capacity=0;accessible_capacity=0;jobs=0;ages=Vector4i.ZERO
 	resident_count.clear();vacancy.clear()
+	family_count.clear();reserved_families.clear();reserved_people.clear();housing.clear()
+	queued_arrivals=0;traveling_arrivals=0;pending_people=0;sexes=Vector2i.ZERO;planned_capacity=0
+	var health:=0.0
 	var happiness:=0.0
 	for id in homes:
 		var h:Dictionary=homes[id]
 		capacity+=int(h.capacity)
 		if h.eligible:accessible_capacity+=int(h.capacity)
-		vacancy[id]=int(h.capacity);resident_count[id]=0
+		vacancy[id]=int(h.capacity);resident_count[id]=0;family_count[id]=0
+		if not housing.has(h.kind):housing[h.kind]={"homes":0,"capacity":0,"population":0,"families":0,"units":0,"available":0}
+		var bucket:Dictionary=housing[h.kind]
+		bucket.homes+=1;bucket.capacity+=int(h.capacity);bucket.units+=int(h.units)
 	for h in households.values():
 		var n:int=h.members.size()
 		if not homes.has(h.home):continue
+		family_count[h.home]=int(family_count.get(h.home,0))+1
+		var bucket:Dictionary=housing[homes[h.home].kind]
+		bucket.population+=n;bucket.families+=1
 		total+=n;resident_count[h.home]=int(resident_count.get(h.home,0))+n;vacancy[h.home]=int(vacancy[h.home])-n
 		for p in h.members:
 			var a:float=p.age
@@ -151,9 +180,19 @@ func _stats(active_plots:Dictionary)->void:
 			if group==2:
 				working+=1
 				if not str(p.job).is_empty():employed+=1
-			happiness+=float(p.happy)
+			happiness+=float(p.happy);health+=float(p.health);sexes[clampi(int(p.sex),0,1)]+=1
 	for t in pending:
-		if vacancy.has(t.home):vacancy[t.home]=int(vacancy[t.home])-t.members.size()
+		if vacancy.has(t.home):
+			var n:int=t.members.size()
+			vacancy[t.home]=int(vacancy[t.home])-n
+			reserved_families[t.home]=int(reserved_families.get(t.home,0))+1
+			reserved_people[t.home]=int(reserved_people.get(t.home,0))+n
+			pending_people+=n
+			if bool(t.get("dispatched",false)):traveling_arrivals+=1
+			else:queued_arrivals+=1
+	for id in homes:
+		var h:Dictionary=homes[id]
+		if h.eligible and _available_units(id)>0:housing[h.kind].available+=mini(maxi(0,int(vacancy[id])),_available_units(id)*4)
 	var commercial_jobs:=0;var industry_jobs:=0
 	for p in workplaces.values():
 		jobs+=int(p.capacity)
@@ -161,17 +200,69 @@ func _stats(active_plots:Dictionary)->void:
 		elif not CIVIC_DATA.has(str(p.kind)):industry_jobs+=int(p.capacity)
 	var future_homes:=0;var future_com:=0;var future_ind:=0
 	for p in active_plots.values():
-		if not p.started or float(p.progress)>=1.0:continue
+		if float(p.progress)>=1.0:continue
+		planned_capacity+=_home_capacity(p)
+		if not p.started:continue
 		future_homes+=_home_capacity(p)
 		if str(p.kind).begins_with("com"):future_com+=_job_capacity(p)
 		if p.kind=="ind_low":future_ind+=_job_capacity(p)
-	var free_home:=maxi(0,capacity-total+future_homes)
+	var free_home:=maxi(0,accessible_capacity-total+future_homes)
 	var r:=clampi(roundi(92.0-float(free_home)*0.9+float(total)*0.11),0,100)
 	var c:=clampi(roundi(32.0+float(total)*0.65-float(commercial_jobs+future_com)*2.1),0,100)
 	var i:=clampi(roundi(28.0+float(working)*0.8-float(industry_jobs+future_ind)*2.0),0,100)
 	if total>=MAX_RESIDENTS:r=0
 	demand=Vector3i(r,c,i)
 	satisfaction=roundi(happiness/total) if total>0 else 75
+	average_health=roundi(health/total) if total>0 else 100
+
+func _available_units(id:String)->int:
+	# Existing saves may contain more families than the new unit estimate. Keep
+	# those families, but don't admit another until a unit is free.
+	return maxi(0,int(homes[id].units)-int(family_count.get(id,0))-int(reserved_families.get(id,0)))
+
+func housing_available()->int:
+	var result:=0
+	for bucket in housing.values():result+=int(bucket.available)
+	return result
+
+func home_status(id:String)->String:
+	var h:Dictionary=homes.get(id,{})
+	if h.is_empty():return ""
+	if h.route.size()<2 or blocked_access.has(id):return "道路未连通"
+	if not h.service[0]:return "缺水"
+	if not h.service[1]:return "缺污水处理"
+	if not h.service[2]:return "缺电"
+	if int(vacancy.get(id,0))<=0 or _available_units(id)<=0:return "已满"
+	if int(reserved_families.get(id,0))>0:return "有家庭迁入"
+	return "可入住"
+
+func _load(people:int)->Vector3i:
+	return Vector3i(maxi(1,people),maxi(1,people),maxi(1,ceili(people*0.5)))
+
+func _budget_keys(h:Dictionary)->Array:
+	return ["w%d"%int(h.water_group),"s%d"%int(h.component),"e%d"%int(h.component)]
+
+func _migration_budget()->Dictionary:
+	var budget:=service_budget.duplicate()
+	for id in homes:
+		var h:Dictionary=homes[id]
+		var projected:=int(resident_count.get(id,0))+int(reserved_people.get(id,0))
+		var delta:=_load(projected)-_load(int(h.load_people))
+		var keys:=_budget_keys(h)
+		for k in range(3):budget[keys[k]]=int(budget.get(keys[k],0))-maxi(0,delta[k])
+	return budget
+
+func _entry_people(id:String,budget:Dictionary)->int:
+	var h:Dictionary=homes[id]
+	var present:=int(resident_count.get(id,0))+int(reserved_people.get(id,0))
+	var keys:=_budget_keys(h)
+	for n in range(mini(4,int(vacancy.get(id,0))),0,-1):
+		var extra:=_load(present+n)-_load(present)
+		var fits:=true
+		for k in range(3):
+			if extra[k]>maxi(0,int(budget.get(keys[k],0))):fits=false
+		if fits:return n
+	return 0
 
 func can_start(kind:String)->bool:
 	if kind.begins_with("res"):return demand.x>15
@@ -206,7 +297,7 @@ func _day_tick()->void:
 				h.members.remove_at(idx);deaths+=1;death_events[h.home]=int(death_events.get(h.home,0))+1
 			elif float(p.age)>=20 and float(p.age)<45:adults+=1
 		if h.members.is_empty():households.erase(id);continue
-		if adults>=2 and int(vacancy.get(h.home,0))>0 and total<MAX_RESIDENTS and rng.randf()<0.004:
+		if adults>=2 and h.members.size()<5 and int(vacancy.get(h.home,0))>0 and total<MAX_RESIDENTS and rng.randf()<0.004:
 			h.members.append(_person(0.0,rng.randi_range(0,1)));births+=1
 			vacancy[h.home]=int(vacancy[h.home])-1;total+=1
 		var unhappy:=0
@@ -221,24 +312,37 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 	hour+=seconds*24.0/DAY_SECONDS
 	while hour>=24.0:
 		hour-=24.0;day+=1;_day_tick()
+	for id in arrival_cooldown.keys():
+		arrival_cooldown[id]=float(arrival_cooldown[id])-seconds
+		if float(arrival_cooldown[id])<=0:arrival_cooldown.erase(id)
 	for i in range(pending.size()-1,-1,-1):
 		var t:Dictionary=pending[i]
+		if not advance_pending and bool(t.get("dispatched",false)) and float(t.progress)<1.0:
+			if float(t.progress)>float(t.get("last_progress",-1.0))+0.00001:t.stalled=0.0;t.last_progress=t.progress
+			else:t.stalled=float(t.get("stalled",0.0))+seconds
+		if not advance_pending and not bool(t.get("dispatched",false)) and float(t.progress)<1.0:
+			t.wait=float(t.get("wait",0.0))+seconds
+			# A closed road/utility or occupied arrival bay must never consume a
+			# reservation indefinitely. Other homes can then receive visitors.
+			if not homes.has(t.home) or not homes[t.home].eligible or float(t.wait)>45.0:
+				arrival_cooldown[t.home]=25.0
+				pending.remove_at(i);arrivals_changed=true;continue
 		if advance_pending:t.progress=minf(1.0,float(t.progress)+seconds/maxf(12.0,float(t.duration)))
 		if float(t.progress)>=1:
-			if homes.has(t.home) and not homes[t.home].eligible:continue
-			if homes.has(t.home) and homes[t.home].eligible and total+t.members.size()<=MAX_RESIDENTS:
+			if homes.has(t.home) and total+t.members.size()<=MAX_RESIDENTS:
 				serial+=1
 				households[str(serial)]={"home":t.home,"members":t.members};moved_in+=t.members.size()
 			pending.remove_at(i);arrivals_changed=true
 	if arrivals_changed:_assign_jobs()
 	_stats(active_plots)
 	tick_clock+=seconds
-	if tick_clock>=2.2 and pending.size()<MAX_ARRIVALS and total<MAX_RESIDENTS:
+	if tick_clock>=2.2 and pending.size()<MAX_ARRIVALS and total+pending_people<MAX_RESIDENTS:
 		tick_clock=0.0
 		var best:=""
 		var score:=-INF
+		var budget:=_migration_budget()
 		for id in homes:
-			if homes[id].eligible and int(vacancy.get(id,0))>0:
+			if homes[id].eligible and int(vacancy.get(id,0))>0 and _available_units(id)>0 and not arrival_cooldown.has(id) and int(reserved_families.get(id,0))==0 and _entry_people(id,budget)>0:
 				var rank:=float(vacancy[id])/maxf(1.0,float(homes[id].capacity))*100.0-float(homes[id].route.size())*0.15
 				if rank>score:best=id;score=rank
 		if not best.is_empty():
@@ -246,8 +350,8 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 			var route:Array=h.route
 			var length:=0.0
 			for j in range(route.size()-1):length+=Vector2(route[j]).distance_to(Vector2(route[j+1]))
-			var members:=_family(mini(int(vacancy[best]),MAX_RESIDENTS-total))
-			pending.append({"home":best,"members":members,"route":route,"length":length,"duration":clampf(length/44.0,12.0,100.0),"progress":0.0})
+			var members:=_family(mini(_entry_people(best,budget),MAX_RESIDENTS-total-pending_people))
+			pending.append({"home":best,"members":members,"route":route,"length":length,"duration":clampf(length/44.0,12.0,100.0),"progress":0.0,"dispatched":false,"wait":0.0})
 			arrivals_changed=true
 			_stats(active_plots)
 
@@ -259,6 +363,10 @@ func snapshot()->Dictionary:
 func restore(data:Dictionary)->void:
 	households=data.get("households",{}) if data.get("households",{}) is Dictionary else {}
 	pending=data.get("pending",[]) if data.get("pending",[]) is Array else []
+	for t in pending:
+		t.dispatched=false;t.wait=0.0
+		if float(t.get("progress",0.0))<1.0:t.progress=0.0
+	arrival_cooldown.clear()
 	serial=int(data.get("serial",0));person_serial=int(data.get("person_serial",0))
 	day=int(data.get("day",1));hour=float(data.get("hour",8.0))
 	moved_in=int(data.get("moved_in",0));moved_out=int(data.get("moved_out",0));births=int(data.get("births",0));deaths=int(data.get("deaths",0))

@@ -363,6 +363,15 @@ func parking_arrival(road:int,p:Vector2)->Dictionary:
 	if route.is_empty():return {}
 	return _parking_result(route,0.0,float(ends[route[-1]]))
 
+# A delayed arrival may abandon its trip, but must drive out through a legal
+# outside gateway from its CURRENT edge, rather than disappear on the road.
+func exit_from_edge(edge:int)->Array:
+	if edge<0 or edge>=edges.size():return []
+	var ends:Dictionary={}
+	for i in range(edges.size()):
+		if gateways.has(int(edges[i].b)):ends[i]=true
+	return _path_from_edges([edge],ends)
+
 func parking_exit(road:int,p:Vector2)->Dictionary:
 	var ends:Dictionary={}
 	for i in range(edges.size()):
