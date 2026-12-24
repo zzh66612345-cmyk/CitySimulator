@@ -6,6 +6,7 @@ const GRID_SIZE:=10.0
 const LOTS=preload("res://scripts/road_lots.gd")
 const NETWORK=preload("res://scripts/city_network.gd")
 const UTILITIES=preload("res://scripts/utility_network.gd")
+const ECONOMY=preload("res://scripts/economy.gd")
 const DEMOGRAPHY=preload("res://scripts/demography.gd")
 const PEOPLE=preload("res://scripts/people_view.gd")
 const DEVELOPMENT=preload("res://scripts/development.gd")
@@ -85,6 +86,15 @@ var population_clock:=0.0
 var migrating_zones:=false
 var development_clock:=0.0
 var simulation_paused:=false
+var time_speed:=1
+var economy:=ECONOMY.new()
+var commute_shift:=-1
+var commute_seen:Dictionary={}
+var commute_samples:Array=[]
+var commute_rebuild:=true
+var commuters_started:=0
+var commuters_finished:=0
+var commuters_walked:=0
 var zone_buckets:Dictionary={}
 var pointer_before:Dictionary={}
 var zones:Dictionary={}
@@ -785,7 +795,7 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled}
+	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"time_speed":time_speed}
 
 func restore(data:Dictionary)->void:
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
@@ -797,6 +807,8 @@ func restore(data:Dictionary)->void:
 	migrating_zones=not data.has("development") and not zones.is_empty()
 	development.restore(data.get("development",{}))
 	demography.restore(data.get("demography",{}))
+	economy.restore(data.get("economy",{}),demography)
+	time_speed=clampi(int(data.get("time_speed",1)),0,3)
 	fuel_billed_hour=int(data.get("fuel_billed_hour",-1));fuel_enabled=bool(data.get("fuel_enabled",true))
 	_rebuild()
 
@@ -808,6 +820,7 @@ func _seed_road(path:Array[Vector2],kind:String)->void:
 
 func seed_external_roads()->void:
 	if not roads.is_empty():return
+	economy.initialize(demography)
 	# Free highway traverses the entire east bank; its boundary ends are the gateways.
 	_seed_road([Vector2(1520,-2995),Vector2(1480,-1800),Vector2(1420,-800),Vector2(1420,0),Vector2(1510,1300),Vector2(1600,2995)],"highway_4")
 	_seed_road([Vector2(1420,0),Vector2(1340,45),Vector2(1250,160)],"highway_2")
@@ -1110,14 +1123,14 @@ func _spawn_traffic()->void:
 func _sync_local_traffic()->void:
 	# An empty planned city has NO background city traffic. Arrival cars are drawn
 	# independently by PeopleView from real pending households.
-	var target:=mini(18,ceili(float(demography.total)/10.0))
+	var target:=mini(8,ceili(float(demography.total)/15.0))
 	var eligible:Dictionary={}
 	for h in demography.households.values():
 		var home:Dictionary=demography.homes.get(h.home,{})
 		if not home.is_empty():eligible[int(home.component)]=true
 	for i in range(cars.size()-1,-1,-1):
 		var c:Dictionary=cars[i]
-		if not c.local:continue
+		if not c.local or c.has("commute"):continue
 		var road:int=network.edges[int(c.edge)].road
 		if local_traffic_size>target or not eligible.has(network.component(road)):
 			c.body.queue_free();cars.remove_at(i);local_traffic_size-=1
@@ -1126,7 +1139,7 @@ func _sync_local_traffic()->void:
 		for i in range(network.edges.size()):
 			var r:int=network.edges[i].road
 			if not str(roads[r].kind).begins_with("highway") and eligible.has(network.component(r)):urban_edges.append(i)
-	while local_traffic_size<target and not urban_edges.is_empty():
+	while local_traffic_size<target and cars.size()<60 and not urban_edges.is_empty():
 		var edge_id:int=urban_edges[traffic_rng.randi_range(0,urban_edges.size()-1)]
 		_new_car(edge_id,float(network.edges[edge_id].length)*traffic_rng.randf_range(0.12,0.82),[],0,true)
 		local_traffic_size+=1
@@ -1156,23 +1169,30 @@ func _position_car(car:Dictionary)->void:
 	car.body.rotation.y=atan2(dir.x,dir.y)
 
 func _advance_traffic(delta:float)->void:
-	for car in cars:
+	for i in range(cars.size()-1,-1,-1):
+		var car:Dictionary=cars[i]
 		var edge:Dictionary=network.edges[int(car.edge)]
+		var commuter:=car.has("commute")
+		var last_leg:bool=commuter and int(car.route_pos)==car.route.size()-1
+		var end_distance:float=float(car.destination) if last_leg else float(edge.length)
 		var dir:Vector2=(network.nodes[edge.b]-network.nodes[edge.a]).normalized()
 		var advance:float=delta*float(edge.speed)
-		if car.local and not network.green(edge.b,dir,traffic_clock) and float(edge.length)-float(car.distance)<15.0:advance=0
+		if car.local and not last_leg and not network.green(edge.b,dir,traffic_clock) and float(edge.length)-float(car.distance)<15.0:advance=0
 		for other in cars:
 			if other==car or other.edge!=car.edge:continue
 			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane):continue
 			var gap:float=float(other.distance)-float(car.distance)
 			if gap>0 and gap<6.0:advance=0;break
 		car.distance=float(car.distance)+advance
-		if float(car.distance)>=float(edge.length):
+		if float(car.distance)>=end_distance:
+			if last_leg:
+				car.body.queue_free();cars.remove_at(i);commuters_finished+=1;continue
 			var extra:float=float(car.distance)-float(edge.length)
 			var next:=-1
-			if car.local:next=_local_next(int(car.edge))
+			if commuter:
+				car.route_pos=int(car.route_pos)+1;next=int(car.route[car.route_pos])
+			elif car.local:next=_local_next(int(car.edge))
 			else:
-				# Re-enter only at the external boundary, never jump to a ramp.
 				car.route_pos=(int(car.route_pos)+1)%car.route.size()
 				next=int(car.route[car.route_pos])
 			if next>=0:
@@ -1180,15 +1200,47 @@ func _advance_traffic(delta:float)->void:
 			else:car.distance=maxf(0.0,float(edge.length)-0.2)
 		_position_car(car)
 
+func _sync_commuters()->void:
+	# Sample a bounded number of actual workers, never invent trips in an empty city.
+	var hour:float=demography.hour
+	var evening:=hour>=17.0 and hour<20.0
+	var morning:=hour>=7.0 and hour<10.0
+	if not evening and not morning:return
+	var shift:=demography.day*2+(1 if evening else 0)
+	if shift!=commute_shift:
+		commute_shift=shift;commute_seen.clear();commuters_started=0;commuters_finished=0;commuters_walked=0;commute_rebuild=true
+	if commute_rebuild:
+		commute_samples.clear()
+		# Stratified, stable sample over resident IDs; retain at most 20 per shift.
+		var candidates:Array=[]
+		for household in demography.households.values():
+			var home:Dictionary=demography.homes.get(household.home,{})
+			if home.is_empty():continue
+			for person in household.members:
+				var work:Dictionary=demography.workplaces.get(str(person.get("job","")),{})
+				if work.is_empty():continue
+				var id:=int(person.id)
+				candidates.append({"key":id,"home":home,"work":work,"rank":posmod(id*7919+shift*137,104729)})
+		candidates.sort_custom(func(a,b):return int(a.rank)<int(b.rank))
+		for i in range(mini(20,candidates.size())):commute_samples.append(candidates[i])
+		commute_rebuild=false
+	for sample in commute_samples:
+		var id:int=sample.key
+		var offset:=float(posmod(id*47,90))/60.0
+		if commute_seen.has(id) or hour<(17.0 if evening else 7.0)+offset or cars.size()>=60:continue
+		var a:Dictionary=sample.work if evening else sample.home
+		var b:Dictionary=sample.home if evening else sample.work
+		var route:=network.commute_route(int(a.road),Vector2(a.x,a.z),int(b.road),Vector2(b.x,b.z))
+		commute_seen[id]=true
+		if route.is_empty():continue
+		if float(route.length)<12.0:
+			commuters_walked+=1;continue
+		_new_car(int(route.route[0]),float(route.start),route.route,0,true)
+		cars[-1]["commute"]=id;cars[-1]["destination"]=route.end
+		commuters_started+=1
+
 func _tick_utilities()->void:
-	var slot:=demography.day*24+int(demography.hour)
-	if slot!=fuel_billed_hour:
-		fuel_billed_hour=slot
-		var fuel_cost:=0
-		for i in range(buildings.size()):
-			if buildings[i].kind=="diesel" and int(utilities.facility_state.get(i,{}).get("road",-1))>=0:fuel_cost+=35
-		fuel_enabled=funds>=fuel_cost
-		if fuel_enabled:funds-=fuel_cost
+	economy.settle(self)
 	var before:Array=utilities.road_service.duplicate(true);var old_pollution:Array=utilities.pollution_sites.duplicate(true)
 	var old_pipes:Array=utilities.pipe_power.duplicate()
 	_calculate_water()
@@ -1200,6 +1252,9 @@ func _tick_utilities()->void:
 			var active:bool=utilities.facility_state.get(index,{}).get("active",false)
 			if is_instance_valid(m):m.material_override=_mat(Color("#53bd87") if active else Color("#e1b15e"))
 	changed.emit()
+
+func cycle_speed()->void:
+	time_speed=(time_speed+1)%4;changed.emit()
 
 func advance_development(seconds:float,ignore_demand:bool=true)->void:
 	var allowed:Dictionary={}
@@ -1228,32 +1283,37 @@ func _redraw_development(redraw_complete:bool=true)->void:
 	zone_visual.visible=not is_zone_tool()
 
 func _process(delta:float)->void:
-	if simulation_paused:return
-	development_clock+=minf(delta,0.25)
+	if simulation_paused or time_speed==0:return
+	var elapsed:=minf(delta,0.25)*time_speed
+	development_clock+=elapsed
 	if development_clock>=0.55:
 		var seconds:=development_clock;development_clock=0.0
 		if development.active>0 or development.queued>0:advance_development(seconds,false)
-	population_clock+=minf(delta,0.25)
+	population_clock+=elapsed
 	if population_clock>=0.8:
 		var seconds:=population_clock;population_clock=0.0
 		demography.tick(seconds,development.plots)
+		if demography.arrivals_changed:commute_rebuild=true
 		_sync_local_traffic()
+		_sync_commuters()
+		if economy.slot(demography)>economy.last_slot:_tick_utilities()
 		if not inspected_plot.is_empty():_inspect_plot()
 		else:changed.emit()
-	utility_clock+=minf(delta,0.25)
+	utility_clock+=elapsed
 	if utility_clock>=5.0:
 		utility_clock=0.0
 		if not buildings.is_empty():_tick_utilities()
 	for rotor in wind_rotors:
 		if is_instance_valid(rotor.node):
-			rotor.node.rotate_object_local(Vector3.FORWARD,minf(delta,0.1)*0.92*utilities.wind_factor)
-	if is_instance_valid(people):people.draw_frame(minf(delta,0.15),city_camera,demography,network,terrain,population_clock)
+			rotor.node.rotate_object_local(Vector3.FORWARD,minf(delta,0.1)*time_speed*0.92*utilities.wind_factor)
+	if is_instance_valid(people):people.draw_frame(minf(delta,0.15)*time_speed,city_camera,demography,network,terrain,population_clock)
 	if network.edges.is_empty():return
-	traffic_clock+=minf(delta,0.1)
+	for step in range(time_speed):
+		traffic_clock+=minf(delta,0.1)
+		_advance_traffic(minf(delta,0.1))
 	for head in signal_heads:
 		var green:bool=network.green(head.node,head.dir,traffic_clock)
 		head.green.visible=green;head.red.visible=not green
-	_advance_traffic(minf(delta,0.1))
 	traffic_render_clock+=delta
 	if traffic_render_clock>=0.033:traffic_render_clock=0.0;_redraw_traffic_batch()
 
@@ -1463,6 +1523,7 @@ func _rebuild()->void:
 			parent.remove_child(node);node.queue_free()
 	_find_junctions()
 	network.rebuild(roads,junctions)
+	commute_rebuild=true
 	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
 	_calculate_water()
 	signal_heads.clear();cars.clear();wind_rotors.clear();facility_markers.clear();local_traffic_size=0

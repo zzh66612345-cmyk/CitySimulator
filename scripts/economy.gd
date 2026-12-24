@@ -1,0 +1,82 @@
+extends RefCounted
+## Hourly city budget. New and migrated cities start billing at the next hour.
+const RATE_KEYS:=["res","com","ind"]
+const MAINTENANCE:={"pump":5,"sewage":8,"power":10,"wind":5,"diesel":12,"intake":5,"water_house":7,"outfall":4,"recycling":14}
+var rates:Dictionary={"res":10,"com":10,"ind":10}
+var last_slot:=-1
+var last:Dictionary={}
+var today:Dictionary={}
+var yesterday:Dictionary={}
+var ledger_day:=-1
+var unpaid:=0
+
+func slot(d)->int:return d.day*24+int(d.hour)
+
+func initialize(d)->void:
+	last_slot=slot(d);ledger_day=d.day
+
+func budget(city)->Dictionary:
+	var d=city.demography
+	var commercial:=0;var industrial:=0
+	for household in d.households.values():
+		for person in household.members:
+			var job:Dictionary=d.workplaces.get(str(person.get("job","")),{})
+			if job.is_empty():continue
+			if str(job.kind).begins_with("com") or job.kind=="shop":commercial+=1
+			else:industrial+=1
+	var road_cost:=0.0
+	for i in range(city.roads.size()):
+		var road:Dictionary=city.roads[i]
+		if road.get("starter",false):continue
+		road_cost+=city.network.route_length(city.network.road_paths[i])*(0.014 if str(road.kind).begins_with("highway") else 0.008)*float(road.width)/12.0
+	for pipe in city.pipes:
+		road_cost+=Vector2(float(pipe.a[0]),float(pipe.a[1])).distance_to(Vector2(float(pipe.b[0]),float(pipe.b[1])))*0.004
+	var service:=0;var fuel:=0
+	for i in range(city.buildings.size()):
+		var kind:String=city.buildings[i].kind
+		service+=int(MAINTENANCE.get(kind,0))
+		if kind=="diesel" and int(city.utilities.facility_state.get(i,{}).get("road",-1))>=0:fuel+=35
+	var b:Dictionary={"res":roundi(float(d.total)*0.9*float(rates.res)/10.0),"com":roundi(float(commercial)*3.5*float(rates.com)/10.0),"ind":roundi(float(industrial)*4.0*float(rates.ind)/10.0),"roads":ceili(road_cost),"services":service,"fuel":fuel}
+	b.income=int(b.res)+int(b.com)+int(b.ind)
+	b.expenses=int(b.roads)+int(b.services)+fuel
+	b.net=int(b.income)-int(b.expenses)
+	return b
+
+func settle(city)->bool:
+	var now:=slot(city.demography)
+	if last_slot<0:initialize(city.demography);return false
+	if now<=last_slot:return false
+	# Normal play steps less than one hour. Catch up safely if the clock is advanced.
+	var b:=budget(city)
+	for hour_slot in range(maxi(last_slot+1,now-23),now+1):
+		var day:=int(hour_slot/24)
+		if ledger_day!=day:yesterday=today.duplicate();today.clear();ledger_day=day
+		var available:int=city.funds+int(b.income)
+		city.fuel_enabled=available>=int(b.fuel)
+		var fuel_paid:int=int(b.fuel) if city.fuel_enabled else 0
+		var upkeep:int=int(b.roads)+int(b.services)
+		var upkeep_paid:=mini(upkeep,maxi(0,available-fuel_paid))
+		var paid:=fuel_paid+upkeep_paid
+		var missed:int=int(b.expenses)-paid
+		unpaid+=missed
+		city.funds=clampi(available-paid,0,100000000)
+		last=b.duplicate();last["paid"]=paid;last["unpaid"]=missed;last["net"]=int(b.income)-paid
+		for key in last:today[key]=int(today.get(key,0))+int(last[key])
+	last_slot=now
+	city.fuel_billed_hour=now
+	return true
+
+func set_rate(key:String,rate:int)->void:
+	if RATE_KEYS.has(key):rates[key]=clampi(rate,0,20)
+
+func snapshot()->Dictionary:
+	return {"rates":rates.duplicate(),"last_slot":last_slot,"last":last.duplicate(),"today":today.duplicate(),"yesterday":yesterday.duplicate(),"ledger_day":ledger_day,"unpaid":unpaid}
+
+func restore(data:Dictionary,d)->void:
+	initialize(d);last.clear();today.clear();yesterday.clear();unpaid=0
+	for key in RATE_KEYS:set_rate(key,int(data.get("rates",{}).get(key,10)))
+	if data.is_empty():return
+	last_slot=mini(slot(d),int(data.get("last_slot",last_slot)))
+	ledger_day=int(data.get("ledger_day",d.day))
+	last=data.get("last",{}).duplicate();today=data.get("today",{}).duplicate();yesterday=data.get("yesterday",{}).duplicate()
+	unpaid=maxi(0,int(data.get("unpaid",0)))

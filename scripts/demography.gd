@@ -100,10 +100,10 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:bool=false,air_pollution:float=0.0)->void:
 	var road:=int(p.road)
 	var route:Array[Vector2]=network.arrival_route(road,Vector2(p.x,p.z))
-	homes[id]={"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[2]}
+	homes[id]={"capacity":cap,"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[2]}
 
 func _add_job(id:String,p:Dictionary,cap:int,network)->void:
-	workplaces[id]={"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"road":p.road}
+	workplaces[id]={"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
 
 func _assign_jobs()->void:
 	var free:Dictionary={}
@@ -115,11 +115,11 @@ func _assign_jobs()->void:
 			var age:float=person.age
 			var selected:String=person.get("job","")
 			if age<18 or age>=65:selected=""
-			elif not workplaces.has(selected) or int(free.get(selected,0))<=0 or workplaces[selected].component!=home.component:
+			elif not workplaces.has(selected) or int(free.get(selected,0))<=0 or int(home.commute)<0 or workplaces[selected].commute!=home.commute:
 				selected=""
 				var best:=INF
 				for id in workplaces:
-					if int(free[id])<=0 or workplaces[id].component!=home.component:continue
+					if int(free[id])<=0 or int(home.commute)<0 or workplaces[id].commute!=home.commute:continue
 					var job:Dictionary=workplaces[id]
 					var dist:=Vector2(home.x,home.z).distance_squared_to(Vector2(job.x,job.z))
 					if dist<best:best=dist;selected=id

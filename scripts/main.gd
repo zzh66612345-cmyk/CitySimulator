@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.8"
+const VERSION := "0.9"
 const ICONS=preload("res://scripts/toolbar_icons.gd")
 
 var world: Node3D
@@ -35,6 +35,7 @@ var straight_button:Button
 var curve_button:Button
 var city_status: Label
 var date_status:Label
+var speed_button:Button
 var demand_bars:Array=[]
 var sky_material:ShaderMaterial
 var game_env:Environment
@@ -359,8 +360,11 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	top.add_child(_button("菜单",pause_menu))
 	var population_button:=_button("人口",show_population)
 	top.add_child(population_button)
+	top.add_child(_button("财政",show_finance))
 	var date_panel:=_panel(Color(0.05,0.13,0.16,0.78))
 	date_status=_label("",17);date_panel.add_child(date_status);top.add_child(date_panel)
+	speed_button=_button("1×",func():construction.cycle_speed();save_game(true))
+	speed_button.custom_minimum_size.x=68;top.add_child(speed_button)
 	var space := Control.new()
 	space.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 	space.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -571,6 +575,7 @@ func _refresh_construction()->void:
 	var residents=construction.demography
 	city_status.text="资金 %d · 人口 %d/%d\n就业 %d/%d · 迁入途中 %d 户\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d · 待建 %d · 完工 %d"%[construction.funds,residents.total,construction.population,residents.employed,residents.working,residents.pending.size(),construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
 	if is_instance_valid(date_status):date_status.text="第 %d 天  %02d:%02d"%[residents.day,int(residents.hour),int(fposmod(residents.hour,1.0)*60)]
+	if is_instance_valid(speed_button):speed_button.text="暂停" if construction.time_speed==0 else "%d×"%construction.time_speed
 	for i in range(demand_bars.size()):demand_bars[i].value=residents.demand[i]
 
 	city_hud.reset_size()
@@ -629,7 +634,7 @@ func _on_map_tap(screen:Vector2)->void:
 func save_game(quiet:bool=false) -> bool:
 	if not is_instance_valid(camera):
 		return false
-	var ok := _write_json(SAVE_PATH,{"schema":5,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
+	var ok := _write_json(SAVE_PATH,{"schema":6,"map":"river_valley_6km","camera":camera.snapshot(),"construction":construction.snapshot() if is_instance_valid(construction) else {}})
 	if ok and not quiet:
 		_log("游戏已保存")
 	return ok
@@ -644,12 +649,13 @@ func load_game() -> void:
 
 func show_population()->void:
 	var d=construction.demography
-	var col:=_new_dialog(490,485)
+	var col:=_new_dialog(540,550)
 	col.add_child(_label("人口与城市需求",29))
 	col.add_child(_label("人口 %d / %d     家庭 %d 户"%[d.total,construction.population,d.households.size()],22))
 	col.add_child(_label("儿童 %d   青少年 %d   成年 %d   老年 %d"%[d.ages.x,d.ages.y,d.ages.z,d.ages.w],17))
 	col.add_child(_label("就业 %d / %d   岗位 %d   幸福度 %d%%"%[d.employed,d.working,d.jobs,d.satisfaction],17))
 	col.add_child(_label("迁入 %d   迁出 %d   出生 %d   死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],17))
+	col.add_child(_label("本轮通勤抽样：驾车 %d  到达 %d  步行 %d"%[construction.commuters_started,construction.commuters_finished,construction.commuters_walked],17))
 	col.add_child(_label("外部入口 %d   途中家庭 %d   可入住容量 %d"%[d.gateway_count,d.pending.size(),d.accessible_capacity],17))
 	col.add_child(_label("住宅 %d%%     商业 %d%%     工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
 	if not d.households.is_empty():
@@ -660,6 +666,36 @@ func show_population()->void:
 			col.add_child(_label("健康 %d%%    幸福 %d%%    家庭 %d 人"%[int(resident.health),int(resident.happy),family.members.size()],17))
 	else:col.add_child(_label("先连通高速、建住宅并接入供水供电",17))
 	col.add_child(_button("返回",close_dialog))
+
+func show_finance()->void:
+	var col:=_new_dialog(630,585)
+	var e=construction.economy
+	col.add_child(_label("城市财政",30))
+	col.add_child(_label("国库  %d   ·   小时预算（预估）"%construction.funds,21))
+	var summary:=_label("",20);col.add_child(summary)
+	var costs:=_label("",18);col.add_child(costs)
+	var net:=_label("",22);col.add_child(net)
+	var update_budget:=func():
+		var b:Dictionary=e.budget(construction)
+		summary.text="住宅税 +%d   商业税 +%d   工业税 +%d"%[b.res,b.com,b.ind]
+		costs.text="道路维护 %d   公共设施 %d   柴油燃料 %d"%[b.roads,b.services,b.fuel]
+		net.text="收入 %d  ·  支出 %d  ·  净额 %+d / 小时"%[b.income,b.expenses,b.net]
+		net.modulate=Color("#96e3af") if int(b.net)>=0 else Color("#f3b17d")
+	update_budget.call()
+	col.add_child(_label("税率调整",19))
+	var names:Dictionary={"res":"住宅","com":"商业","ind":"工业"}
+	for key in ["res","com","ind"]:
+		var row:=HBoxContainer.new();row.add_theme_constant_override("separation",14)
+		var name_label:=_label(names[key],20);name_label.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		row.add_child(name_label)
+		var value:=_label("%d%%"%int(e.rates[key]),20);value.custom_minimum_size.x=66;value.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+		var minus:=_button("−",func():e.set_rate(key,int(e.rates[key])-1);value.text="%d%%"%int(e.rates[key]);update_budget.call())
+		var plus:=_button("+",func():e.set_rate(key,int(e.rates[key])+1);value.text="%d%%"%int(e.rates[key]);update_budget.call())
+		minus.custom_minimum_size=Vector2(70,42);plus.custom_minimum_size=Vector2(70,42)
+		row.add_child(minus);row.add_child(value);row.add_child(plus);col.add_child(row)
+	col.add_child(_label("今日已结算：收入 %d   实付 %d   净额 %+d"%[int(e.today.get("income",0)),int(e.today.get("paid",0)),int(e.today.get("net",0))],18))
+	col.add_child(_label("累计未支付维护及燃料 %d · 建设费用另计"%e.unpaid,17))
+	col.add_child(_button("完成",func():save_game(true);close_dialog()))
 
 func pause_menu() -> void:
 	var col := _new_dialog(335,310)
@@ -1006,6 +1042,8 @@ func _self_test() -> void:
 	for i in range(16):construction.advance_development(55.0)
 	assert(construction.demography.jobs>0 and construction.demography.employed>0)
 	var expected_residents:int=construction.demography.total
+	_test_v09_economy_and_commute()
+
 	assert(save_game())
 	show_menu();load_game()
 	assert(construction.demography.total==expected_residents and construction.network.gateways.size()==2)
@@ -1019,6 +1057,58 @@ func _self_test() -> void:
 	show_menu()
 	print("CITY_SELF_TEST_OK")
 	get_tree().quit()
+
+func _test_v09_economy_and_commute()->void:
+	var c=construction
+	var e=c.economy
+	var estimate:Dictionary=e.budget(c)
+	assert(estimate.res>0 and estimate.ind>0 and estimate.expenses>0)
+	var before:int=c.funds
+	e.last_slot=e.slot(c.demography)-1
+	assert(e.settle(c))
+	assert(c.funds==before+int(estimate.net))
+	assert(not e.settle(c) and c.funds==before+int(estimate.net))
+	e.set_rate("res",15)
+	assert(e.budget(c).res>estimate.res)
+	e.set_rate("res",10)
+	var selected:Dictionary={}
+	for family in c.demography.households.values():
+		for person in family.members:
+			if not str(person.job).is_empty():
+				selected={"home":c.demography.homes[family.home],"job":c.demography.workplaces[person.job]};break
+		if not selected.is_empty():break
+	assert(not selected.is_empty())
+	var h:Dictionary=selected.home;var j:Dictionary=selected.job
+	var route:Dictionary=c.network.commute_route(h.road,Vector2(h.x,h.z),j.road,Vector2(j.x,j.z))
+	assert(not route.is_empty())
+	for i in range(route.route.size()-1):
+		assert(c.network.edges[route.route[i]].b==c.network.edges[route.route[i+1]].a)
+	assert(not c.network.commute_route(j.road,Vector2(j.x,j.z),h.road,Vector2(h.x,h.z)).is_empty())
+	var old_hour:float=c.demography.hour
+	c.demography.hour=8.65;c._sync_commuters()
+	assert(c.commuters_started+c.commuters_walked>0)
+	# Verify a 100 m commuting journey uses a real directed street edge and stops at its destination.
+	var longer:Dictionary=c.network.commute_route(2,Vector2(1000,160),2,Vector2(1100,160))
+	assert(not longer.is_empty() and longer.length>=99.0)
+	c._new_car(int(longer.route[0]),float(longer.start),longer.route,0,true)
+	var motor:Dictionary=c.cars[-1];motor["commute"]=-100;motor["destination"]=longer.end
+	var completed_before:int=c.commuters_finished
+	for i in range(160):
+		c.traffic_clock+=0.2;c._advance_traffic(0.2)
+	assert(c.commuters_finished>completed_before)
+	c.demography.hour=old_hour
+	var directed=c.NETWORK.new()
+	directed.rebuild([{"a":[0,0],"b":[100,0],"kind":"road_one","width":8.0}],[])
+	assert(not directed.commute_route(0,Vector2(10,0),0,Vector2(90,0)).is_empty())
+	assert(directed.commute_route(0,Vector2(90,0),0,Vector2(10,0)).is_empty())
+	assert(directed.commute_component(0,Vector2(10,0))==-1)
+	c.time_speed=0;c._process(0.25);assert(c.demography.hour==old_hour)
+	c.cycle_speed();assert(c.time_speed==1)
+	var saved:Dictionary=e.snapshot()
+	var copy=c.ECONOMY.new();copy.restore(saved,c.demography)
+	assert(copy.rates==e.rates and copy.today==e.today and copy.last_slot==e.last_slot)
+	show_finance();close_dialog()
+	print("CITY_V09_ECONOMY_COMMUTE_OK")
 
 func _test_v08_facilities()->void:
 	start_game({}, {}, true)
@@ -1065,9 +1155,12 @@ func _test_v08_facilities()->void:
 	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty())
 	assert(c.demography.accessible_capacity==12)
 	var before_fuel:int=c.funds
-	c.fuel_billed_hour=-1;c._tick_utilities()
-	assert(c.funds==before_fuel-35)
-	c._tick_utilities();assert(c.funds==before_fuel-35)
+	c.economy.last_slot=c.economy.slot(c.demography)-1
+	var upkeep:Dictionary=c.economy.budget(c)
+	assert(upkeep.fuel==35 and upkeep.income==0)
+	c._tick_utilities()
+	assert(c.funds==before_fuel-int(upkeep.expenses))
+	c._tick_utilities();assert(c.funds==before_fuel-int(upkeep.expenses))
 	for i in range(48):c.demography.tick(3.1,c.development.plots)
 	assert(c.demography.total>0)
 	c._sync_local_traffic();assert(c.local_traffic_size>0)
@@ -1218,4 +1311,7 @@ func _preview() -> void:
 	loc=construction.buildings[5];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=115;camera.yaw=0.4;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-recycling.png")
+	show_finance()
+	await get_tree().create_timer(1).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v09-finance.png")
 	get_tree().quit()

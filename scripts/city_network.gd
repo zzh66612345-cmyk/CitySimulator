@@ -11,6 +11,8 @@ var parents:Array[int]=[]
 var road_paths:Array=[]
 var roads:Array=[]
 var signals:Dictionary={}
+var road_edges:Dictionary={}
+var directed_component:Dictionary={}
 
 func _node(p:Vector2)->int:
 	var k:=Vector2i(roundi(p.x*4),roundi(p.y*4))
@@ -38,9 +40,11 @@ func _edge(a:int,b:int,road:int)->void:
 	var id:=edges.size()
 	edges.append({"a":a,"b":b,"road":road,"length":nodes[a].distance_to(nodes[b]),"speed":22.0 if str(roads[road].kind).begins_with("highway") else 10.0})
 	outgoing[a].append(id)
+	if not road_edges.has(road):road_edges[road]=[]
+	road_edges[road].append(id)
 
 func rebuild(input:Array,junctions:Array)->void:
-	nodes.clear();node_keys.clear();edges.clear();outgoing.clear();approaches.clear();signals.clear();road_paths.clear();parents.clear();road_components.clear()
+	nodes.clear();node_keys.clear();edges.clear();outgoing.clear();approaches.clear();signals.clear();road_paths.clear();parents.clear();road_components.clear();road_edges.clear();directed_component.clear()
 	roads=input
 	var junction_nodes:Dictionary={}
 	for j in junctions:
@@ -81,6 +85,7 @@ func rebuild(input:Array,junctions:Array)->void:
 		if urban>=3 and urban==arms.size():
 			signals[id]={"axis":arms[0].dir,"arms":arms}
 	_external_routes()
+	_directed_components()
 
 func nearest(p:Vector2,max_distance:float,urban_only:bool=false)->int:
 	var dist:=max_distance
@@ -193,4 +198,76 @@ func through_routes()->Array:
 			var edge_id:int=visited[cursor]
 			route.push_front(edge_id);cursor=edges[edge_id].a
 		if not route.is_empty():result.append(route)
+	return result
+
+## Strong connectivity: households must be able to commute in BOTH directions.
+func _directed_components()->void:
+	var reverse:Dictionary={}
+	for edge in edges:
+		if not reverse.has(edge.b):reverse[edge.b]=[]
+		reverse[edge.b].append(edge.a)
+	var visited:Dictionary={};var order:Array[int]=[]
+	for start in range(nodes.size()):
+		if visited.has(start):continue
+		var stack:Array=[Vector2i(start,0)];visited[start]=true
+		while not stack.is_empty():
+			var frame:Vector2i=stack[-1];var links:Array=outgoing[frame.x]
+			if frame.y>=links.size():order.append(frame.x);stack.pop_back();continue
+			stack[-1]=Vector2i(frame.x,frame.y+1)
+			var next:int=edges[links[frame.y]].b
+			if not visited.has(next):visited[next]=true;stack.append(Vector2i(next,0))
+	order.reverse()
+	for start in order:
+		if directed_component.has(start):continue
+		var stack:Array[int]=[start];directed_component[start]=start
+		while not stack.is_empty():
+			var node:int=stack.pop_back()
+			for prev in reverse.get(node,[]):
+				if not directed_component.has(prev):directed_component[prev]=start;stack.append(prev)
+
+func frontage(road:int,p:Vector2)->Array:
+	var result:Array=[];var best:=INF
+	for id in road_edges.get(road,[]):
+		var e:Dictionary=edges[id]
+		var q:=Geometry2D.get_closest_point_to_segment(p,nodes[e.a],nodes[e.b])
+		var d:=q.distance_to(p)
+		if d<best-0.05:best=d;result.clear()
+		if d<=best+0.05:result.append({"edge":id,"distance":nodes[e.a].distance_to(q)})
+	return result
+
+func commute_component(road:int,p:Vector2)->int:
+	for st in frontage(road,p):
+		var e:Dictionary=edges[st.edge]
+		var comp:=int(directed_component.get(e.a,-1))
+		if comp>=0 and comp==int(directed_component.get(e.b,-2)):return comp
+	return -1
+
+## Actual directed edge sequence with start and end positions on roadside frontage.
+func commute_route(road_a:int,point_a:Vector2,road_b:int,point_b:Vector2)->Dictionary:
+	var starts:=frontage(road_a,point_a);var ends:=frontage(road_b,point_b)
+	var best:=INF;var result:Dictionary={}
+	for st in starts:
+		var first:Dictionary=edges[st.edge]
+		var queue:Array[int]=[first.b];var parent:Dictionary={first.b:-1};var head:=0
+		while head<queue.size():
+			var node:int=queue[head];head+=1
+			for id in outgoing[node]:
+				var next:int=edges[id].b
+				if not parent.has(next):parent[next]=id;queue.append(next)
+		for en in ends:
+			var last:Dictionary=edges[en.edge]
+			var route:Array=[st.edge]
+			var distance:=0.0
+			if st.edge==en.edge and float(en.distance)>=float(st.distance):
+				distance=float(en.distance)-float(st.distance)
+			elif parent.has(last.a):
+				var middle:Array=[];var cursor:int=last.a
+				while int(parent[cursor])>=0:
+					var id:int=parent[cursor];middle.push_front(id);cursor=edges[id].a
+				route.append_array(middle);route.append(en.edge)
+				distance=float(first.length)-float(st.distance)+float(en.distance)
+				for id in middle:distance+=float(edges[id].length)
+			else:continue
+			if distance<best:
+				best=distance;result={"route":route,"start":st.distance,"end":en.distance,"length":distance}
 	return result
