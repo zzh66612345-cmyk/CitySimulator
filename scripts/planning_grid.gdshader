@@ -1,26 +1,30 @@
 shader_type spatial;
 render_mode diffuse_burley;
-uniform bool show_grid = true;
 varying vec3 world_pos;
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
-float grid_line(vec2 p, float step_size, float thickness) {
-	vec2 cell = p / step_size;
-	vec2 derivative = max(fwidth(cell), vec2(0.00001));
-	vec2 dist = abs(fract(cell + 0.5) - 0.5);
-	vec2 coverage = 1.0 - smoothstep(derivative * thickness, derivative * (thickness + 0.7), dist);
-	float fade = 1.0 - smoothstep(0.10, 0.30, max(derivative.x, derivative.y));
-	return max(coverage.x, coverage.y) * fade;
+float hash21(vec2 p) {
+	p = fract(p * vec2(0.1031, 0.1030));
+	p += dot(p, p.yx + 33.33);
+	return fract((p.x + p.y) * p.x);
+}
+float noise2(vec2 p) {
+	vec2 i = floor(p), f = fract(p);
+	vec2 u = f*f*(3.0-2.0*f);
+	return mix(mix(hash21(i), hash21(i+vec2(1,0)), u.x),
+	           mix(hash21(i+vec2(0,1)), hash21(i+vec2(1,1)), u.x), u.y);
 }
 void fragment() {
+	vec2 p = world_pos.xz;
+	float pixel = max(length(dFdx(p)), length(dFdy(p)));
+	float large = noise2(p*0.035);
+	float medium = noise2(p*0.26) * (1.0-smoothstep(2.0,7.0,pixel));
+	float fine = noise2(p*1.3) * (1.0-smoothstep(0.35,1.6,pixel));
 	vec3 base = COLOR.rgb;
-	if (show_grid && world_pos.y > 9.55) {
-		float small = grid_line(world_pos.xz, 20.0, 0.42) * 0.28;
-		float medium = grid_line(world_pos.xz, 100.0, 0.65) * 0.42;
-		float large = grid_line(world_pos.xz, 500.0, 0.85) * 0.54;
-		base = mix(base, vec3(0.77, 0.87, 0.72), max(small, max(medium, large)));
-	}
+	base *= 0.91 + large*0.18 + medium*0.10 + fine*0.075;
+	float dry = smoothstep(0.64,0.91,large) * smoothstep(10.0,18.0,world_pos.y);
+	base = mix(base, base*vec3(1.14,1.04,0.86),dry*0.40);
 	ALBEDO = base;
-	ROUGHNESS = 0.95;
+	ROUGHNESS = 0.97;
 }

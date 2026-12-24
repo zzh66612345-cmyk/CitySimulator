@@ -13,8 +13,12 @@ var terrain_material := ShaderMaterial.new()
 var tree_count: int = 0
 var terrain_tiles: int = 0
 var tree_groups: Array[Dictionary] = []
+var ground_groups:Array[Dictionary]=[]
 var tree_material := StandardMaterial3D.new()
 var had_clearance:=false
+const GRID_COUNT:=6*RES+1
+var surface_x:=PackedFloat32Array()
+var surface_y:=PackedFloat32Array()
 
 func _ready() -> void:
 	noise.seed = 10327
@@ -27,6 +31,7 @@ func _ready() -> void:
 	_build_terrain()
 	_build_river()
 	_build_vegetation()
+	_build_ground_details()
 
 func river_x(z: float) -> float:
 	return 510.0 * sin(z / 1020.0) + 215.0 * sin(z / 530.0 + 0.7) - 440.0
@@ -56,8 +61,8 @@ func _terrain_color(x: float, z: float, h: float, normal: Vector3) -> Color:
 	var shore: float = abs(x-river_x(z))-river_width(z)
 	var n: float = noise.get_noise_2d(x*3.7,z*3.7) * 0.5 + 0.5
 	var f: float = detail.get_noise_2d(x,z) * 0.5 + 0.5
-	var color: Color = Color("#375628").lerp(Color("#77964a"), n)
-	color = color.lerp(Color("#54763c"), f * 0.28)
+	var color: Color = Color("#3d6031").lerp(Color("#8aa45d"), n)
+	color = color.lerp(Color("#587a40"), f * 0.24)
 	if h > 220.0:
 		color = color.lerp(Color("#696b58"), smoothstep(220.0,510.0,h)*0.55)
 	if normal.y < 0.88:
@@ -82,7 +87,37 @@ func _mesh_x(index:int,z:float) -> float:
 		return lerpf(outer,shore,float(k-(half_count-20))/12.0)
 	return lerpf(shore,center,float(k-(half_count-8))/8.0)
 
+# Exact interpolation of the rendered triangles, rather than the continuous noise
+# formula: buildings, vegetation and road surfaces use the same mesh ground.
+func surface_height_at(x:float,z:float)->float:
+	if surface_y.is_empty():return height_at(x,z)
+	var rz:=clampf((z+HALF)/SIZE*(GRID_COUNT-1),0.0,float(GRID_COUNT-1))
+	var row:=mini(int(rz),GRID_COUNT-2)
+	var t:=rz-row
+	var arow:=row*GRID_COUNT;var brow:=(row+1)*GRID_COUNT
+	var lo:=0;var hi:=GRID_COUNT-1
+	while hi-lo>1:
+		var mid:=(lo+hi)/2
+		var sx:=lerpf(surface_x[arow+mid],surface_x[brow+mid],t)
+		if x<sx:hi=mid
+		else:lo=mid
+	var xl:=lerpf(surface_x[arow+lo],surface_x[brow+lo],t)
+	var xr:=lerpf(surface_x[arow+hi],surface_x[brow+hi],t)
+	var xd:=lerpf(surface_x[arow+hi],surface_x[brow+lo],t)
+	var yl:=lerpf(surface_y[arow+lo],surface_y[brow+lo],t)
+	var yr:=lerpf(surface_y[arow+hi],surface_y[brow+hi],t)
+	var yd:=lerpf(surface_y[arow+hi],surface_y[brow+lo],t)
+	if x<=xd:return lerpf(yl,yd,clampf((x-xl)/maxf(xd-xl,0.00001),0,1))
+	return lerpf(yd,yr,clampf((x-xd)/maxf(xr-xd,0.00001),0,1))
+
 func _build_terrain() -> void:
+	surface_x.resize(GRID_COUNT*GRID_COUNT);surface_y.resize(GRID_COUNT*GRID_COUNT)
+	for row in range(GRID_COUNT):
+		var z:float=-HALF+float(row)*SIZE/(GRID_COUNT-1)
+		for col in range(GRID_COUNT):
+			var x:=_mesh_x(col,z)
+			surface_x[row*GRID_COUNT+col]=x
+			surface_y[row*GRID_COUNT+col]=height_at(x,z)
 	for tz in range(6):
 		for tx in range(6):
 			var vertices := PackedVector3Array()
@@ -93,8 +128,9 @@ func _build_terrain() -> void:
 			for iz in range(RES+1):
 				for ix in range(RES+1):
 					var z := origin.y+float(iz)*TILE/RES
-					var x := _mesh_x(tx*RES+ix,z)
-					var h := height_at(x,z)
+					var index:=(tz*RES+iz)*GRID_COUNT+tx*RES+ix
+					var x := surface_x[index]
+					var h := surface_y[index]
 					var n := _normal_at(x,z,5.0)
 					vertices.append(Vector3(x,h,z))
 					normals.append(n)
@@ -190,7 +226,7 @@ func _build_vegetation() -> void:
 		var species:=1 if rng.randf()<0.34 else 0
 		var height:=rng.randf_range(15.0,29.0) if species==0 else rng.randf_range(18.0,32.0)
 		var rotation:=Basis(Vector3.UP,rng.randf_range(0,TAU))
-		var xf:=Transform3D(rotation.scaled(Vector3(height,height,height)),Vector3(x,h-0.15,z))
+		var xf:=Transform3D(rotation.scaled(Vector3(height,height,height)),Vector3(x,surface_height_at(x,z)-0.20,z))
 		var gx:=clampi(int((x+HALF)/500.0),0,11)
 		var gz:=clampi(int((z+HALF)/500.0),0,11)
 		var key:=Vector3i(gx,gz,species)
@@ -211,7 +247,42 @@ func _build_vegetation() -> void:
 		group["detail"]=false
 		tree_groups.append(group)
 
+func _build_ground_details()->void:
+	# Low-poly shoreline reeds and sparse small rocks, batched into only two draws.
+	var rng:=RandomNumberGenerator.new();rng.seed=84132
+	var rocks:=SphereMesh.new();rocks.radius=0.5;rocks.height=0.65;rocks.radial_segments=6;rocks.rings=2
+	var reed_v:=PackedVector3Array();var reed_i:=PackedInt32Array();var reed_n:=PackedVector3Array()
+	var reed_c:=PackedColorArray()
+	for k in range(7):
+		var angle:=TAU*float(k)/7.0
+		var a:=Vector3(cos(angle),0,sin(angle))*0.23
+		var side:=Vector3(-sin(angle),0,cos(angle))*0.07
+		var tip:=a*2+Vector3(0,0.6+0.32*sin(k*2.1),0)
+		var i:=reed_v.size()
+		reed_v.append_array(PackedVector3Array([a-side,a+side,tip]))
+		for j in range(3):
+			reed_n.append(Vector3.UP);reed_c.append(Color("#819951") if j==2 else Color("#4b6136"))
+		reed_i.append_array(PackedInt32Array([i,i+1,i+2,i+2,i+1,i]))
+	var arr:=[];arr.resize(Mesh.ARRAY_MAX);arr[Mesh.ARRAY_VERTEX]=reed_v;arr[Mesh.ARRAY_NORMAL]=reed_n;arr[Mesh.ARRAY_COLOR]=reed_c;arr[Mesh.ARRAY_INDEX]=reed_i
+	var reeds:=ArrayMesh.new();reeds.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr)
+	for type in range(2):
+		var transforms:Array=[];var colors:Array=[]
+		for j in range(960 if type==0 else 1150):
+			var z:=rng.randf_range(-HALF+10,HALF-10)
+			var x:=rng.randf_range(-HALF+10,HALF-10)
+			if type==1:x=river_x(z)+(river_width(z)+rng.randf_range(13,50))*(1.0 if rng.randf()>0.5 else -1.0)
+			var h:=surface_height_at(x,z)
+			if h<WATER_LEVEL+0.5 or h>425:continue
+			var scale:=rng.randf_range(0.8,2.9) if type==0 else rng.randf_range(1.5,3.4)
+			var xf:=Transform3D(Basis(Vector3.UP,rng.randf_range(0,TAU)).scaled(Vector3(scale,scale,scale)),Vector3(x,h+0.06,z))
+			transforms.append(xf)
+			colors.append(Color("#868778").lerp(Color("#b6b09a"),rng.randf()) if type==0 else Color.WHITE)
+		var instance:=_mesh_batch(rocks if type==0 else reeds,transforms,colors)
+		instance.visible=false
+		ground_groups.append({"instance":instance,"transforms":transforms})
+
 func update_tree_lod(focus:Vector3,distance:float) -> void:
+	for ground in ground_groups:ground.instance.visible=distance<1100.0
 	for group in tree_groups:
 		var threshold:=800.0 if bool(group.detail) else 700.0
 		var close:bool=distance<(1050.0 if bool(group.detail) else 900.0) and Vector2(focus.x,focus.z).distance_to(group.center)<threshold
@@ -219,9 +290,6 @@ func update_tree_lod(focus:Vector3,distance:float) -> void:
 			group.detail=close
 			group.far.visible=not close
 			group.near.visible=close
-
-func set_grid_visible(visible:bool)->void:
-	terrain_material.set_shader_parameter("show_grid",visible)
 
 func clear_construction(roads:Array,buildings:Array) -> void:
 	if roads.is_empty() and buildings.is_empty() and not had_clearance:
@@ -254,3 +322,18 @@ func clear_construction(roads:Array,buildings:Array) -> void:
 				tr.origin.y=-500
 			group.far.multimesh.set_instance_transform(j,tr)
 			group.near.multimesh.set_instance_transform(j,tr)
+	# Keep small ground props out of placed buildings and road corridors.
+	for group in ground_groups:
+		for j in range(group.transforms.size()):
+			var tr:Transform3D=group.transforms[j]
+			var p:=Vector2(tr.origin.x,tr.origin.z)
+			var cleared:=false
+			for corridor in corridors:
+				if corridor.bounds.has_point(p) and p.distance_to(Geometry2D.get_closest_point_to_segment(p,corridor.a,corridor.b))<corridor.r:
+					cleared=true;break
+			if not cleared:
+				for building in buildings:
+					if p.distance_to(Vector2(float(building.x),float(building.z)))<float(building.radius)+4:
+						cleared=true;break
+			if cleared:tr.origin.y=-500
+			group.instance.multimesh.set_instance_transform(j,tr)

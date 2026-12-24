@@ -2,6 +2,7 @@ extends Camera3D
 signal map_tapped(position: Vector2)
 signal road_pointer(phase:String,position:Vector2)
 var road_edit:=false
+var view_mode:="auto"
 var multi_gesture:=false
 var touch_start := Vector2.ZERO
 var tap_allowed := false
@@ -26,13 +27,29 @@ func update_pose() -> void:
 	focus.x = clampf(focus.x,-2900.0,2900.0)
 	focus.z = clampf(focus.z,-2900.0,2900.0)
 	if is_instance_valid(terrain_ref):
-		focus.y = terrain_ref.height_at(focus.x,focus.z) + 8.0
-	distance = clampf(distance,75.0,8500.0)
+		focus.y = terrain_ref.surface_height_at(focus.x,focus.z) + 6.0
+	distance = clampf(distance,55.0,8500.0)
 	if is_instance_valid(terrain_ref):
 		terrain_ref.update_tree_lod(focus,distance)
-	pitch = clampf(pitch,deg_to_rad(30.0),deg_to_rad(82.0))
+	match view_mode:
+		"auto":
+			var angle:=lerpf(39.0,65.0,smoothstep(220.0,3200.0,distance))
+			pitch=deg_to_rad(maxf(angle,69.0) if road_edit else angle)
+		"plan":pitch=deg_to_rad(81.0)
+		"street":pitch=deg_to_rad(35.0)
+	pitch = clampf(pitch,deg_to_rad(30.0),deg_to_rad(83.0))
 	position = focus + Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))*distance
 	look_at(focus,Vector3.UP)
+
+func set_road_edit(enabled:bool)->void:
+	if road_edit==enabled:return
+	road_edit=enabled
+	update_pose()
+
+func cycle_view()->String:
+	view_mode="plan" if view_mode in ["auto","manual"] else ("street" if view_mode=="plan" else "auto")
+	update_pose()
+	return view_mode
 
 func pan(delta: Vector2) -> void:
 	var scale := distance * 0.00165 * 720.0 / maxf(get_viewport().get_visible_rect().size.y,1.0)
@@ -130,11 +147,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			else:pan(event.relative)
 		elif drag_button == MOUSE_BUTTON_RIGHT:
 			yaw -= event.relative.x*0.006
+			view_mode="manual"
 			pitch += event.relative.y*0.004
 			update_pose()
 
 func snapshot() -> Dictionary:
-	return {"x":focus.x,"z":focus.z,"distance":distance,"yaw":yaw,"pitch":pitch}
+	return {"x":focus.x,"z":focus.z,"distance":distance,"yaw":yaw,"pitch":pitch,"view_mode":view_mode}
 
 func restore(data: Dictionary) -> void:
 	focus.x = float(data.get("x",350))
@@ -142,6 +160,7 @@ func restore(data: Dictionary) -> void:
 	distance = float(data.get("distance",4700))
 	yaw = float(data.get("yaw",deg_to_rad(22.0)))
 	pitch = float(data.get("pitch",deg_to_rad(57.0)))
+	view_mode=str(data.get("view_mode","auto"))
 	update_pose()
 
 func map_point(screen:Vector2):
@@ -151,17 +170,17 @@ func map_point(screen:Vector2):
 		return null
 	var last:=0.0
 	var t:=maxf(0,(origin.y-600.0)/-ray.y)
-	for j in range(700):
+	for j in range(900):
 		var p:=origin+ray*t
 		if absf(p.x)<=3000.0 and absf(p.z)<=3000.0:
-			var h:float=maxf(terrain_ref.height_at(p.x,p.z),terrain_ref.WATER_LEVEL)
+			var h:float=maxf(terrain_ref.surface_height_at(p.x,p.z),terrain_ref.WATER_LEVEL)
 			if p.y<=h:
 				var lo:=last
 				var hi:=t
 				for k in range(14):
 					var mid:=(lo+hi)*0.5
 					var q:=origin+ray*mid
-					if q.y>maxf(terrain_ref.height_at(q.x,q.z),terrain_ref.WATER_LEVEL):
+					if q.y>maxf(terrain_ref.surface_height_at(q.x,q.z),terrain_ref.WATER_LEVEL):
 						lo=mid
 					else:
 						hi=mid
@@ -172,5 +191,5 @@ func map_point(screen:Vector2):
 		if p.y<-20:
 			return null
 		last=t
-		t+=maxf(4.0,distance/500.0)
+		t+=maxf(2.5,distance/500.0)
 	return null

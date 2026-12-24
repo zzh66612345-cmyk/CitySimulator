@@ -2,7 +2,8 @@ extends Node3D
 ## Initial city-building gameplay. Data is independent of rendering and persisted in the save.
 signal changed
 const ROAD_GEOMETRY=preload("res://scripts/road_geometry.gd")
-const GRID_SIZE:=20.0
+const GRID_SIZE:=10.0
+const LOTS=preload("res://scripts/road_lots.gd")
 const START_FUNDS:=250000
 const ROAD_TYPES:={"road_small":{"width":12.0,"price":8},"road_wide":{"width":23.0,"price":15}}
 const BUILD_TYPES:={
@@ -41,12 +42,32 @@ var draft_visual:Node3D
 var junctions:Array=[]
 var pointer_bending:=false
 var pointer_active:=false
+var lot_builder:=LOTS.new()
+var committed_grid:MeshInstance3D
+var draft_grid:MeshInstance3D
+var committed_lot_count:=0
+var draft_lot_count:=0
+var draft_angle:=0
+var draft_angle_name:="方位角"
+var draft_reference:=Vector2.UP
+var lot_material:=ShaderMaterial.new()
+var preview_lot_material:=ShaderMaterial.new()
 
 func _ready()->void:
 	visual=Node3D.new();add_child(visual)
 	pipe_visual=Node3D.new();add_child(pipe_visual)
 	info_visual=Node3D.new();add_child(info_visual)
 	draft_visual=Node3D.new();add_child(draft_visual)
+	lot_builder.terrain=terrain
+	lot_material.shader=preload("res://scripts/lot_grid.gdshader")
+	preview_lot_material.shader=lot_material.shader
+	preview_lot_material.set_shader_parameter("line_color",Color(0.68,0.95,0.89,0.78))
+	committed_grid=MeshInstance3D.new();committed_grid.material_override=lot_material
+	committed_grid.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	committed_grid.visible=false;add_child(committed_grid)
+	draft_grid=MeshInstance3D.new();draft_grid.material_override=preview_lot_material
+	draft_grid.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	draft_grid.visible=false;add_child(draft_grid)
 
 func _vec(a:Array)->Vector2:
 	return Vector2(float(a[0]),float(a[1]))
@@ -57,12 +78,13 @@ func _point(d:Dictionary)->Vector2:
 func _inside(p:Vector2)->bool:
 	return absf(p.x)<2975 and absf(p.y)<2975
 func _land(p:Vector2)->bool:
-	return _inside(p) and terrain.height_at(p.x,p.y)>terrain.WATER_LEVEL+1.0
+	return _inside(p) and terrain.surface_height_at(p.x,p.y)>terrain.WATER_LEVEL+1.0
 func _dist(p:Vector2,a:Vector2,b:Vector2)->float:
 	return p.distance_to(Geometry2D.get_closest_point_to_segment(p,a,b))
 
 func _snap(p:Vector2,water:bool)->Vector2:
-	var result:=p.snapped(Vector2(GRID_SIZE,GRID_SIZE))
+	var step:=GRID_SIZE if water else 5.0
+	var result:=p.snapped(Vector2(step,step))
 	var best:=18.0 if water else 16.0
 	for segment in (pipes if water else roads):
 		var path:Array[Vector2]=ROAD_GEOMETRY.points(segment)
@@ -82,6 +104,7 @@ func _snap(p:Vector2,water:bool)->Vector2:
 func select_tool(id:String)->void:
 	tool=id
 	clear_draft(false)
+	_update_committed_grid()
 	anchor=null
 	_remove_marker()
 	show_water=id in ["pipe","pump"]
@@ -129,7 +152,7 @@ func tap(p:Vector2)->void:
 			status+=" · 可继续建设"
 			changed.emit()
 		return
-	place_building(p.snapped(Vector2(GRID_SIZE,GRID_SIZE)),tool)
+	place_building(_snap_build_lot(p,tool),tool)
 
 func _set_status(s:String)->void:
 	status=s;changed.emit()
@@ -145,7 +168,7 @@ func _mark(p:Vector2)->void:
 	marker=MeshInstance3D.new()
 	marker.mesh=mesh
 	marker.material_override=_mat(Color("#d6e8a1"))
-	marker.position=Vector3(p.x,maxf(terrain.height_at(p.x,p.y),terrain.WATER_LEVEL)+1.1,p.y)
+	marker.position=Vector3(p.x,maxf(terrain.surface_height_at(p.x,p.y),terrain.WATER_LEVEL)+1.1,p.y)
 	add_child(marker)
 
 func _building_name(kind:String)->String:
@@ -162,6 +185,10 @@ func set_road_mode(mode:String)->void:
 func clear_draft(notify:bool=true)->void:
 	draft_start=null;draft_end=null;draft_control=null;draft_path.clear();draft_result={}
 	pointer_active=false;pointer_bending=false
+	draft_angle=0;draft_angle_name="方位角"
+	draft_lot_count=0
+	if is_instance_valid(draft_grid):
+		draft_grid.mesh=null;draft_grid.visible=false
 	if is_instance_valid(draft_visual):
 		for child in draft_visual.get_children():
 			draft_visual.remove_child(child);child.queue_free()
@@ -184,7 +211,7 @@ func road_pointer_move(p:Vector2)->void:
 		if draft_control!=null and target.distance_to(draft_control)<1.0:return
 		draft_control=target
 	else:
-		var next:=_snap(p,false)
+		var next:=_snap_road_end(p)
 		if draft_end!=null and next.distance_to(draft_end)<0.1:return
 		draft_end=next
 		if road_mode=="curve":
@@ -215,6 +242,7 @@ func _update_draft()->void:
 		else:
 			draft_path.assign([a,b])
 		draft_result=_validate_road(draft_path,tool)
+		_measure_angle(draft_path)
 	for child in draft_visual.get_children():
 		draft_visual.remove_child(child);child.queue_free()
 	if draft_path.size()>1:
@@ -222,15 +250,101 @@ func _update_draft()->void:
 		_path_band(draft_visual,ROAD_GEOMETRY.densify(draft_path),float(ROAD_TYPES[tool].width),color,0,0.85,bool(draft_result.bridge),false,true)
 		_draft_dot(a,Color("#f2f8df"))
 		_draft_dot(b,color)
+		_draw_angle_guide(draft_path)
 		if road_mode=="curve":
 			_draft_dot(draft_path[draft_path.size()/2],Color("#f2d181"))
-	status="%d 米  ·  预计 %d  ·  %s"%[roundi(float(draft_result.length)),int(draft_result.cost),"确认或取消" if draft_result.ok else draft_result.reason]
+	_update_draft_grid()
+	status="%d 米 · %s %d° · 预计 %d · %s"%[roundi(float(draft_result.length)),draft_angle_name,draft_angle,int(draft_result.cost),"确认或取消" if draft_result.ok else draft_result.reason]
 	changed.emit()
+
+func _road_reference(p:Vector2,direction:Vector2)->Dictionary:
+	var best:=4.0
+	var ref:=Vector2.UP
+	var found:=false
+	for road in roads:
+		var path:=ROAD_GEOMETRY.points(road)
+		for i in range(path.size()-1):
+			var q:=Geometry2D.get_closest_point_to_segment(p,path[i],path[i+1])
+			var dist:=q.distance_to(p)
+			if dist>best:continue
+			var toward_a:Vector2=(path[i]-q).normalized()
+			var toward_b:Vector2=(path[i+1]-q).normalized()
+			# At a junction use the adjoining leg; in the middle use the closer axis.
+			var candidate:=toward_a if toward_a.length_squared()>0.5 else toward_b
+			if toward_b.length_squared()>0.5 and absf(direction.angle_to(toward_b))<absf(direction.angle_to(candidate)):
+				candidate=toward_b
+			if candidate.length_squared()>0.5:
+				ref=candidate;best=dist;found=true
+	return {"found":found,"direction":ref}
+
+func _snap_road_end(p:Vector2)->Vector2:
+	var end:=_snap(p,false)
+	if draft_start==null:return end
+	for road in roads:
+		if ROAD_GEOMETRY.distance(end,ROAD_GEOMETRY.points(road))<0.5:return end
+	var delta:Vector2=end-Vector2(draft_start)
+	if delta.length()<14:return end
+	var reference:=_road_reference(Vector2(draft_start),delta.normalized())
+	var ref:Vector2=reference.direction
+	var angle:=ref.angle_to(delta)
+	var target:=roundf(angle/(PI/4.0))*(PI/4.0)
+	if absf(angle-target)<deg_to_rad(4):
+		return Vector2(draft_start)+ref.rotated(target)*delta.length()
+	return end
+
+func _measure_angle(path:Array[Vector2])->void:
+	if path.size()<2:return
+	var tangent:Vector2=(path[1]-path[0]).normalized()
+	var reference:=_road_reference(path[0],tangent)
+	draft_reference=reference.direction
+	if reference.found:
+		draft_angle_name="夹角"
+		draft_angle=roundi(rad_to_deg(absf(draft_reference.angle_to(tangent))))
+	else:
+		draft_angle_name="方位角"
+		draft_angle=posmod(roundi(rad_to_deg(atan2(tangent.x,-tangent.y))),360)
+
+func _update_committed_grid()->void:
+	if not is_instance_valid(committed_grid):return
+	committed_grid.visible=is_road_tool()
+	if not is_road_tool():
+		committed_grid.mesh=null;committed_lot_count=0;return
+	lot_builder.prepare(roads)
+	lot_builder.begin()
+	for i in range(roads.size()):
+		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings)
+	committed_lot_count=lot_builder.cell_count
+	committed_grid.mesh=lot_builder.mesh()
+
+func _update_draft_grid()->void:
+	draft_grid.visible=is_road_tool() and draft_path.size()>1
+	if not draft_grid.visible:
+		draft_grid.mesh=null;draft_lot_count=0;return
+	lot_builder.begin()
+	# Avoid building thousands of cells for an out-of-limit red draft.
+	if float(draft_result.get("length",0))<=1800:
+		lot_builder.add_path(draft_path,float(ROAD_TYPES[tool].width),-1,buildings)
+	draft_lot_count=lot_builder.cell_count
+	draft_grid.mesh=lot_builder.mesh()
+
+func _draw_angle_guide(path:Array[Vector2])->void:
+	if float(draft_result.get("length",0))<35:return
+	var tangent:Vector2=(path[1]-path[0]).normalized()
+	var center:=path[0]
+	var angle:=draft_reference.angle_to(tangent)
+	var radius:=clampf(float(draft_result.length)*0.14,15,30)
+	var points:Array[Vector2]=[]
+	var segments:=maxi(3,ceili(absf(angle)*12))
+	for i in range(segments+1):
+		points.append(center+draft_reference.rotated(angle*float(i)/segments)*radius)
+	if absf(angle)>0.05:
+		_path_band(draft_visual,points,0.7,Color("#fff4c8"),0,1.3,false,false,true)
+	_path_band(draft_visual,[center,center+draft_reference*radius],0.45,Color("#fff4c8"),0,1.2,false,false,true)
 
 func _draft_dot(p:Vector2,color:Color)->void:
 	var mesh:=CylinderMesh.new();mesh.top_radius=4;mesh.bottom_radius=4;mesh.height=0.5;mesh.radial_segments=20
 	var node:=MeshInstance3D.new();node.mesh=mesh
-	node.position=Vector3(p.x,maxf(terrain.height_at(p.x,p.y),terrain.WATER_LEVEL)+3.2,p.y)
+	node.position=Vector3(p.x,maxf(terrain.surface_height_at(p.x,p.y),terrain.WATER_LEVEL)+3.2,p.y)
 	node.material_override=_mat(color,true);draft_visual.add_child(node)
 
 func confirm_draft()->bool:
@@ -265,11 +379,11 @@ func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
 		if same_end and ROAD_GEOMETRY.distance(sample,existing)<5:
 			result.reason="此处已有道路";return result
 	var samples:=ROAD_GEOMETRY.densify(path,10)
-	var last_y:float=terrain.height_at(samples[0].x,samples[0].y)
+	var last_y:float=terrain.surface_height_at(samples[0].x,samples[0].y)
 	for j in range(1,samples.size()):
 		var p:=samples[j]
 		if not _inside(p):result.reason="道路超出地图";return result
-		var h:float=terrain.height_at(p.x,p.y)
+		var h:float=terrain.surface_height_at(p.x,p.y)
 		if h<terrain.WATER_LEVEL+0.5:result.bridge=true
 		if absf(h-last_y)>samples[j].distance_to(samples[j-1])*0.38 and h>terrain.WATER_LEVEL+6 and last_y>terrain.WATER_LEVEL+6:
 			result.reason="地形过陡，请调整道路路线";return result
@@ -313,10 +427,10 @@ func place_building(p:Vector2,kind:String)->bool:
 	if not BUILD_TYPES.has(kind) or not _land(p):
 		_set_status("此处不能放置建筑");return false
 	var radius:float=BUILD_TYPES[kind].radius
-	var h:float=terrain.height_at(p.x,p.y)
+	var h:float=terrain.surface_height_at(p.x,p.y)
 	for offset in [Vector2(radius,0),Vector2(-radius,0),Vector2(0,radius),Vector2(0,-radius)]:
 		var q:Vector2=p+offset
-		if not _land(q) or absf(terrain.height_at(q.x,q.y)-h)>7:
+		if not _land(q) or absf(terrain.surface_height_at(q.x,q.y)-h)>7:
 			_set_status("地块不平坦或靠近水面");return false
 	for building in buildings:
 		if p.distance_to(_point(building))<radius+float(building.radius)+3:
@@ -337,7 +451,8 @@ func place_building(p:Vector2,kind:String)->bool:
 	var cost:int=BUILD_TYPES[kind].cost
 	if funds<cost:
 		_set_status("资金不足");return false
-	buildings.append({"x":p.x,"z":p.y,"kind":kind,"radius":radius,"cost":cost})
+	var face:=_building_face(p)
+	buildings.append({"x":p.x,"z":p.y,"kind":kind,"radius":radius,"cost":cost,"rotation":face.rotation})
 	funds-=cost;history.append("building")
 	_rebuild()
 	_set_status("已放置%s  −%d"%[_building_name(kind),cost])
@@ -415,7 +530,7 @@ func _box(parent:Node3D,center:Vector3,size:Vector3,color:Color)->MeshInstance3D
 	parent.add_child(node);return node
 
 func _road_y(p:Vector2,bridge:bool)->float:
-	var h:float=terrain.height_at(p.x,p.y)+0.65
+	var h:float=terrain.surface_height_at(p.x,p.y)+0.65
 	if bridge:
 		var shore:float=absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y)
 		var blend:=1.0-smoothstep(20.0,95.0,shore)
@@ -432,8 +547,8 @@ func _ribbon(parent:Node3D,a:Vector2,b:Vector2,width:float,color:Color,offset:fl
 		if dashes and j%2==1:continue
 		var p:=a.lerp(b,float(j)/steps)+right*offset
 		var q:=a.lerp(b,float(j+1)/steps)+right*offset
-		var p_y:float=maxf(terrain.height_at(p.x,p.y),terrain.WATER_LEVEL)+elevation if water else _road_y(p,bridge)+elevation
-		var q_y:float=maxf(terrain.height_at(q.x,q.y),terrain.WATER_LEVEL)+elevation if water else _road_y(q,bridge)+elevation
+		var p_y:float=maxf(terrain.surface_height_at(p.x,p.y),terrain.WATER_LEVEL)+elevation if water else _road_y(p,bridge)+elevation
+		var q_y:float=maxf(terrain.surface_height_at(q.x,q.y),terrain.WATER_LEVEL)+elevation if water else _road_y(q,bridge)+elevation
 		var base:=verts.size()
 		for side in [-1.0,1.0]:
 			var pt:Vector2=p+right*width*float(side)/2
@@ -546,54 +661,153 @@ func _road_draw(d:Dictionary)->void:
 	_path_band(visual,path,width-2.1,Color("#3a4248"),0,0.13,bridge)
 	var lane_edge:=width*0.5-1.65
 	for side in [-1.0,1.0]:
-		_path_band(visual,path,0.35,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
+		_path_band(visual,path,0.52,Color("#f1eee2"),side*lane_edge,0.28,bridge,true,true)
 	if width>17:
 		for side in [-1.0,1.0]:
-			_path_band(visual,path,0.35,Color("#eff0ed"),side*4.85,0.29,bridge,true,true,true)
+			_path_band(visual,path,0.46,Color("#eff0ed"),side*4.85,0.29,bridge,true,true,true)
 			_path_band(visual,path,0.30,Color("#ffe18b"),side*0.40,0.29,bridge,true,true)
 	else:
-		_path_band(visual,path,0.42,Color("#ffe29a"),0,0.29,bridge,true,true,true)
+		_path_band(visual,path,0.55,Color("#ffe29a"),0,0.29,bridge,true,true,true)
 	if bridge:
 		var last:=path[0]
 		for p in path:
-			if p.distance_to(last)>42 and terrain.height_at(p.x,p.y)<terrain.WATER_LEVEL:
+			if p.distance_to(last)>42 and terrain.surface_height_at(p.x,p.y)<terrain.WATER_LEVEL:
 				_box(visual,Vector3(p.x,terrain.WATER_LEVEL+2,p.y),Vector3(3,12,3),Color("#aaa99a"))
 				last=p
 
+func _snap_build_lot(p:Vector2,kind:String)->Vector2:
+	if kind=="pump" or not BUILD_TYPES.has(kind):return p.snapped(Vector2(5,5))
+	var nearest_dist:=75.0
+	var best:=p.snapped(Vector2(GRID_SIZE,GRID_SIZE))
+	for road in roads:
+		var path:=ROAD_GEOMETRY.points(road)
+		var travelled:=0.0
+		for i in range(path.size()-1):
+			var a:=path[i];var b:=path[i+1]
+			var length:=a.distance_to(b)
+			if length<0.01:continue
+			var q:=Geometry2D.get_closest_point_to_segment(p,a,b)
+			var dist:=p.distance_to(q)
+			if dist<nearest_dist:
+				var direction:Vector2=(b-a).normalized()
+				var normal:=Vector2(-direction.y,direction.x)
+				var longitudinal:=roundf((travelled+a.distance_to(q))/10.0)*10.0-travelled
+				var station:=a+direction*clampf(longitudinal,0,length)
+				var side:=1.0 if (p-q).dot(normal)>=0 else -1.0
+				var offset:=maxf(roundf((dist-float(road.width)*0.5)/10.0)*10.0,ceilf((float(BUILD_TYPES[kind].radius)+2.0)/10.0)*10.0)
+				best=station+normal*side*(float(road.width)*0.5+offset+0.65)
+				nearest_dist=dist
+			travelled+=length
+	return best
+
+func _building_face(p:Vector2)->Dictionary:
+	var best:=INF
+	var nearest:=p+Vector2(0,30)
+	var road_width:=0.0
+	for road in roads:
+		var path:=ROAD_GEOMETRY.points(road)
+		for i in range(path.size()-1):
+			var q:=Geometry2D.get_closest_point_to_segment(p,path[i],path[i+1])
+			var distance:=q.distance_to(p)
+			if distance<best:
+				nearest=q;best=distance;road_width=road.width
+	var direction:Vector2=(nearest-p).normalized()
+	if direction.length_squared()<0.01:direction=Vector2(0,1)
+	return {"rotation":atan2(direction.x,direction.y),"nearest":nearest,"distance":best,"road_width":road_width}
+
+func _ground_footing(p:Vector2,angle:float,size:Vector2,color:Color)->float:
+	# Sample the real rendered ground along the entire footprint. A continuous skirt
+	# extends below it, while the top is level and supports the structure.
+	var outline:Array[Vector2]=[]
+	var local_corners:=[Vector2(-size.x/2,-size.y/2),Vector2(size.x/2,-size.y/2),Vector2(size.x/2,size.y/2),Vector2(-size.x/2,size.y/2)]
+	var high:float=terrain.surface_height_at(p.x,p.y)
+	for i in range(4):
+		for j in range(5):
+			var local:Vector2=local_corners[i].lerp(local_corners[(i+1)%4],float(j)/5)
+			var q:=p+local.rotated(-angle)
+			outline.append(q);high=maxf(high,terrain.surface_height_at(q.x,q.y))
+	var deck:=high+0.18
+	# Thin, conforming edge shade improves contact without dynamic shadow maps.
+	var shadow_v:=PackedVector3Array();var shadow_idx:=PackedInt32Array()
+	for i in range(outline.size()):
+		var a:=outline[i];var b:=outline[(i+1)%outline.size()]
+		var outer_a:=p+(a-p)*1.07;var outer_b:=p+(b-p)*1.07
+		var k:=shadow_v.size()
+		for q in [a,b,outer_a,outer_b]:
+			shadow_v.append(Vector3(q.x,terrain.surface_height_at(q.x,q.y)+0.06,q.y))
+		shadow_idx.append_array(PackedInt32Array([k,k+1,k+2,k+2,k+1,k+3]))
+	_mesh_surface(visual,shadow_v,shadow_idx,Color("#526548"),false)
+	var v:=PackedVector3Array([Vector3(p.x,deck,p.y)])
+	var idx:=PackedInt32Array()
+	for q in outline:v.append(Vector3(q.x,deck,q.y))
+	for i in range(outline.size()):idx.append_array(PackedInt32Array([0,i+1,(i+1)%outline.size()+1]))
+	_mesh_surface(visual,v,idx,color,false)
+	var skirt_v:=PackedVector3Array();var skirt_idx:=PackedInt32Array()
+	for i in range(outline.size()):
+		var a:=outline[i];var b:=outline[(i+1)%outline.size()]
+		var k:=skirt_v.size()
+		skirt_v.append_array(PackedVector3Array([Vector3(a.x,deck,a.y),Vector3(a.x,terrain.surface_height_at(a.x,a.y)-0.28,a.y),Vector3(b.x,deck,b.y),Vector3(b.x,terrain.surface_height_at(b.x,b.y)-0.28,b.y)]))
+		skirt_idx.append_array(PackedInt32Array([k,k+1,k+2,k+2,k+1,k+3]))
+	_mesh_surface(visual,skirt_v,skirt_idx,color.darkened(0.27),false)
+	return deck
+
 func _building_draw(d:Dictionary,index:int)->void:
-	var p:=_point(d);var y:float=terrain.height_at(p.x,p.y);var kind:String=d.kind
-	var base:=Vector3(p.x,y,p.y)
+	var p:=_point(d);var kind:String=d.kind
+	var face:=_building_face(p)
+	var angle:float=d.get("rotation",face.rotation)
+	var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30),"pump":Vector2(22,22)}.get(kind,Vector2(20,20))
+	var deck:=_ground_footing(p,angle,size,Color("#849b68") if kind=="house" else Color("#aaa9a0"))
+	var site:=Node3D.new();visual.add_child(site)
+	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
 	match kind:
 		"house":
-			_box(visual,base+Vector3(0,0.5,0),Vector3(20,1,20),Color("#9baf77"))
-			_box(visual,base+Vector3(0,4,0),Vector3(13,8,10),Color("#d7c6aa"))
+			_box(site,Vector3(0,0.25,0),Vector3(13.8,0.5,10.8),Color("#b8ada0"))
+			_box(site,Vector3(0,4.20,0),Vector3(13,8,10),Color("#e1d3b9"))
 			for side in [-1.0,1.0]:
-				var roof:=_box(visual,base+Vector3(side*3.2,8.8,0),Vector3(8.2,0.65,12),Color("#8b5345"))
+				var roof:=_box(site,Vector3(side*3.2,8.9,0),Vector3(8.1,0.65,11.5),Color("#885b48"))
 				roof.rotation.z=-side*0.33
-			for x in [-4.0,0.0,4.0]:
-				_box(visual,base+Vector3(x,4,5.02),Vector3(2.4,2.2,0.15),Color("#476675"))
+				for z in [-2.7,2.7]:
+					_box(site,Vector3(side*6.52,4.8,z),Vector3(0.12,2.0,1.75),Color("#466875"))
+			for x in [-4.0,4.0]:
+				_box(site,Vector3(x,4.0,5.04),Vector3(2.3,2.1,0.12),Color("#4b6c79"))
+				_box(site,Vector3(x,3.0,5.14),Vector3(2.6,0.19,0.33),Color("#d0c9ae"))
+			_box(site,Vector3(0,1.8,5.08),Vector3(2.0,3.2,0.2),Color("#625344"))
+			_box(site,Vector3(0,0.09,6.45),Vector3(2.7,0.20,3.3),Color("#c7bba3"))
+			_box(site,Vector3(3.2,9.5,-2.3),Vector3(1.2,2.3,1.2),Color("#8c6653"))
 		"shop":
-			_box(visual,base+Vector3(0,0.6,0),Vector3(28,1.2,25),Color("#b0ada4"))
-			_box(visual,base+Vector3(0,5.5,0),Vector3(22,11,18),Color("#b6c5c8"))
-			_box(visual,base+Vector3(0,11.3,0),Vector3(23,0.7,19),Color("#686c6d"))
+			_box(site,Vector3(0,5.6,0),Vector3(22,11,18),Color("#c3c9c2"))
+			_box(site,Vector3(0,11.2,0),Vector3(23,0.7,19),Color("#686e70"))
+			_box(site,Vector3(0,8.4,9.3),Vector3(22.4,0.8,0.75),Color("#45717a"))
 			for x in [-7.0,0.0,7.0]:
-				_box(visual,base+Vector3(x,4.5,9.03),Vector3(5,5.5,0.2),Color("#365c68"))
+				_box(site,Vector3(x,4.1,9.04),Vector3(5.5,5.9,0.13),Color("#38616e"))
+				_box(site,Vector3(x,7.4,9.16),Vector3(5.7,0.25,0.3),Color("#d9e1db"))
+			_box(site,Vector3(0,2.0,9.15),Vector3(2.5,3.9,0.13),Color("#263e48"))
+			for side in [-1.0,1.0]:
+				_box(site,Vector3(side*11.04,5.5,0),Vector3(0.1,2.4,12),Color("#637f86"))
 		"factory":
-			_box(visual,base+Vector3(0,0.7,0),Vector3(39,1.4,34),Color("#979a93"))
-			_box(visual,base+Vector3(0,6,0),Vector3(28,12,24),Color("#ad9e84"))
-			_box(visual,base+Vector3(0,12.5,0),Vector3(30,1,26),Color("#63737a"))
-			_box(visual,base+Vector3(11,12,-8),Vector3(3.2,24,3.2),Color("#a26a50"))
+			_box(site,Vector3(0,6.2,0),Vector3(28,12,24),Color("#b4a38a"))
+			_box(site,Vector3(0,12.6,0),Vector3(30,1,26),Color("#667981"))
+			_box(site,Vector3(11,12,-8),Vector3(3.2,24,3.2),Color("#aa735b"))
+			_box(site,Vector3(11,23.9,-8),Vector3(4.0,0.8,4.0),Color("#82685a"))
 			for x in [-8.0,0.0,8.0]:
-				_box(visual,base+Vector3(x,6,12.05),Vector3(4,3.0,0.2),Color("#48606b"))
+				_box(site,Vector3(x,7.0,12.04),Vector3(4.5,2.5,0.15),Color("#526b73"))
+			_box(site,Vector3(0,2.9,12.08),Vector3(7.5,5.8,0.17),Color("#727876"))
+			for z in [-7.0,0.0,7.0]:
+				_box(site,Vector3(-14.05,7.4,z),Vector3(0.14,3.0,4.0),Color("#5f7880"))
 		"pump":
-			_box(visual,base+Vector3(0,0.6,0),Vector3(25,1.2,25),Color("#a1a9a6"))
-			_box(visual,base+Vector3(0,5,0),Vector3(17,10,15),Color("#b6d1d0"))
-			_box(visual,base+Vector3(0,10.5,0),Vector3(18,1,16),Color("#497d88"))
+			_box(site,Vector3(0,5.1,0),Vector3(17,10,15),Color("#b6d1d0"))
+			_box(site,Vector3(0,10.6,0),Vector3(18,1,16),Color("#497d88"))
+			_box(site,Vector3(0,2.6,7.55),Vector3(3.2,5.0,0.15),Color("#55777b"))
 			var shore:=Vector2(terrain.river_x(p.y)+signf(p.x-terrain.river_x(p.y))*terrain.river_width(p.y)*0.82,p.y)
 			_ribbon(visual,p,shore,3.5,Color("#4c969e"),0,1.5,false,true)
-	if kind!="pump":
+	if kind!="pump" and float(face.distance)<120.0:
+		var facing:=Vector2(sin(angle),cos(angle))
+		var front:=p+facing*size.y*0.5
+		var roadside:Vector2=Vector2(face.nearest)-facing*(float(face.road_width)*0.5+0.4)
+		if front.distance_to(roadside)>1.0 and (roadside-front).dot(facing)>0:
+			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),2.8 if kind=="house" else 5.0,Color("#a5a8a0"),0,-0.39,false)
 		var marker_color:=Color("#47b98b") if supplied[index] else Color("#e6b15a")
-		_box(info_visual,base+Vector3(0,18 if kind!="factory" else 28,0),Vector3(4,3,4),marker_color)
+		_box(info_visual,Vector3(p.x,deck+(18 if kind!="factory" else 28),p.y),Vector3(4,3,4),marker_color)
 
 func _rebuild()->void:
 	for parent in [visual,pipe_visual,info_visual]:
@@ -611,4 +825,5 @@ func _rebuild()->void:
 	for j in range(buildings.size()):_building_draw(buildings[j],j)
 	pipe_visual.visible=show_water;info_visual.visible=show_water
 	terrain.clear_construction(roads,buildings)
+	_update_committed_grid()
 	changed.emit()
