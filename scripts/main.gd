@@ -1,0 +1,512 @@
+extends Node
+
+const TERRAIN = preload("res://scripts/terrain.gd")
+const CITY = preload("res://scripts/city.gd")
+const CAMERA = preload("res://scripts/camera.gd")
+const FONT = preload("res://assets/ui-font.otf")
+const SAVE_PATH := "user://city-save.json"
+const SETTINGS_PATH := "user://settings.json"
+const LOG_PATH := "user://city.log"
+const VERSION := "0.1"
+const RELEASE_API := "https://api.github.com/repos/zzh66612345-cmyk/CitySimulator/releases/latest"
+
+var world: Node3D
+var interface: CanvasLayer
+var root: Control
+var camera: Camera3D
+var terrain: Node3D
+var scene_mode := "menu"
+var preferences := {"quality":1,"music":0.7,"sound":0.8}
+var log_lines: Array[String] = []
+var request: HTTPRequest
+var update_label: Label
+var update_url := ""
+var current_dialog: Control
+var title_theme: Theme
+
+func _ready() -> void:
+	var stored := _read_json(SETTINGS_PATH)
+	preferences.merge(stored,true)
+	var previous := FileAccess.get_file_as_string(LOG_PATH)
+	if not previous.is_empty():
+		for line in previous.split("\n",false):
+			log_lines.append(line)
+	_log("启动 V"+VERSION)
+	title_theme = _theme()
+	show_menu()
+	if "--self-test" in OS.get_cmdline_user_args():
+		call_deferred("_self_test")
+	elif "--preview" in OS.get_cmdline_user_args():
+		call_deferred("_preview")
+
+func _theme() -> Theme:
+	var theme := Theme.new()
+	theme.default_font = FONT
+	theme.default_font_size = 21
+	for state in ["normal","hover","pressed","disabled","focus"]:
+		var box := StyleBoxFlat.new()
+		box.bg_color = Color("#1d3544") if state=="normal" else Color("#345567")
+		if state=="pressed":
+			box.bg_color = Color("#466e82")
+		if state=="disabled":
+			box.bg_color = Color("#364148")
+		if state=="focus":
+			box.bg_color = Color(0,0,0,0)
+		box.set_corner_radius_all(7)
+		box.set_border_width_all(1 if state!="focus" else 2)
+		box.border_color = Color("#67858e") if state!="focus" else Color("#d7f0dc")
+		box.content_margin_left = 18
+		box.content_margin_right = 18
+		box.content_margin_top = 9
+		box.content_margin_bottom = 9
+		theme.set_stylebox(state,"Button",box)
+	theme.set_color("font_color","Button",Color("#edf5f2"))
+	theme.set_color("font_disabled_color","Button",Color("#9da9ad"))
+	theme.set_color("font_color","Label",Color("#edf5f2"))
+	return theme
+
+func _log(message: String) -> void:
+	var line := Time.get_datetime_string_from_system().replace("T"," ")+"  "+message
+	log_lines.append(line)
+	if log_lines.size()>180:
+		log_lines=log_lines.slice(-180)
+	var f := FileAccess.open(LOG_PATH,FileAccess.WRITE)
+	if f:
+		f.store_string("\n".join(log_lines))
+	print(line)
+
+func _read_json(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
+	return data if data is Dictionary else {}
+
+func _write_json(path: String,data: Dictionary) -> bool:
+	var temp := path+".tmp"
+	var f := FileAccess.open(temp,FileAccess.WRITE)
+	if f == null:
+		_log("无法写入文件")
+		return false
+	f.store_string(JSON.stringify(data))
+	f.close()
+	var result := DirAccess.rename_absolute(ProjectSettings.globalize_path(temp),ProjectSettings.globalize_path(path))
+	if result != OK:
+		_log("保存文件失败")
+	return result==OK
+
+func _clear() -> void:
+	if is_instance_valid(world):
+		remove_child(world)
+		world.queue_free()
+	if is_instance_valid(interface):
+		remove_child(interface)
+		interface.queue_free()
+	if is_instance_valid(request):
+		request.cancel_request()
+		request.queue_free()
+	current_dialog=null
+	camera=null
+	terrain=null
+	world=Node3D.new()
+	add_child(world)
+	interface=CanvasLayer.new()
+	add_child(interface)
+	root=Control.new()
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	root.theme=title_theme
+	interface.add_child(root)
+
+func _lighting() -> void:
+	var env := WorldEnvironment.new()
+	var e := Environment.new()
+	e.background_mode=Environment.BG_SKY
+	var sky := Sky.new()
+	var material := ProceduralSkyMaterial.new()
+	material.sky_top_color=Color("#6fa2cc")
+	material.sky_horizon_color=Color("#cadbe4")
+	material.ground_bottom_color=Color("#859586")
+	material.ground_horizon_color=Color("#d0dcd8")
+	sky.sky_material=material
+	e.sky=sky
+	e.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
+	e.ambient_light_color=Color("#c5d5de")
+	e.ambient_light_energy=0.68
+	e.fog_enabled=true
+	e.fog_light_color=Color("#c7dbe2")
+	e.fog_density=0.000075 if scene_mode=="game" else 0.00010
+	env.environment=e
+	world.add_child(env)
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees=Vector3(-48,-31,0)
+	sun.light_color=Color("#fff2d9")
+	sun.light_energy=1.05
+	sun.shadow_enabled=scene_mode=="menu"
+	sun.directional_shadow_max_distance=2000
+	world.add_child(sun)
+
+func _label(text: String,size: int=21) -> Label:
+	var item := Label.new()
+	item.text=text
+	item.add_theme_font_size_override("font_size",size)
+	return item
+
+func _button(text: String,callback: Callable) -> Button:
+	var b := Button.new()
+	b.text=text
+	b.custom_minimum_size=Vector2(0,53)
+	b.pressed.connect(callback)
+	return b
+
+func _panel(color: Color) -> PanelContainer:
+	var p := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color=color
+	style.set_corner_radius_all(12)
+	style.set_border_width_all(1)
+	style.border_color=Color("#6e8a8c")
+	style.content_margin_left=24
+	style.content_margin_right=24
+	style.content_margin_top=22
+	style.content_margin_bottom=22
+	p.add_theme_stylebox_override("panel",style)
+	return p
+
+func _centered_panel(width: float, height: float) -> PanelContainer:
+	var p := _panel(Color(0.035,0.09,0.13,0.92))
+	p.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	p.offset_left=-width/2
+	p.offset_right=width/2
+	p.offset_top=-height/2
+	p.offset_bottom=height/2
+	return p
+
+func _shade(parent: Control,color: Color) -> ColorRect:
+	var shade := ColorRect.new()
+	shade.color=color
+	shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	shade.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	parent.add_child(shade)
+	return shade
+
+func show_menu() -> void:
+	_clear()
+	scene_mode="menu"
+	Engine.max_fps=30
+	_lighting()
+	world.add_child(CITY.new())
+	_shade(root,Color(0.02,0.055,0.09,0.21))
+	var panel := _centered_panel(330,386)
+	root.add_child(panel)
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation",12)
+	panel.add_child(column)
+	var heading := _label("城市模拟器",43)
+	heading.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+	column.add_child(heading)
+	var b := _button("继续游戏",load_game)
+	b.disabled=_read_json(SAVE_PATH).is_empty()
+	column.add_child(b)
+	column.add_child(_button("新的游戏",choose_map))
+	column.add_child(_button("设置",show_settings))
+	column.add_child(_button("退出",confirm_exit))
+	var version := _label("V"+VERSION,17)
+	version.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT)
+	version.offset_left=-100
+	version.offset_right=-20
+	version.offset_top=-40
+	version.offset_bottom=-15
+	version.horizontal_alignment=HORIZONTAL_ALIGNMENT_RIGHT
+	root.add_child(version)
+	_apply_quality()
+
+func _new_dialog(width: float,height: float) -> VBoxContainer:
+	close_dialog()
+	current_dialog=Control.new()
+	current_dialog.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	current_dialog.mouse_filter=Control.MOUSE_FILTER_STOP
+	root.add_child(current_dialog)
+	if is_instance_valid(camera):
+		camera.active=false
+		camera.touches.clear()
+	_shade(current_dialog,Color(0.01,0.04,0.07,0.67))
+	var p := _centered_panel(width,height)
+	current_dialog.add_child(p)
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation",11)
+	p.add_child(col)
+	return col
+
+func close_dialog() -> void:
+	if is_instance_valid(current_dialog):
+		current_dialog.queue_free()
+		current_dialog=null
+	if is_instance_valid(camera):
+		camera.active=true
+		camera.touches.clear()
+
+func choose_map() -> void:
+	var col := _new_dialog(470,270)
+	col.add_child(_label("选择地图",32))
+	col.add_child(_label("河谷平原   6 × 6 公里",25))
+	col.add_child(_label("面积 36 平方公里 · 原始自然地形",19))
+	var start := _button("开始游戏",func():
+		if not _read_json(SAVE_PATH).is_empty():
+			var c := _new_dialog(430,230)
+			c.add_child(_label("覆盖现有存档？",30))
+			c.add_child(_button("确认开始",func(): start_game({})))
+			c.add_child(_button("取消",choose_map))
+		else:
+			start_game({})
+	)
+	col.add_child(start)
+	col.add_child(_button("返回",close_dialog))
+
+func start_game(snapshot: Dictionary) -> void:
+	_clear()
+	scene_mode="game"
+	Engine.max_fps=60
+	_lighting()
+	terrain=TERRAIN.new()
+	world.add_child(terrain)
+	camera=CAMERA.new()
+	camera.terrain_ref=terrain
+	world.add_child(camera)
+	camera.make_current()
+	if not snapshot.is_empty():
+		camera.restore(snapshot)
+	var top := HBoxContainer.new()
+	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	top.offset_left=20
+	top.offset_right=-20
+	top.offset_top=18
+	top.offset_bottom=72
+	root.add_child(top)
+	top.add_child(_button("菜单",pause_menu))
+	var space := Control.new()
+	space.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	space.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	top.add_child(space)
+	var label := _label("河谷平原  |  6 × 6 公里",20)
+	var p := _panel(Color(0.035,0.09,0.13,0.85))
+	p.add_child(label)
+	top.add_child(p)
+	var hint := _label("单指移动 · 双指缩放／旋转",18)
+	hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	hint.offset_left=-230
+	hint.offset_right=230
+	hint.offset_top=-54
+	hint.offset_bottom=-20
+	hint.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+	hint.add_theme_color_override("font_shadow_color",Color.BLACK)
+	hint.add_theme_constant_override("shadow_offset_x",1)
+	hint.add_theme_constant_override("shadow_offset_y",2)
+	root.add_child(hint)
+	_apply_quality()
+	_log("地图加载完成：36个地形区块，%d棵树" % terrain.tree_count)
+	save_game()
+
+func save_game() -> bool:
+	if not is_instance_valid(camera):
+		return false
+	var ok := _write_json(SAVE_PATH,{"schema":1,"map":"river_valley_6km","camera":camera.snapshot()})
+	if ok:
+		_log("游戏已保存")
+	return ok
+
+func load_game() -> void:
+	var data := _read_json(SAVE_PATH)
+	var snapshot = data.get("camera",{})
+	if data.get("map","")=="river_valley_6km" and snapshot is Dictionary:
+		start_game(snapshot)
+	else:
+		notice("无法读取存档")
+
+func pause_menu() -> void:
+	var col := _new_dialog(335,310)
+	col.add_child(_label("游戏菜单",30))
+	col.add_child(_button("继续游玩",close_dialog))
+	col.add_child(_button("保存游戏",func():
+		notice("游戏已保存" if save_game() else "保存失败")
+	))
+	col.add_child(_button("设置",show_settings))
+	col.add_child(_button("返回主界面",func():
+		save_game()
+		show_menu()
+	))
+
+func _back() -> void:
+	if scene_mode=="game":
+		pause_menu()
+	else:
+		close_dialog()
+
+func notice(message: String) -> void:
+	var col := _new_dialog(430,155)
+	col.add_child(_label(message,25))
+	col.add_child(_button("确定",_back))
+
+func confirm_exit() -> void:
+	var col := _new_dialog(420,205)
+	col.add_child(_label("确定退出游戏？",30))
+	col.add_child(_button("退出",func():
+		if scene_mode=="game":
+			save_game()
+		get_tree().quit()
+	))
+	col.add_child(_button("取消",close_dialog))
+
+func _apply_quality() -> void:
+	var q := clampi(int(preferences.get("quality",1)),0,2)
+	get_viewport().scaling_3d_scale=[0.65,0.85,1.0][q]
+
+func _save_preferences() -> void:
+	_write_json(SETTINGS_PATH,preferences)
+
+func _volume(col: VBoxContainer,label: String,key: String) -> void:
+	var row := HBoxContainer.new()
+	var l := _label(label,21)
+	l.custom_minimum_size.x=90
+	row.add_child(l)
+	var s := HSlider.new()
+	s.max_value=1.0
+	s.step=0.05
+	s.value=float(preferences.get(key,0.7))
+	s.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	s.custom_minimum_size=Vector2(0,38)
+	row.add_child(s)
+	var percent := _label("%d%%"%roundi(s.value*100.0),18)
+	percent.custom_minimum_size.x=58
+	row.add_child(percent)
+	s.value_changed.connect(func(value: float):
+		preferences[key]=value
+		percent.text="%d%%"%roundi(value*100)
+		_save_preferences()
+	)
+	col.add_child(row)
+
+func show_settings() -> void:
+	var col := _new_dialog(500,420)
+	col.add_child(_label("设置",32))
+	var row := HBoxContainer.new()
+	row.add_child(_label("画质",21))
+	var options := OptionButton.new()
+	for text in ["流畅","标准","高清"]:
+		options.add_item(text)
+	options.select(int(preferences.get("quality",1)))
+	options.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	options.item_selected.connect(func(idx:int):
+		preferences["quality"]=idx
+		_apply_quality()
+		_save_preferences()
+	)
+	row.add_child(options)
+	col.add_child(row)
+	_volume(col,"音乐","music")
+	_volume(col,"音效","sound")
+	col.add_child(_label("音频将在后续版本开放",16))
+	col.add_child(_button("检查更新",check_update))
+	col.add_child(_button("运行日志",show_logs))
+	col.add_child(_button("返回",_back))
+
+func show_logs() -> void:
+	var col := _new_dialog(790,490)
+	col.add_child(_label("运行日志",31))
+	var editor := TextEdit.new()
+	editor.editable=false
+	editor.text="\n".join(log_lines)
+	editor.custom_minimum_size=Vector2(0,320)
+	editor.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	editor.wrap_mode=TextEdit.LINE_WRAPPING_BOUNDARY
+	col.add_child(editor)
+	editor.scroll_vertical=log_lines.size()
+	var row:=HBoxContainer.new()
+	var copy:=_button("复制日志",func(): DisplayServer.clipboard_set(editor.text))
+	copy.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	row.add_child(copy)
+	var back:=_button("返回",show_settings)
+	back.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	row.add_child(back)
+	col.add_child(row)
+
+func check_update() -> void:
+	var col := _new_dialog(520,240)
+	col.add_child(_label("检查更新",31))
+	update_label=_label("正在检查版本……",21)
+	update_label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+	update_label.custom_minimum_size.y=65
+	col.add_child(update_label)
+	var open:=_button("打开下载页面",func():
+		if not update_url.is_empty():
+			OS.shell_open(update_url)
+	)
+	open.disabled=true
+	col.add_child(open)
+	col.add_child(_button("返回",show_settings))
+	if is_instance_valid(request):
+		request.cancel_request()
+		request.queue_free()
+	request=HTTPRequest.new()
+	request.timeout=12
+	add_child(request)
+	request.request_completed.connect(func(result:int,code:int,_headers:PackedStringArray,body:PackedByteArray):
+		if not is_instance_valid(update_label) or not is_instance_valid(open):
+			return
+		if result!=HTTPRequest.RESULT_SUCCESS:
+			update_label.text="网络连接失败，请重试。"
+		elif code==404:
+			update_label.text="暂无正式发布版本。"
+		elif code==200:
+			var data=JSON.parse_string(body.get_string_from_utf8())
+			if data is Dictionary:
+				var tag:=str(data.get("tag_name",""))
+				update_label.text="当前 V"+VERSION+"  ·  最新 "+tag
+				update_url=str(data.get("html_url",""))
+				open.disabled=update_url.is_empty()
+			else:
+				update_label.text="版本信息无效。"
+		else:
+			update_label.text="检查失败，状态码 "+str(code)
+	)
+	var err := request.request(RELEASE_API,["Accept: application/vnd.github+json"])
+	if err!=OK:
+		update_label.text="无法发起网络请求。"
+
+func _notification(what: int) -> void:
+	if what==NOTIFICATION_APPLICATION_PAUSED and is_instance_valid(camera):
+		save_game()
+	if what==NOTIFICATION_WM_GO_BACK_REQUEST:
+		if is_instance_valid(current_dialog):
+			close_dialog()
+		elif scene_mode=="game":
+			pause_menu()
+		else:
+			confirm_exit()
+
+func _self_test() -> void:
+	assert(scene_mode=="menu")
+	start_game({})
+	assert(terrain.terrain_tiles==36)
+	assert(terrain.tree_count>1000)
+	assert(terrain.height_at(terrain.river_x(0),0)<terrain.WATER_LEVEL)
+	assert(terrain.height_at(1100,0)>terrain.WATER_LEVEL)
+	camera.pan(Vector2(35,-22))
+	var expected: Dictionary=camera.snapshot()
+	assert(save_game())
+	show_menu()
+	load_game()
+	assert(absf(float(camera.snapshot().x)-float(expected.x))<0.01)
+	pause_menu()
+	show_settings()
+	show_logs()
+	show_menu()
+	print("CITY_SELF_TEST_OK")
+	get_tree().quit()
+
+func _preview() -> void:
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-menu.png")
+	start_game({})
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-map.png")
+	get_tree().quit()
