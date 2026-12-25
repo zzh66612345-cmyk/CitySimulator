@@ -6,6 +6,8 @@ const ROWS:=4
 const BUCKET:=80.0
 var terrain:Node3D
 var road_segments:Dictionary={}
+var occupied:Dictionary={}
+var next_cell:=0
 var lot_vertices:=PackedVector3Array()
 var lot_uv:=PackedVector2Array()
 var lot_indices:=PackedInt32Array()
@@ -21,6 +23,7 @@ func prepare(roads:Array)->void:
 	road_segments.clear()
 	for i in range(roads.size()):
 		var road:Dictionary=roads[i]
+		if str(road.get("structure","surface"))!="surface":continue
 		var path:=GEO.points(road)
 		for j in range(path.size()-1):
 			var a:=path[j];var b:=path[j+1]
@@ -33,7 +36,8 @@ func prepare(roads:Array)->void:
 					if not road_segments.has(k):road_segments[k]=[]
 					road_segments[k].append(seg)
 
-func begin()->void:
+func begin(reset_occupancy:bool=true)->void:
+	if reset_occupancy:occupied.clear();next_cell=0
 	lot_vertices.clear();lot_uv.clear();lot_indices.clear();lot_colors.clear();cells.clear();cell_count=0
 
 func _stations(path:Array[Vector2],cell_size:float)->Array[Vector2]:
@@ -71,7 +75,9 @@ func add_path(path:Array[Vector2],width:float,own_id:int,buildings:Array,kind:St
 				var c0:=a+n1*start;var c1:=b+n2*start
 				var c2:=b+n2*end;var c3:=a+n1*end
 				var center:Vector2=(c0+c1+c2+c3)*0.25
-				if not _valid(center,[c0,c1,c2,c3],cell_size*(row+0.5)+0.65,own_id,buildings):continue
+				var corners:=[c0,c1,c2,c3]
+				if not _valid(center,corners,cell_size*(row+0.5)+0.65,own_id,buildings):continue
+				if not _claim(corners):continue
 				var id:="%d:%d:%d:%d"%[own_id,int(side),i,row]
 				var direction:Vector2=(n1+n2).normalized()*-float(side)
 				var cell:={"id":id,"road":own_id,"side":int(side),"row":row,"station":i,"center":center,"corners":[c0,c1,c2,c3],"size":cell_size,"rotation":atan2(direction.x,direction.y)}
@@ -91,9 +97,52 @@ func _valid(center:Vector2,corners:Array,own_dist:float,own_id:int,buildings:Arr
 		if int(seg.id)==own_id:continue
 		var dist:=center.distance_to(Geometry2D.get_closest_point_to_segment(center,seg.a,seg.b))-float(seg.r)
 		if dist<5.7:return false
-		if own_id>=0 and dist+1.5<own_dist:return false
+		for corner in corners:
+			if Vector2(corner).distance_to(Geometry2D.get_closest_point_to_segment(corner,seg.a,seg.b))<float(seg.r)+0.2:return false
+		if dist+0.1<own_dist:return false
 	for b in buildings:
 		if center.distance_to(Vector2(b.x,b.z))<float(b.radius)+4:return false
+	return true
+
+# Separating axis test: touching edges are permitted, positive overlap is not.
+static func overlaps(a:Array,b:Array)->bool:
+	for polygon in [a,b]:
+		for i in range(polygon.size()):
+			var e:Vector2=polygon[(i+1)%polygon.size()]-polygon[i]
+			var axis:=Vector2(-e.y,e.x).normalized()
+			if axis.length_squared()<0.01:continue
+			var amin:=INF;var amax:=-INF;var bmin:=INF;var bmax:=-INF
+			for p in a:amin=minf(amin,axis.dot(p));amax=maxf(amax,axis.dot(p))
+			for p in b:bmin=minf(bmin,axis.dot(p));bmax=maxf(bmax,axis.dot(p))
+			if minf(amax,bmax)-maxf(amin,bmin)<=0.08:return false
+	return true
+
+func _claim(corners:Array)->bool:
+	# Reject collapsed or folded cells on the inner side of a tight curve.
+	var sign_value:=0.0
+	for i in range(4):
+		var a:Vector2=corners[(i+1)%4]-corners[i]
+		var b:Vector2=corners[(i+2)%4]-corners[(i+1)%4]
+		var cross:=a.cross(b)
+		if absf(cross)<0.15:return false
+		if sign_value!=0.0 and signf(cross)!=sign_value:return false
+		sign_value=signf(cross)
+	var bounds:=Rect2(corners[0],Vector2.ZERO)
+	for p in corners:bounds=bounds.expand(p)
+	var low:=Vector2i(floori(bounds.position.x/20.0),floori(bounds.position.y/20.0));var high:=Vector2i(floori(bounds.end.x/20.0),floori(bounds.end.y/20.0))
+	var checked:Dictionary={}
+	for x in range(low.x,high.x+1):
+		for y in range(low.y,high.y+1):
+			for other in occupied.get(Vector2i(x,y),[]):
+				if checked.has(other.id):continue
+				checked[other.id]=true
+				if overlaps(corners,other.corners):return false
+	var entry:={"id":next_cell,"corners":corners};next_cell+=1
+	for x in range(low.x,high.x+1):
+		for y in range(low.y,high.y+1):
+			var k:=Vector2i(x,y)
+			if not occupied.has(k):occupied[k]=[]
+			occupied[k].append(entry)
 	return true
 
 func _cell(a:Vector2,b:Vector2,c:Vector2,d:Vector2,center:Vector2,color:Color)->void:

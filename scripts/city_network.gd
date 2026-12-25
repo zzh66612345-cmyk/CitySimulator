@@ -15,8 +15,8 @@ var crosswalks:Array=[]
 var road_edges:Dictionary={}
 var directed_component:Dictionary={}
 
-func _node(p:Vector2)->int:
-	var k:=Vector2i(roundi(p.x*4),roundi(p.y*4))
+func _node(p:Vector2,layer:int=0)->int:
+	var k:=Vector3i(roundi(p.x*4),roundi(p.y*4),layer)
 	if node_keys.has(k):return node_keys[k]
 	var id:=nodes.size();nodes.append(p);node_keys[k]=id;outgoing[id]=[];approaches[id]=[]
 	return id
@@ -34,7 +34,7 @@ func _arm(node:int,road:int,other:int)->void:
 	var dir:Vector2=(nodes[other]-nodes[node]).normalized()
 	for a in approaches[node]:
 		if a.dir.dot(dir)>0.995:return
-	approaches[node].append({"road":road,"dir":dir,"width":float(roads[road].width),"highway":str(roads[road].kind).begins_with("highway")})
+	approaches[node].append({"road":road,"dir":dir,"width":float(roads[road].width),"highway":str(roads[road].kind).begins_with("highway") or str(roads[road].get("structure","surface"))!="surface"})
 
 func _edge(a:int,b:int,road:int)->void:
 	if a==b:return
@@ -58,8 +58,10 @@ func rebuild(input:Array,junctions:Array)->void:
 		for k in range(path.size()-1):
 			var a:=path[k];var b:=path[k+1];var delta:=b-a
 			if delta.length()<0.02:continue
-			var stations:Array=[{"id":_node(a),"t":0.0},{"id":_node(b),"t":1.0}]
+			var layer:int=i+1 if str(roads[i].get("structure","surface"))!="surface" else 0
+			var stations:Array=[{"id":_node(a,0 if k==0 else layer),"t":0.0},{"id":_node(b,0 if k==path.size()-2 else layer),"t":1.0}]
 			for id in junction_nodes:
+				if junction_nodes[id].has("roads") and not junction_nodes[id].roads.has(i):continue
 				var p:Vector2=nodes[id]
 				var q:=Geometry2D.get_closest_point_to_segment(p,a,b)
 				if q.distance_to(p)<=1.55:
@@ -99,7 +101,7 @@ func nearest(p:Vector2,max_distance:float,urban_only:bool=false)->int:
 	var dist:=max_distance
 	var result:=-1
 	for i in range(roads.size()):
-		if urban_only and str(roads[i].kind).begins_with("highway"):continue
+		if str(roads[i].get("structure","surface"))!="surface" or (urban_only and str(roads[i].kind).begins_with("highway")):continue
 		var d:=GEO.distance(p,road_paths[i])-float(roads[i].width)*0.5
 		if d<dist:dist=d;result=i
 	return result

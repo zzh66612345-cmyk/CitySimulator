@@ -316,6 +316,7 @@ func clear_construction(roads:Array,buildings:Array) -> void:
 	var buckets:Dictionary={}
 	for road in roads:
 		var points:Array=road.get("path",[road.a,road.b])
+		if str(road.get("structure","surface"))=="tunnel":continue
 		for k in range(points.size()-1):
 			var a:=Vector2(float(points[k][0]),float(points[k][1]))
 			var b:=Vector2(float(points[k+1][0]),float(points[k+1][1]))

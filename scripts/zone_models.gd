@@ -5,6 +5,8 @@ var batches:Dictionary={}
 var track_windows:=false
 var current_home:=""
 var window_material:=ShaderMaterial.new()
+var site_light_material:=StandardMaterial3D.new()
+var finished_kinds:Dictionary={}
 var window_batches:Array=[]
 var window_states:Dictionary={}
 var lit_window_count:=0
@@ -179,6 +181,9 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 	var bw:=w*0.70;var bd:=d*0.65
 	_part(z,deck,Vector3(0,0.08,0),Vector3(w*0.86,0.16,d*0.86),Color("#a58e70"))
 	if stage==0:return # Reserved site, no completed building.
+	for x in [-0.38,0.38]:
+		_part(z,deck,Vector3(w*x,2.4,d*0.36),Vector3(0.13,4.8,0.13),Color("#9a927b"))
+		_part(z,deck,Vector3(w*x,4.8,d*0.36),Vector3(0.9,0.25,0.7),Color("#ffd49a"),"site_lamp")
 	_part(z,deck,Vector3(0,0.32,-d*0.04),Vector3(bw,0.64,bd),Color("#a6a69e"))
 	for side in [-1.0,1.0]:
 		_part(z,deck,Vector3(side*w*0.43,0.75,0),Vector3(0.13,1.5,d*0.88),Color("#bba16c"))
@@ -214,12 +219,13 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 	batches.clear();track_windows=finished
 	if finished:
-		window_batches.clear();window_states.clear();lit_window_count=0
+		window_batches.clear();window_states.clear();finished_kinds.clear();lit_window_count=0
 		if window_material.shader==null:
 			window_material.shader=NIGHT;window_material.set_shader_parameter("off_color",GLASS)
 	for id in plots:
 		var z:Dictionary=plots[id]
-		current_home=str(id) if finished and str(z.kind).begins_with("res") else ""
+		current_home=str(id) if finished else ""
+		if finished:finished_kinds[str(id)]=str(z.kind)
 		var deck:=_deck(z)
 		var stage:int=development.stage(z)
 		if stage<4:_site(z,deck,stage)
@@ -242,7 +248,7 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 			var box:=BoxMesh.new();box.size=Vector3.ONE;mesh=box
 		var material:=StandardMaterial3D.new();material.albedo_color=b.color;material.roughness=0.91
 		var windows:bool=id.begins_with("window")
-		mesh.surface_set_material(0,window_material if windows else material)
+		mesh.surface_set_material(0,window_material if windows else (site_light_material if id.begins_with("site_lamp") else material))
 		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_custom_data=windows;mm.mesh=mesh;mm.instance_count=b.transforms.size()
 		for i in range(b.transforms.size()):
 			mm.set_instance_transform(i,b.transforms[i])
@@ -255,15 +261,21 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 		parent.add_child(instance)
 		if windows:window_batches.append({"mm":mm,"owners":b.owners,"active":[]})
 
-func update_windows(demography,night:float)->void:
+func update_windows(demography,night:float,utilities=null,refresh_state:bool=true)->void:
+	site_light_material.albedo_color=Color("#a4a7a0").lerp(Color("#ffd49a"),night)
+	site_light_material.emission_enabled=true;site_light_material.emission=Color("#ffd49a");site_light_material.emission_energy_multiplier=night*3.0
 	if window_material.shader==null:return
 	window_material.set_shader_parameter("night",night)
+	if not refresh_state:return
 	var state:Dictionary={}
 	for id in demography.homes:
 		var home:Dictionary=demography.homes[id]
 		var count:int=int(demography.resident_count.get(id,0))
 		if count>0 and bool(home.service[2]):
 			state[id]=clampf(float(count)/maxi(1,int(home.capacity))*0.9+0.10,0.14,0.93)
+	if utilities!=null:
+		for id in finished_kinds:
+			if not str(finished_kinds[id]).begins_with("res") and bool(utilities.zone_service.get(id,[false,false,false])[2]):state[id]=0.8
 	if state==window_states:return
 	window_states=state;lit_window_count=0
 	var seen:Dictionary={}

@@ -77,6 +77,18 @@ var population:=0
 var powered_pipes:Array[bool]=[]
 var supplied:Array[bool]=[]
 var road_mode:="straight"
+var road_structure:="surface"
+var tunnel_overlay:Node3D
+var tolls:Array=[]
+var toll_revenue:=0
+var placement_visual:Node3D
+var placement_result:Dictionary={}
+var placement_point:Variant=null
+var placement_kind:=""
+var facade_windows:Dictionary={}
+var work_lights:Array=[]
+var work_light_material:=StandardMaterial3D.new()
+var last_window_signature:=-1
 var draft_start:Variant=null
 var draft_end:Variant=null
 var draft_control:Variant=null
@@ -150,6 +162,8 @@ var outfall_sites:Dictionary={}
 var effluent_materials:Array[ShaderMaterial]=[]
 var effluent_time:=0.0
 var manual_windows:Dictionary={}
+var civic_windows:Dictionary={}
+var civic_lit_windows:=0
 var manual_window_glow:=StandardMaterial3D.new()
 var manual_window_dark:=StandardMaterial3D.new()
 var manual_lit_windows:=0
@@ -178,6 +192,9 @@ func _ready()->void:
 	pipe_visual=Node3D.new();add_child(pipe_visual)
 	info_visual=Node3D.new();add_child(info_visual)
 	draft_visual=Node3D.new();add_child(draft_visual)
+	tunnel_overlay=Node3D.new();add_child(tunnel_overlay);tunnel_overlay.hide()
+	placement_visual=Node3D.new();add_child(placement_visual)
+	work_light_material.albedo_color=Color("#fff0bb");work_light_material.emission_enabled=true;work_light_material.emission=Color("#ffdd97")
 	zone_visual=Node3D.new();add_child(zone_visual)
 	finished_visual=Node3D.new();zone_visual.add_child(finished_visual)
 	site_visual=Node3D.new();zone_visual.add_child(site_visual)
@@ -221,6 +238,10 @@ func _snap(p:Vector2,water:bool)->Vector2:
 	var best:=18.0 if water else 16.0
 	for segment in (pipes if water else roads):
 		var path:Array[Vector2]=ROAD_GEOMETRY.points(segment)
+		if not water and str(segment.get("structure","surface"))!="surface":
+			for q in [path[0],path[-1]]:
+				if q.distance_to(p)<best:result=q;best=q.distance_to(p)
+			continue
 		for j in range(path.size()-1):
 			var q:=Geometry2D.get_closest_point_to_segment(p,path[j],path[j+1])
 			if q.distance_to(p)<best:
@@ -236,6 +257,8 @@ func _snap(p:Vector2,water:bool)->Vector2:
 
 func select_tool(id:String)->void:
 	tool=id
+	clear_placement(false)
+	if not is_road_tool():road_structure="surface";tunnel_overlay.hide()
 	inspected_plot=""
 	zone_pending.clear();zone_active=false;zone_last=null
 	zone_visual.visible=not is_zone_tool()
@@ -260,6 +283,7 @@ func select_tool(id:String)->void:
 		"water_house":status="道路旁 · 加压储水 · 与取水泵接入同一管网"
 		"outfall":status="点选河岸 · 自动朝向河流 · 排放污水会污染河流"
 		"recycling":status="道路旁空地 · 需要电力 · 优先处理污水"
+		"toll":status="拖动收费站模型至四道高速，确认后建设"
 		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 灰色未连接"
 		_:status="单指拖动 · 双指缩放与旋转"
 	if CIVIC_DATA.has(id):status="道路旁空地 · "+CIVIC_DATA.TYPES[id].name+" · "+str(CIVIC_DATA.TYPES[id].cost)
@@ -316,7 +340,7 @@ func tap(p:Vector2)->void:
 			status+=" · 可继续建设"
 			changed.emit()
 		return
-	place_building(_snap_build_lot(p,tool),tool)
+	if is_placement_tool():preview_placement(p)
 
 func _inspect_plot()->void:
 	var plot:Dictionary=development.plots.get(inspected_plot,{})
@@ -478,6 +502,13 @@ func set_road_mode(mode:String)->void:
 	clear_draft(false)
 	_set_status("拖动规划曲线，松手后可调弯度" if mode=="curve" else "拖动规划道路，确认后建设")
 
+func set_structure(mode:String)->void:
+	if mode not in ["surface","bridge","tunnel"]:return
+	road_structure=mode
+	clear_draft(false);_update_committed_grid()
+	tunnel_overlay.visible=mode=="tunnel" and is_road_tool()
+	_set_status({"surface":"地面道路 · 拖动规划","bridge":"桥梁 · 拖动选择两端","tunnel":"地下隧道 · 蓝色地下视图 · 拖动选择洞口"}[mode])
+
 func clear_draft(notify:bool=true)->void:
 	draft_start=null;draft_end=null;draft_control=null;draft_path.clear();draft_result={}
 	pointer_active=false;pointer_bending=false;pointer_before.clear()
@@ -488,6 +519,7 @@ func clear_draft(notify:bool=true)->void:
 	if is_instance_valid(draft_visual):
 		for child in draft_visual.get_children():
 			draft_visual.remove_child(child);child.queue_free()
+	if is_instance_valid(committed_grid) and committed_grid.visible:_update_committed_grid()
 	if notify:_set_status("已取消规划")
 
 func road_pointer_down(p:Vector2)->void:
@@ -542,13 +574,25 @@ func _update_draft()->void:
 			draft_path=ROAD_GEOMETRY.quadratic(a,draft_control,b)
 		else:
 			draft_path.assign([a,b])
-		draft_result=_validate_road(draft_path,tool)
+		draft_result=_validate_road(draft_path,tool,road_structure)
 		_measure_angle(draft_path)
 	for child in draft_visual.get_children():
 		draft_visual.remove_child(child);child.queue_free()
 	if draft_path.size()>1:
-		var color:=Color("#55d8a0") if draft_result.ok else Color("#ef7967")
-		_path_band(draft_visual,ROAD_GEOMETRY.densify(draft_path),float(ROAD_TYPES[tool].width),color,0,0.85,bool(draft_result.bridge),false,true)
+		var color:=Color("#62b9ed") if road_structure=="tunnel" else (Color("#e4ce78") if road_structure=="bridge" else Color("#55d8a0"))
+		if not draft_result.ok:color=Color("#ef7967")
+		var samples:=ROAD_GEOMETRY.densify(draft_path,4.0)
+		var base_color:=color
+		var batch:Array[Vector2]=[samples[0]]
+		for i in range(samples.size()-1):
+			var mid:Vector2=(samples[i]+samples[i+1])*0.5
+			var blocked:bool=draft_result.ok and _conflict_at(mid, draft_result)
+			var next_color:=Color("#ef7967") if blocked else color
+			if next_color!=base_color and batch.size()>1:
+				_path_band(draft_visual,batch,float(ROAD_TYPES[tool].width),base_color,0,1.05,bool(draft_result.bridge),false,true)
+				batch=[samples[i]]
+			base_color=next_color;batch.append(samples[i+1])
+		if batch.size()>1:_path_band(draft_visual,batch,float(ROAD_TYPES[tool].width),base_color,0,1.05,bool(draft_result.bridge),false,true)
 		_draft_dot(a,Color("#f2f8df"))
 		_draft_dot(b,color)
 		_draw_angle_guide(draft_path)
@@ -556,7 +600,9 @@ func _update_draft()->void:
 		if road_mode=="curve":
 			_draft_dot(draft_path[draft_path.size()/2],Color("#f2d181"))
 	_update_draft_grid()
-	status="%d 米 · %s %d° · 预计 %d · %s"%[roundi(float(draft_result.length)),draft_angle_name,draft_angle,int(draft_result.cost),"确认或取消" if draft_result.ok else draft_result.reason]
+	var warning:="确认或取消" if draft_result.ok else str(draft_result.reason)
+	if draft_result.ok and not draft_result.get("conflict_shapes",[]).is_empty():warning="红色路段将拆除 %d 栋 · %d 格地块"%[int(draft_result.demolish_count),draft_result.affected_zones.size()]
+	status="%d 米 · %s %d° · 费用 %d · %s"%[roundi(float(draft_result.length)),draft_angle_name,draft_angle,int(draft_result.cost),warning]
 	changed.emit()
 
 func _road_reference(p:Vector2,direction:Vector2)->Dictionary:
@@ -564,6 +610,7 @@ func _road_reference(p:Vector2,direction:Vector2)->Dictionary:
 	var ref:=Vector2.UP
 	var found:=false
 	for road in roads:
+		if str(road.get("structure","surface"))!="surface":continue
 		var path:=ROAD_GEOMETRY.points(road)
 		for i in range(path.size()-1):
 			var q:=Geometry2D.get_closest_point_to_segment(p,path[i],path[i+1])
@@ -583,7 +630,7 @@ func _snap_road_end(p:Vector2)->Vector2:
 	var end:=_snap(p,false)
 	if draft_start==null:return end
 	for road in roads:
-		if ROAD_GEOMETRY.distance(end,ROAD_GEOMETRY.points(road))<0.5:return end
+		if str(road.get("structure","surface"))=="surface" and ROAD_GEOMETRY.distance(end,ROAD_GEOMETRY.points(road))<0.5:return end
 	var delta:Vector2=end-Vector2(draft_start)
 	if delta.length()<14:return end
 	var reference:=_road_reference(Vector2(draft_start),delta.normalized())
@@ -608,7 +655,7 @@ func _measure_angle(path:Array[Vector2])->void:
 
 func _update_committed_grid()->void:
 	if not is_instance_valid(committed_grid):return
-	committed_grid.visible=is_road_tool() or is_zone_tool() or BUILD_TYPES.has(tool)
+	committed_grid.visible=(is_road_tool() and road_structure=="surface") or is_zone_tool() or BUILD_TYPES.has(tool)
 	if not committed_grid.visible:
 		zone_cells.clear();zone_buckets.clear();committed_grid.mesh=null;committed_lot_count=0;return
 	lot_builder.prepare(roads)
@@ -616,6 +663,7 @@ func _update_committed_grid()->void:
 	for id in zones:lot_builder.zone_colors[id]=ZONE_TYPES.get(zones[id].kind,Color.WHITE)
 	lot_builder.begin()
 	for i in range(roads.size()):
+		if str(roads[i].get("structure","surface"))!="surface":continue
 		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings,str(roads[i].kind))
 	zone_cells=lot_builder.cells.duplicate(true)
 	zone_buckets.clear()
@@ -627,15 +675,24 @@ func _update_committed_grid()->void:
 	committed_grid.mesh=lot_builder.mesh()
 
 func _update_draft_grid()->void:
-	draft_grid.visible=is_road_tool() and draft_path.size()>1
+	draft_grid.visible=is_road_tool() and road_structure=="surface" and draft_path.size()>1
 	if not draft_grid.visible:
 		draft_grid.mesh=null;draft_lot_count=0;return
-	lot_builder.begin()
-	# Avoid building thousands of cells for an out-of-limit red draft.
+	# Use one spatial claim index for the existing AND provisional road cells.
+	# Existing grid is re-cut around the preview, so crossing grids never stack.
+	var all:=roads.duplicate()
+	var encoded:Array=[]
+	for p in draft_path:encoded.append(_ary(p))
+	all.append({"a":encoded[0],"b":encoded[-1],"path":encoded,"width":ROAD_TYPES[tool].width,"kind":tool})
+	lot_builder.prepare(all);lot_builder.begin()
+	for i in range(roads.size()):
+		if str(roads[i].get("structure","surface"))!="surface":continue
+		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings,str(roads[i].kind))
+	committed_grid.mesh=lot_builder.mesh()
+	lot_builder.begin(false)
 	if float(draft_result.get("length",0))<=1800:
-		lot_builder.add_path(draft_path,float(ROAD_TYPES[tool].width),-1,buildings,tool)
-	draft_lot_count=lot_builder.cell_count
-	draft_grid.mesh=lot_builder.mesh()
+		lot_builder.add_path(draft_path,float(ROAD_TYPES[tool].width),roads.size(),buildings,tool)
+	draft_lot_count=lot_builder.cell_count;draft_grid.mesh=lot_builder.mesh()
 
 func _draw_distance_guides(path:Array[Vector2])->void:
 	var travelled:=0.0;var next:=50.0
@@ -682,36 +739,59 @@ func _draft_dot(p:Vector2,color:Color)->void:
 func confirm_draft()->bool:
 	if draft_path.size()<2:return false
 	var path:=draft_path.duplicate()
-	if not place_road_path(path,tool):return false
+	if not place_road_path(path,tool,road_structure):return false
 	clear_draft(false)
 	changed.emit()
 	return true
 
-func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
+func _validate_road(path:Array[Vector2],kind:String,structure:String="surface")->Dictionary:
 	var length:float=ROAD_GEOMETRY.length(path)
-	var result:={"ok":false,"reason":"","length":length,"cost":0,"bridge":false}
+	var result:={"ok":false,"reason":"","length":length,"cost":0,"bridge":structure=="bridge","structure":structure,"affected_buildings":[],"affected_zones":[],"affected_plots":[],"conflict_shapes":[],"demolish_count":0}
 	if not ROAD_TYPES.has(kind) or path.size()<2 or not _land(path[0]) or not _land(path[-1]):
 		result.reason="道路两端必须位于陆地";return result
 	if length<14 or length>1800:
 		result.reason="道路长度须在14至1800米之间";return result
 	var width:float=ROAD_TYPES[kind].width
+	result.cost=ceili(length*float(ROAD_TYPES[kind].price)*(2.4 if structure=="bridge" else (3.2 if structure=="tunnel" else 1.0)))+(700 if structure!="surface" else 0)
+	if structure!="surface" and length<90:result.reason="桥梁与隧道至少需要90米";return result
 	for i in range(1,path.size()-1):
 		var a:Vector2=path[i]-path[i-1]
 		var b:Vector2=path[i+1]-path[i]
 		var angle:=absf(a.angle_to(b))
 		if angle>0.03 and minf(a.length(),b.length())/angle<width*0.65:
 			result.reason="曲线过急，请减小弯度";return result
-	for building in buildings:
-		if ROAD_GEOMETRY.distance(_point(building),path)<float(building.radius)+width*0.5+2:
-			result.reason="道路与现有建筑重叠";return result
-	for z in zones.values():
-		if ROAD_GEOMETRY.distance(Vector2(z.x,z.z),path)<float(z.size)*0.45+width*0.5:
-			result.reason="道路与已规划地块重叠，请先清除分区";return result
+	# Surface roads can clear only their own footprint; tunnels/bridges only
+	# conflict at their approaches. Keep planned demolition non-destructive until ✓.
+	var conflict_path:=ROAD_GEOMETRY.densify(path,5.0)
+	if structure!="surface":
+		var entrance:Array[Vector2]=[]
+		for p in conflict_path:
+			if p.distance_to(path[0])<27.0 or p.distance_to(path[-1])<27.0:entrance.append(p)
+		conflict_path=entrance
+	var width_margin:=width*0.5
+	for i in range(buildings.size()):
+		var building:Dictionary=buildings[i]
+		var polygon:=_footprint(_point(building),_building_size(str(building.kind)),float(building.get("rotation",0.0)))
+		if _corridor_hits(polygon,conflict_path,width_margin+0.25,structure!="surface"):
+			result.affected_buildings.append(i);result.conflict_shapes.append({"polygon":polygon,"radius":width_margin+0.25})
+	for id in zones:
+		var z:Dictionary=zones[id];var point:=Vector2(z.x,z.z)
+		var polygon:=_footprint(point,Vector2.ONE*float(z.size),float(z.rotation))
+		if _corridor_hits(polygon,conflict_path,width_margin,structure!="surface"):
+			result.affected_zones.append(id);result.conflict_shapes.append({"polygon":polygon,"radius":width_margin})
+	var affected:Dictionary={}
+	for id in result.affected_zones:affected[id]=true
+	for id in development.plots:
+		var plot:Dictionary=development.plots[id]
+		for cell in plot.cells:
+			if affected.has(cell):
+				result.affected_plots.append(id);break
+	result.demolish_count=result.affected_buildings.size()+result.affected_plots.size()
 	for road in roads:
 		var existing:=ROAD_GEOMETRY.points(road)
 		var same_end:bool=(existing[0].distance_to(path[0])<3 and existing[-1].distance_to(path[-1])<3) or (existing[-1].distance_to(path[0])<3 and existing[0].distance_to(path[-1])<3)
 		var sample:Vector2=path[0].lerp(path[-1],0.5) if path.size()==2 else path[path.size()/2]
-		if same_end and ROAD_GEOMETRY.distance(sample,existing)<5:
+		if same_end and str(road.get("structure","surface"))==structure and ROAD_GEOMETRY.distance(sample,existing)<5:
 			result.reason="此处已有道路";return result
 	var samples:=ROAD_GEOMETRY.densify(path,10)
 	var last_y:float=terrain.surface_height_at(samples[0].x,samples[0].y)
@@ -719,11 +799,11 @@ func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
 		var p:=samples[j]
 		if not _inside(p):result.reason="道路超出地图";return result
 		var h:float=terrain.surface_height_at(p.x,p.y)
-		if h<terrain.WATER_LEVEL+0.5:result.bridge=true
-		if absf(h-last_y)>samples[j].distance_to(samples[j-1])*0.38 and h>terrain.WATER_LEVEL+6 and last_y>terrain.WATER_LEVEL+6:
+		if h<terrain.WATER_LEVEL+0.5 and structure=="surface":result.bridge=true
+		if structure=="surface" and absf(h-last_y)>samples[j].distance_to(samples[j-1])*0.38 and h>terrain.WATER_LEVEL+6 and last_y>terrain.WATER_LEVEL+6:
 			result.reason="地形过陡，请调整道路路线";return result
 		last_y=h
-	result.cost=ceili(length*float(ROAD_TYPES[kind].price))+(500 if result.bridge else 0)
+	if structure=="surface" and result.bridge:result.cost+=500
 	if funds<int(result.cost):result.reason="资金不足";return result
 	result.ok=true
 	return result
@@ -731,17 +811,79 @@ func _validate_road(path:Array[Vector2],kind:String)->Dictionary:
 func place_road(a:Vector2,b:Vector2,kind:String)->bool:
 	return place_road_path([a,b],kind)
 
-func place_road_path(path:Array[Vector2],kind:String)->bool:
-	var result:=_validate_road(path,kind)
+func _hits_path(p:Vector2,radius:float,path:Array[Vector2],structure:String)->bool:
+	if structure=="surface":return ROAD_GEOMETRY.distance(p,path)<radius
+	for point in path:
+		if p.distance_to(point)<radius:return true
+	return false
+
+func _conflict_at(p:Vector2,result:Dictionary)->bool:
+	for shape in result.get("conflict_shapes",[]):
+		if _point_polygon_distance(p,shape.polygon)<float(shape.radius):return true
+	return false
+
+func place_road_path(path:Array[Vector2],kind:String,structure:String="surface")->bool:
+	var result:=_validate_road(path,kind,structure)
 	if not result.ok:
 		_set_status(result.reason);return false
 	var encoded:Array=[]
 	for p in path:encoded.append(_ary(p))
-	roads.append({"a":_ary(path[0]),"b":_ary(path[-1]),"path":encoded,"width":ROAD_TYPES[kind].width,"kind":kind,"bridge":result.bridge,"cost":result.cost,"oneway":ROAD_TYPES[kind].oneway,"highway":ROAD_TYPES[kind].highway,"utilities":true})
-	funds-=int(result.cost);history.append("road")
+	var demolished:=_demolish_road_conflicts(result)
+	roads.append({"a":_ary(path[0]),"b":_ary(path[-1]),"path":encoded,"width":ROAD_TYPES[kind].width,"kind":kind,"bridge":result.bridge,"structure":structure,"cost":result.cost,"oneway":ROAD_TYPES[kind].oneway,"highway":ROAD_TYPES[kind].highway,"utilities":true})
+	funds-=int(result.cost);history.append(demolished if not demolished.is_empty() else "road")
 	_rebuild()
-	_set_status("已建设 %d 米%s  −%d"%[roundi(float(result.length)),"桥梁" if result.bridge else "道路",int(result.cost)])
+	_set_status("已建设 %d 米%s  −%d · 拆除 %d"%[roundi(float(result.length)),"隧道" if structure=="tunnel" else ("桥梁" if result.bridge else "道路"),int(result.cost),int(result.demolish_count)])
 	return true
+
+# Manual building IDs are indexed in older saves. Shift only surviving IDs,
+# never accidentally transfer residents/jobs to a different building.
+func _remap_manual_ids(mapping:Dictionary)->void:
+	for id in demography.households.keys():
+		var family:Dictionary=demography.households[id]
+		var home:=str(family.home)
+		if home.begins_with("m:"):
+			if not mapping.has(home):
+				demography.moved_out+=family.members.size();demography.households.erase(id);continue
+			family.home=mapping[home]
+		for person in family.members:
+			var job:=str(person.get("job",""))
+			if job.begins_with("m:"):person.job=mapping.get(job,"")
+	for i in range(demography.pending.size()-1,-1,-1):
+		var trip:Dictionary=demography.pending[i];var home:=str(trip.home)
+		if home.begins_with("m:"):
+			if not mapping.has(home):demography.pending.remove_at(i)
+			else:trip.home=mapping[home]
+	var deaths:Dictionary={}
+	for id in demography.death_events:
+		var key:String=str(id)
+		if key.begins_with("m:"):key=str(mapping.get(key,""))
+		if not key.is_empty():deaths[key]=demography.death_events[id]
+	demography.death_events=deaths
+	demography.arrival_cooldown.clear()
+
+func _demolish_road_conflicts(result:Dictionary)->Dictionary:
+	if result.affected_buildings.is_empty() and result.affected_zones.is_empty():return {}
+	var action:={"kind":"road_demolition","prior_buildings":buildings.duplicate(true),"mapping":{},"zones":{},"plots":{}}
+	var damaged:Dictionary={}
+	for id in result.affected_buildings:damaged[int(id)]=true
+	if not damaged.is_empty():
+		var surviving:Array=[]
+		for i in range(buildings.size()):
+			if damaged.has(i):
+				if CIVIC_DATA.has(str(buildings[i].kind)):civic.remove_building(buildings[i])
+			else:
+				action.mapping["m:%d"%i]="m:%d"%surviving.size();surviving.append(buildings[i])
+		_remap_manual_ids(action.mapping);buildings=surviving
+	var erase:Dictionary={}
+	for id in result.affected_zones:erase[id]=true
+	for id in result.affected_plots:
+		if not development.plots.has(id):continue
+		action.plots[id]=development.plots[id].duplicate(true)
+		for cell in development.plots[id].cells:erase[cell]=true
+		development.plots.erase(id)
+	for id in erase:
+		if zones.has(id):action.zones[id]=zones[id].duplicate(true);zones.erase(id)
+	return action
 
 func place_pipe(a:Vector2,b:Vector2)->bool:
 	if not _inside(a) or not _inside(b) or a.distance_to(b)<8 or a.distance_to(b)>1800:
@@ -768,57 +910,105 @@ func _shore_location(p:Vector2,kind:String)->Dictionary:
 	var front:=-outward
 	return {"point":point,"rotation":atan2(front.x,front.y),"shore":Vector2(x,z)}
 
-func place_building(p:Vector2,kind:String)->bool:
-	if not BUILD_TYPES.has(kind) or not _inside(p):
-		_set_status("此处不能放置建筑");return false
+func _building_size(kind:String)->Vector2:
+	if CIVIC_DATA.has(kind):return CIVIC_DATA.TYPES[kind].size
+	if FACILITIES.has(kind):return FACILITIES.size_for(kind)
+	return {"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30)}.get(kind,Vector2(20,20))
+
+func _footprint(p:Vector2,size:Vector2,angle:float,margin:float=0.0)->Array:
+	var half:=size*0.5+Vector2.ONE*margin
+	var out:Array=[]
+	for corner in [Vector2(-half.x,-half.y),Vector2(half.x,-half.y),Vector2(half.x,half.y),Vector2(-half.x,half.y)]:out.append(p+corner.rotated(-angle))
+	return out
+
+func _point_polygon_distance(p:Vector2,polygon:Array)->float:
+	if Geometry2D.is_point_in_polygon(p,PackedVector2Array(polygon)):return 0.0
+	var d:=INF
+	for i in range(polygon.size()):d=minf(d,_dist(p,polygon[i],polygon[(i+1)%polygon.size()]))
+	return d
+
+func _corridor_hits(poly:Array,path:Array[Vector2],radius:float,points_only:bool=false)->bool:
+	if path.is_empty():return false
+	var bounds:=Rect2(poly[0],Vector2.ZERO)
+	for p in poly:bounds=bounds.expand(p)
+	bounds=bounds.grow(radius)
+	var route_bounds:=Rect2(path[0],Vector2.ZERO)
+	for p in path:route_bounds=route_bounds.expand(p)
+	if not bounds.intersects(route_bounds.grow(0.1),true):return false
+	for p in path:
+		if _point_polygon_distance(p,poly)<radius:return true
+	if points_only:return false
+	for i in range(path.size()-1):
+		for j in range(poly.size()):
+			if Geometry2D.segment_intersects_segment(path[i],path[i+1],poly[j],poly[(j+1)%poly.size()]) is Vector2:return true
+			if _dist(poly[j],path[i],path[i+1])<radius:return true
+	return false
+
+func _validate_building(p:Vector2,kind:String,grid_required:bool=false)->Dictionary:
+	var result:={"ok":false,"reason":"此处不能放置建筑","point":p,"rotation":0.0,"cost":0}
+	if not BUILD_TYPES.has(kind) or not _inside(p):return result
+	var cost:int=BUILD_TYPES[kind].cost;result.cost=cost
 	var shoreline:=FACILITIES.is_shore(kind)
 	var shore_face:Dictionary={}
 	if shoreline:
 		var shore_distance:float=absf(absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y))
-		if shore_distance>130:
-			_set_status("请点击河岸附近");return false
+		if shore_distance>130:result.reason="请点击河岸附近";return result
 		shore_face=_shore_location(p,kind);p=shore_face.point
-	elif not _land(p):
-		_set_status("此处不能放置建筑");return false
+	elif not _land(p):return result
 	var radius:float=BUILD_TYPES[kind].radius
+	var face:=_building_face(p)
+	var rotation:float=shore_face.rotation if shoreline else face.rotation
+	result.point=p;result.rotation=rotation
 	if absf(p.x)+radius>2985 or absf(p.y)+radius>2985:
-		_set_status("建筑超出地图");return false
+		result.reason="建筑超出地图";return result
 	var h:float=terrain.surface_height_at(p.x,p.y)
+	var footprint:=_footprint(p,_building_size(kind),rotation,0.5)
 	if not shoreline:
-		for offset in [Vector2(radius,0),Vector2(-radius,0),Vector2(0,radius),Vector2(0,-radius)]:
-			var q:Vector2=p+offset
+		for q in footprint:
 			if not _land(q) or absf(terrain.surface_height_at(q.x,q.y)-h)>7:
-				_set_status("地块不平坦或靠近水面");return false
+				result.reason="地块不平坦或靠近水面";return result
 	else:
-		# The platform should meet the rendered bank, not float several metres above water.
 		var landward:Vector2=(p-Vector2(shore_face.shore)).normalized()
 		if terrain.surface_height_at(p.x+landward.x*14,p.y+landward.y*14)>terrain.WATER_LEVEL+3.5:
-			_set_status("河岸过陡，请选择平缓位置");return false
+			result.reason="河岸过陡，请选择平缓位置";return result
 	for building in buildings:
-		if p.distance_to(_point(building))<radius+float(building.radius)+3:
-			_set_status("与现有建筑重叠");return false
+		var other:=_footprint(_point(building),_building_size(str(building.kind)),float(building.get("rotation",0.0)),0.5)
+		if LOTS.overlaps(footprint,other):
+			result.reason="与现有建筑重叠";return result
 	for z in zones.values():
-		if p.distance_to(Vector2(z.x,z.z))<radius+float(z.size)*0.5:
-			_set_status("与规划建筑重叠");return false
+		if LOTS.overlaps(footprint,_footprint(Vector2(z.x,z.z),Vector2.ONE*float(z.size),float(z.rotation))):
+			result.reason="与规划建筑重叠";return result
 	var near_road:=false
 	for road in roads:
-		var distance:=ROAD_GEOMETRY.distance(p,ROAD_GEOMETRY.points(road))
-		if distance<radius+float(road.width)*0.5+2:
-			_set_status("建筑不能覆盖道路");return false
+		if str(road.get("structure","surface"))!="surface":continue
+		var path:=ROAD_GEOMETRY.points(road)
+		if _corridor_hits(footprint,path,float(road.width)*0.5+0.35):
+			result.reason="建筑不能覆盖道路";return result
+		var distance:=ROAD_GEOMETRY.distance(p,path)
 		if distance<radius+float(road.width)*0.5+55 and not str(road.kind).begins_with("highway"):
 			near_road=true
 	if kind=="pump":
 		var shore:float=absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y)
-		if shore<15 or shore>115:
-			_set_status("取水站必须放在河岸附近");return false
-	elif not shoreline and not near_road:
-		_set_status("请先建设附近道路");return false
-	var cost:int=BUILD_TYPES[kind].cost
-	if funds<cost:
-		_set_status("资金不足");return false
-	var face:=_building_face(p)
-	var rotation:float=shore_face.rotation if shoreline else face.rotation
-	buildings.append({"x":p.x,"z":p.y,"kind":kind,"radius":radius,"cost":cost,"rotation":rotation})
+		if shore<15 or shore>115:result.reason="取水站必须放在河岸附近";return result
+	elif not shoreline and not near_road:result.reason="请先建设附近道路";return result
+	if grid_required:
+		var grid_ok:=false
+		var entry:Vector2=p+Vector2(sin(rotation),cos(rotation))*_building_size(kind).y*0.5
+		for cell in zone_cells:
+			if int(cell.row)!=0:continue
+			if int(cell.road)==int(face.road) and Vector2(cell.center).distance_to(entry)<maxf(18.0,_building_size(kind).x*0.5+10.0):
+				grid_ok=true;break
+			if shoreline and Vector2(cell.center).distance_to(p)<radius+48.0:grid_ok=true;break
+		if not grid_ok:result.reason="需要连接道路网格";return result
+	if funds<cost:result.reason="资金不足";return result
+	result.ok=true;result.reason="确认放置";return result
+
+func place_building(p:Vector2,kind:String)->bool:
+	var result:=_validate_building(p,kind)
+	if not result.ok:_set_status(result.reason);return false
+	p=result.point
+	var cost:int=result.cost
+	buildings.append({"x":p.x,"z":p.y,"kind":kind,"radius":BUILD_TYPES[kind].radius,"cost":cost,"rotation":result.rotation})
 	funds-=cost;history.append("building")
 	_rebuild()
 	var extra:=""
@@ -827,12 +1017,113 @@ func place_building(p:Vector2,kind:String)->bool:
 	_set_status("已放置%s  −%d%s"%[_building_name(kind),cost,extra])
 	return true
 
+func is_placement_tool()->bool:
+	return BUILD_TYPES.has(tool) or tool=="toll"
+
+func clear_placement(notify:bool=true)->void:
+	placement_result={};placement_point=null;placement_kind=""
+	if is_instance_valid(placement_visual):
+		for child in placement_visual.get_children():placement_visual.remove_child(child);child.queue_free()
+	if notify:_set_status("已取消放置")
+
+func _toll_result(p:Vector2)->Dictionary:
+	var result:={"ok":false,"reason":"收费站须放在四车道高速公路直线段","point":p,"rotation":0.0,"road":-1,"cost":6000}
+	var best:=35.0
+	for i in range(roads.size()):
+		var r:Dictionary=roads[i]
+		if r.kind!="highway_4" or str(r.get("structure","surface"))!="surface" or bool(r.bridge):continue
+		var st:=ROAD_GEOMETRY.station(p,ROAD_GEOMETRY.points(r))
+		if float(st.distance)>=best or float(st.along)<35 or float(st.length)-float(st.along)<35:continue
+		var ahead:=ROAD_GEOMETRY.station(Vector2(st.point)+Vector2(st.direction)*22,ROAD_GEOMETRY.points(r))
+		var behind:=ROAD_GEOMETRY.station(Vector2(st.point)-Vector2(st.direction)*22,ROAD_GEOMETRY.points(r))
+		if absf(Vector2(ahead.direction).dot(behind.direction))<0.985:continue
+		best=float(st.distance);result.road=i;result.point=st.point;result.rotation=atan2(st.direction.x,st.direction.y)
+	if int(result.road)<0:return result
+	for j in junctions:
+		if Vector2(j.p).distance_to(result.point)<45:result.reason="收费站需远离交叉口";return result
+	for t in tolls:
+		if Vector2(t.x,t.z).distance_to(result.point)<100:result.reason="与现有收费站过近";return result
+	if funds<int(result.cost):result.reason="资金不足";return result
+	result.ok=true;result.reason="确认建设收费站";return result
+
+func _draw_toll(parent:Node3D,t:Dictionary,local_model:bool=false)->Node3D:
+	var site:=Node3D.new();parent.add_child(site)
+	if not local_model:
+		var point:=Vector2(t.x,t.z);site.position=Vector3(point.x,_road_y(point,false),point.y);site.rotation.y=float(t.rotation)
+	for x in [-13.1,-6.0,0.0,6.0,13.1]:
+		_box(site,Vector3(x,0.4,0),Vector3(0.9,0.8,12.0),Color("#a6aca7"))
+		_box(site,Vector3(x,2.7,0),Vector3(0.65,5.4,0.75),Color("#d3d7d1"))
+		if absf(x)<10:
+			_box(site,Vector3(x,1.7,-2.5),Vector3(1.3,2.6,2.2),Color("#e2e2d4"))
+			_box(site,Vector3(x,2.20,-1.34),Vector3(1.1,0.7,0.12),Color("#517f93"))
+	_box(site,Vector3(0,6.0,0),Vector3(29,0.75,10),Color("#476d84"))
+	_box(site,Vector3(0,5.5,-5.15),Vector3(28,0.55,0.3),Color("#b4c9d1"))
+	for x in [-9.5,-3.1,3.1,9.5]:
+		_box(site,Vector3(x,5.2,-5.0),Vector3(1.5,0.7,0.2),Color("#60dc9f"))
+		_box(site,Vector3(x,5.2,5.0),Vector3(1.5,0.7,0.2),Color("#60dc9f"))
+	return site
+
+func preview_placement(raw:Vector2)->void:
+	if not is_placement_tool():return
+	placement_point=raw
+	var result:=_toll_result(raw) if tool=="toll" else _validate_building(_snap_build_lot(raw,tool),tool,true)
+	placement_result=result
+	if placement_kind!=tool or placement_visual.get_child_count()==0:
+		for child in placement_visual.get_children():placement_visual.remove_child(child);child.queue_free()
+		placement_kind=tool
+		if tool=="toll":_draw_toll(placement_visual,{},true)
+		else:
+			var model:Node3D=CIVIC_MODELS.instance_for(tool) if CIVIC_DATA.has(tool) else (FACILITIES.instance_for(tool) if FACILITIES.has(tool) else null)
+			if model!=null:placement_visual.add_child(model)
+			else:_box(placement_visual,Vector3(0,4,0),Vector3(_building_size(tool).x,8,_building_size(tool).y),Color("#c5ccbf"))
+		var size:=Vector2(28,12) if tool=="toll" else _building_size(tool)
+		_box(placement_visual,Vector3(0,-0.04,0),Vector3(size.x+0.8,0.12,size.y+0.8),Color("#9eb29b"))
+	var point:Vector2=result.point
+	placement_visual.position=Vector3(point.x,maxf(terrain.surface_height_at(point.x,point.y),terrain.WATER_LEVEL)+0.65,point.y)
+	placement_visual.rotation.y=float(result.rotation)
+	var tint:=StandardMaterial3D.new();tint.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA
+	tint.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED
+	tint.albedo_color=Color(0.30,0.92,0.62,0.31) if result.ok else Color(1.0,0.19,0.17,0.50)
+	for mesh in placement_visual.find_children("*","MeshInstance3D",true,false):
+		mesh.material_overlay=tint;mesh.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_set_status("%s · 费用 %d · %s"%["收费站" if tool=="toll" else _building_name(tool),int(result.cost),str(result.reason)])
+
+func confirm_placement()->bool:
+	if placement_point==null or not is_placement_tool():return false
+	preview_placement(placement_point)
+	if not bool(placement_result.get("ok",false)):return false
+	var result:=placement_result.duplicate()
+	if tool=="toll":
+		var point:Vector2=result.point
+		tolls.append({"x":point.x,"z":point.y,"road":result.road,"rotation":result.rotation,"cost":result.cost,"fee":12,"passed":0})
+		funds-=int(result.cost);history.append("toll")
+		clear_placement(false);_rebuild();_set_status("收费站已建设 · 每车收费 12");return true
+	var kind:=tool
+	clear_placement(false)
+	return place_building(result.point,kind)
+
 func undo()->void:
+	if placement_point!=null:
+		clear_placement();return
 	if draft_start!=null:
 		clear_draft();return
 	if history.is_empty():
 		_set_status("没有可撤销的建设");return
 	var action=history.pop_back()
+	if action is Dictionary and action.get("kind","")=="road_demolition":
+		if not roads.is_empty():
+			var r:Dictionary=roads.pop_back();funds+=int(r.cost)
+		if not action.mapping.is_empty():
+			var inverse:Dictionary={}
+			for id in action.mapping:inverse[action.mapping[id]]=id
+			_remap_manual_ids(inverse);buildings=action.prior_buildings
+		elif action.prior_buildings.size()>buildings.size():buildings=action.prior_buildings
+		for id in action.zones:zones[id]=action.zones[id]
+		for id in action.plots:development.plots[id]=action.plots[id]
+		_rebuild();_set_status("已撤销道路及其拆除");return
+	if str(action)=="toll":
+		if not tolls.is_empty():funds+=int(tolls.pop_back().cost)
+		_rebuild();_set_status("已撤销收费站");return
 	if action is Dictionary and action.get("kind","")=="zone":
 		for id in development.plots.keys():
 			for cell in development.plots[id].cells:
@@ -854,12 +1145,14 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"civic":civic.snapshot(),"time_speed":time_speed}
+	return {"funds":funds,"tolls":tolls.duplicate(true),"toll_revenue":toll_revenue,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"civic":civic.snapshot(),"time_speed":time_speed}
 
 func restore(data:Dictionary)->void:
 	road_signature=-1
 	funds=clampi(int(data.get("funds",START_FUNDS)),0,100000000)
 	roads=data.get("roads",[]) if data.get("roads",[]) is Array else []
+	tolls=data.get("tolls",[]) if data.get("tolls",[]) is Array else []
+	toll_revenue=int(data.get("toll_revenue",0))
 	pipes=data.get("pipes",[]) if data.get("pipes",[]) is Array else []
 	buildings=data.get("buildings",[]) if data.get("buildings",[]) is Array else []
 	history=data.get("history",[]) if data.get("history",[]) is Array else []
@@ -928,12 +1221,21 @@ func _box(parent:Node3D,center:Vector3,size:Vector3,color:Color)->MeshInstance3D
 	node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(node);return node
 
-func _road_y(p:Vector2,bridge:bool)->float:
+func _road_y(p:Vector2,bridge:bool,profile:Dictionary={})->float:
 	var h:float=terrain.surface_height_at(p.x,p.y)+0.65
+	var ground:=h
 	if bridge:
 		var shore:float=absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y)
 		var blend:=1.0-smoothstep(20.0,95.0,shore)
 		h=lerpf(h,maxf(h,terrain.WATER_LEVEL+8.0),blend)
+	var structure:=str(profile.get("structure","surface"))
+	if structure!="surface":
+		var axis:Array[Vector2]=ROAD_GEOMETRY.points(profile)
+		var st:=ROAD_GEOMETRY.station(p,axis)
+		var ends:=minf(float(st.along),float(st.length)-float(st.along))
+		var rise:=smoothstep(0.0,minf(50.0,float(st.length)*0.44),ends)
+		if structure=="bridge":h=lerpf(ground,maxf(h+10.5,terrain.WATER_LEVEL+10.5),rise)
+		else:h-=12.0*rise
 	return h
 
 func _ribbon(parent:Node3D,a:Vector2,b:Vector2,width:float,color:Color,offset:float,elevation:float,bridge:bool,water:bool=false,dashes:bool=false)->void:
@@ -963,13 +1265,15 @@ func _ribbon(parent:Node3D,a:Vector2,b:Vector2,width:float,color:Color,offset:fl
 	var mat:=_mat(color,water);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
 	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
 
-func _junction_add(p:Vector2,width:float,bridge:bool)->void:
+func _junction_add(p:Vector2,width:float,bridge:bool,road_ids:Array=[])->void:
 	for j in junctions:
 		if p.distance_to(j.p)<3.0:
 			j.width=maxf(j.width,width)
 			j.bridge=bool(j.bridge) or bridge
+			for id in road_ids:
+				if not j.roads.has(id):j.roads.append(id)
 			return
-	junctions.append({"p":p,"width":width,"bridge":bridge})
+	junctions.append({"p":p,"width":width,"bridge":bridge,"roads":road_ids.duplicate()})
 
 func _find_junctions()->void:
 	junctions.clear()
@@ -980,14 +1284,17 @@ func _find_junctions()->void:
 			var a:Array[Vector2]=paths[i];var b:Array[Vector2]=paths[j]
 			var width:float=maxf(roads[i].width,roads[j].width)
 			var bridge:bool=roads[i].bridge or roads[j].bridge
+			var a_sep:=str(roads[i].get("structure","surface"))!="surface"
+			var b_sep:=str(roads[j].get("structure","surface"))!="surface"
 			for p in [a[0],a[-1]]:
-				if ROAD_GEOMETRY.distance(p,b)<1.5:_junction_add(p,width,bridge)
+				if ROAD_GEOMETRY.distance(p,b)<1.5 and (not b_sep or p.distance_to(b[0])<1.5 or p.distance_to(b[-1])<1.5):_junction_add(p,width,false if a_sep or b_sep else bridge,[i,j])
 			for p in [b[0],b[-1]]:
-				if ROAD_GEOMETRY.distance(p,a)<1.5:_junction_add(p,width,bridge)
+				if ROAD_GEOMETRY.distance(p,a)<1.5 and (not a_sep or p.distance_to(a[0])<1.5 or p.distance_to(a[-1])<1.5):_junction_add(p,width,false if a_sep or b_sep else bridge,[i,j])
+			if a_sep or b_sep:continue
 			for k in range(a.size()-1):
 				for m in range(b.size()-1):
 					var hit=Geometry2D.segment_intersects_segment(a[k],a[k+1],b[m],b[m+1])
-					if hit is Vector2:_junction_add(hit,width,bridge)
+					if hit is Vector2:_junction_add(hit,width,bridge,[i,j])
 
 func _near_junction(p:Vector2)->bool:
 	for j in junctions:
@@ -1011,7 +1318,7 @@ func _mesh_surface(parent:Node3D,verts:PackedVector3Array,indices:PackedInt32Arr
 	var mat:=_mat(color,unshaded);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
 	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
 
-func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset:float,elevation:float,bridge:bool,marking:bool=false,unshaded:bool=false,dashed:bool=false)->void:
+func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset:float,elevation:float,bridge:bool,marking:bool=false,unshaded:bool=false,dashed:bool=false,profile:Dictionary={})->void:
 	if path.size()<2:return
 	var verts:=PackedVector3Array();var indices:=PackedInt32Array()
 	var travel:=0.0
@@ -1039,7 +1346,7 @@ func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset
 				var normal:=n0.lerp(n1,t)
 				for side in [-1.0,1.0]:
 					var p:Vector2=center+normal*(offset+width*float(side)*0.5)
-					verts.append(Vector3(p.x,_road_y(p,bridge)+elevation,p.y))
+					verts.append(Vector3(p.x,_road_y(p,bridge,profile)+elevation,p.y))
 			indices.append_array(PackedInt32Array([base,base+2,base+1,base+1,base+2,base+3]))
 	_mesh_surface(parent,verts,indices,color,unshaded)
 
@@ -1060,11 +1367,15 @@ func _road_draw(d:Dictionary)->void:
 	var highway:bool=ROAD_TYPES[kind].highway
 	var lanes:int=ROAD_TYPES[kind].lanes
 	var shoulder:=1.2 if highway else 1.65
-	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#bbb9ae"),0,0,bridge)
-	_path_band(visual,path,width-2.0*shoulder,Color("#353c43") if highway else Color("#3c4449"),0,0.13,bridge)
+	var structure:=str(d.get("structure","surface"))
+	if structure=="tunnel":
+		_draw_tunnel(d,path)
+		return
+	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#bbb9ae"),0,0,bridge,false,false,false,d)
+	_path_band(visual,path,width-2.0*shoulder,Color("#353c43") if highway else Color("#3c4449"),0,0.13,bridge,false,false,false,d)
 	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
-		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false)
+		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false,false,d)
 	if kind=="road_one":
 		var distance:=0.0;var next:=13.0
 		for i in range(path.size()-1):
@@ -1073,28 +1384,53 @@ func _road_draw(d:Dictionary)->void:
 				var p:=a.lerp(b,(next-distance)/length)
 				if not _near_junction(p):
 					var dir:Vector2=(b-a).normalized();var right:=Vector2(-dir.y,dir.x)
-					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#d8ca98"),0,0.32,bridge,false,false)
+					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#d8ca98"),0,0.32,bridge,false,false,false,d)
 					for side in [-1.0,1.0]:
-						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#d8ca98"),0,0.32,bridge,false,false)
+						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#d8ca98"),0,0.32,bridge,false,false,false,d)
 				next+=26.0
 			distance+=length
 	elif lanes==4:
 		for side in [-1.0,1.0]:
-			_path_band(visual,path,0.48,Color("#d8d6ce"),side*(lane_edge*0.52),0.31,bridge,true,false,true)
-			_path_band(visual,path,0.33,Color("#d5b65f"),side*0.42,0.29,bridge,true,false)
+			_path_band(visual,path,0.48,Color("#d8d6ce"),side*(lane_edge*0.52),0.31,bridge,true,false,true,d)
+			_path_band(visual,path,0.33,Color("#d5b65f"),side*0.42,0.29,bridge,true,false,false,d)
 	else:
-		_path_band(visual,path,0.56,Color("#d5b65f"),0,0.29,bridge,true,false,not highway)
+		_path_band(visual,path,0.56,Color("#d5b65f"),0,0.29,bridge,true,false,not highway,d)
 	if highway:
 		# Painted shoulder and median visually distinguish limited-access highways.
-		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,false)
+		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,false,false,d)
 	if bridge:
 		var last:=path[0]
 		for p in path:
-			if p.distance_to(last)>42 and terrain.surface_height_at(p.x,p.y)<terrain.WATER_LEVEL:
-				_box(visual,Vector3(p.x,terrain.WATER_LEVEL+2,p.y),Vector3(3,12,3),Color("#aaa99a"));last=p
+			var ground:float=terrain.surface_height_at(p.x,p.y)
+			var y:=_road_y(p,true,d)
+			if p.distance_to(last)>38 and y-ground>3.0:
+				_box(visual,Vector3(p.x,(ground+y)*0.5,p.y),Vector3(3.8,y-ground,3.8),Color("#aaa99a"));last=p
+		for side in [-1.0,1.0]:
+			_path_band(visual,path,0.58,Color("#c2c8c8"),float(side)*(width*0.5-0.35),1.04,true,false,false,false,d)
+			_path_band(visual,path,0.34,Color("#656e75"),float(side)*(width*0.5-0.35),0.48,true,false,false,false,d)
+
+func _draw_tunnel(d:Dictionary,path:Array[Vector2])->void:
+	_path_band(visual,path,float(d.width),Color("#4b5359"),0,0.10,false,false,false,false,d)
+	var width:float=d.width
+	for side in [-1.0,1.0]:
+		_path_band(visual,path,0.45,Color("#d4d7d4"),side*(width*0.5-1.2),0.24,false,false,false,false,d)
+	for end in [0,path.size()-1]:
+		var p:Vector2=path[end]
+		var next:Vector2=path[1] if end==0 else path[path.size()-2]
+		var dir:Vector2=(next-p).normalized()
+		var site:=Node3D.new();visual.add_child(site)
+		site.position=Vector3(p.x,_road_y(p,false),p.y);site.rotation.y=atan2(dir.x,dir.y)
+		for side in [-1.0,1.0]:
+			_box(site,Vector3(side*(width*0.5+0.3),2.8,0),Vector3(1.1,5.6,3.6),Color("#a7b0b1"))
+			_box(site,Vector3(side*(width*0.5+0.3),0.4,8),Vector3(0.85,1.0,15),Color("#8f9c9d"))
+		_box(site,Vector3(0,5.6,0),Vector3(width+2.0,1.0,3.6),Color("#a7b0b1"))
+		_box(site,Vector3(0,2.5,2.0),Vector3(width-1.4,4.7,0.20),Color("#162028"))
+	_path_band(tunnel_overlay,path,width*0.80,Color("#388ca8"),0,1.2,false,false,true)
+	_path_band(tunnel_overlay,path,0.7,Color("#bdeeff"),0,1.42,false,false,true,true)
 
 func _draw_utility_road(i:int)->void:
 	var d:Dictionary=roads[i]
+	if str(d.get("structure","surface"))=="tunnel":return
 	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),8.0)
 	var service:Array=utilities.road_service[i]
 	var colors:=[Color("#58cfff"),Color("#c099e5"),Color("#ffdc65")]
@@ -1363,7 +1699,7 @@ func _lane_point(edge_id:int,distance:float,lane:float)->Vector2:
 
 func _pose_car(car:Dictionary,p:Vector2,dir:Vector2)->void:
 	var edge:Dictionary=network.edges[int(car.edge)]
-	var y:=_road_y(p,bool(roads[edge.road].bridge))+0.17
+	var y:=_road_y(p,bool(roads[edge.road].bridge),roads[edge.road])+0.17
 	if car.has("access"):y=_access_height(p,int(edge.road))+0.05
 	car.body.position=Vector3(p.x,y,p.y)
 	if dir.length_squared()>0.01:car.body.rotation.y=atan2(dir.x,dir.y)
@@ -1501,6 +1837,16 @@ func _advance_traffic(delta:float)->void:
 		if next>=0:trim_in=minf(trim_in,maxf(0.0,float(edge.length)-float(car.distance)))
 		var end:=destination-trim_in if next>=0 else destination
 		var limit:=end;var speed:=float(edge.speed)
+		var toll_crossings:Array=[]
+		for ti in range(tolls.size()):
+			var toll:Dictionary=tolls[ti]
+			if int(toll.road)!=int(edge.road):continue
+			var tp:=Vector2(toll.x,toll.z)
+			var ea:Vector2=network.nodes[edge.a];var eb:Vector2=network.nodes[edge.b]
+			if _dist(tp,ea,eb)>0.7:continue
+			var td:=ea.distance_to(Geometry2D.get_closest_point_to_segment(tp,ea,eb))
+			if absf(td-float(car.distance))<35:speed=minf(speed,5.5)
+			if float(car.distance)<td:toll_crossings.append({"index":ti,"at":td})
 		var wide:bool=int(ROAD_TYPES[roads[edge.road].kind].lanes)==4
 		var desired:=int(car.lane)
 		if wide and car.local:
@@ -1536,6 +1882,10 @@ func _advance_traffic(delta:float)->void:
 		if limit<end-0.01:speed=minf(speed,sqrt(maxf(0.0,2.0*4.5*(limit-float(car.distance)))))
 		car.velocity=move_toward(float(car.velocity),speed,delta*(3.2 if speed>float(car.velocity) else 6.0))
 		car.distance=minf(limit,float(car.distance)+float(car.velocity)*delta)
+		for crossing in toll_crossings:
+			if float(car.distance)>=float(crossing.at):
+				var t:Dictionary=tolls[crossing.index];var fee:int=int(t.fee)
+				t.passed=int(t.get("passed",0))+1;toll_revenue+=fee;funds+=fee
 		_position_car(car);_travel_progress(car)
 		if float(car.distance)>=end-0.01:
 			if next>=0:
@@ -1739,13 +2089,13 @@ func _rebuild_access()->void:
 		if not chunks.has(key):
 			var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);chunks[key]=st
 		var st:SurfaceTool=chunks[key]
-		var width:float=float(layout.width)*0.92
+		var width:float=minf(float(layout.width)*0.92,22.0) if layout.parking else 3.8
 		var back:Vector2=layout.back
 		if layout.manual:
 			# Existing setback buildings receive a paved frontage and driveway.
-			var apron_end:Vector2=Vector2(layout.front)+face*4.0
+			var apron_end:Vector2=Vector2(layout.front)+face*(3.2 if layout.parking else 0.7)
 			_access_strip(st,back,apron_end,width,road,Color("#50585b"))
-			_access_strip(st,apron_end,edge,width,road,Color("#4b5357"))
+			_access_strip(st,apron_end,edge,minf(width,5.0),road,Color("#4b5357"))
 		else:_access_strip(st,back,edge,width,road,Color("#4d5559"))
 		building_access_count+=1;slots_by_lot[str(id)]=[]
 		for i in range(layout.slots.size()):
@@ -1758,6 +2108,7 @@ func _rebuild_access()->void:
 			if previous.get("signature",-2)==road_signature and previous.get("point",Vector2.INF)==p and previous.has("arrival_plan"):
 				parking_slots[slot].arrival_plan=previous.arrival_plan;parking_slots[slot].exit_plan=previous.exit_plan
 			slots_by_lot[str(id)].append(slot)
+			if not layout.parking:continue
 			for side in [-1.0,1.0]:
 				_access_mark(st,p+face*float(side)*1.35-along*2.8,p+face*float(side)*1.35+along*2.8,road)
 				_access_mark(st,p+along*float(side)*2.8-face*1.35,p+along*float(side)*2.8+face*1.35,road)
@@ -1771,10 +2122,10 @@ func _rebuild_access()->void:
 
 func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 	if kind=="pump" or FACILITIES.is_shore(kind) or not BUILD_TYPES.has(kind):return p.snapped(Vector2(5,5))
-	var nearest_dist:=75.0
+	var nearest_dist:=maxf(65.0,float(BUILD_TYPES[kind].radius)+28.0)
 	var best:=p.snapped(Vector2(GRID_SIZE,GRID_SIZE))
 	for road in roads:
-		if str(road.kind).begins_with("highway"):continue
+		if str(road.kind).begins_with("highway") or str(road.get("structure","surface"))!="surface":continue
 		var path:=ROAD_GEOMETRY.points(road)
 		var travelled:=0.0
 		for i in range(path.size()-1):
@@ -1789,7 +2140,7 @@ func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 				var longitudinal:=roundf((travelled+a.distance_to(q))/10.0)*10.0-travelled
 				var station:=a+direction*clampf(longitudinal,0,length)
 				var side:=1.0 if (p-q).dot(normal)>=0 else -1.0
-				var offset:=float(BUILD_TYPES[kind].radius)+2.75
+				var offset:=_building_size(kind).y*0.5+1.65
 				best=station+normal*side*(float(road.width)*0.5+offset+0.65)
 				nearest_dist=dist
 			travelled+=length
@@ -1802,7 +2153,7 @@ func _building_face(p:Vector2,preferred:int=-1)->Dictionary:
 	var road_width:=0.0
 	for r in range(roads.size()):
 		var road:Dictionary=roads[r]
-		if (preferred>=0 and r!=preferred) or str(road.kind).begins_with("highway"):continue
+		if (preferred>=0 and r!=preferred) or str(road.kind).begins_with("highway") or str(road.get("structure","surface"))!="surface":continue
 		var path:=ROAD_GEOMETRY.points(road)
 		for i in range(path.size()-1):
 			var q:=Geometry2D.get_closest_point_to_segment(p,path[i],path[i+1])
@@ -1930,7 +2281,8 @@ func _draw_civic(d:Dictionary,index:int,p:Vector2,angle:float,_face:Dictionary)-
 	var site:=Node3D.new();site.name="Civic_"+str(index)+"_"+str(d.kind);visual.add_child(site)
 	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
 	var model:=CIVIC_MODELS.instance_for(d.kind)
-	if model!=null:site.add_child(model)
+	if model!=null:
+		site.add_child(model);_register_service_lights(site,model,index,size)
 	# The shared frontage system draws the driveway and real parking bays.
 
 func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary)->void:
@@ -1942,6 +2294,7 @@ func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary
 	var model:=FACILITIES.instance_for(kind)
 	if model==null:return
 	site.add_child(model)
+	_register_service_lights(site,model,index,size)
 	if kind=="wind":
 		var rotor:=model.find_child("Rotor",true,false) as Node3D
 		if rotor!=null:wind_rotors.append({"node":rotor,"index":index,"rest":rotor.basis,"angle":0.0})
@@ -1963,11 +2316,34 @@ func _manual_window(index:int,node:MeshInstance3D)->void:
 	if not manual_windows.has(index):manual_windows[index]=[]
 	manual_windows[index].append(node);node.material_override=manual_window_dark
 
-func update_night_lighting(night:float)->void:
+func _register_service_lights(site:Node3D,model:Node3D,index:int,size:Vector2)->void:
+	var items:Array=[]
+	for n in model.find_children("*","MeshInstance3D",true,false):
+		var mesh:MeshInstance3D=n
+		if mesh.mesh==null:continue
+		if mesh.material_override is StandardMaterial3D:
+			var mat:StandardMaterial3D=mesh.material_override
+			if mat.albedo_color.is_equal_approx(Color("#416b7c")):items.append({"node":mesh,"surface":-1,"dark":mat})
+		else:
+			for j in range(mesh.mesh.get_surface_count()):
+				var mat=mesh.mesh.surface_get_material(j)
+				if mat is StandardMaterial3D and ("glass" in mat.resource_name.to_lower() or "window" in mat.resource_name.to_lower()):
+					items.append({"node":mesh,"surface":j,"dark":mat})
+	# Entrance/yard lights for every service, even buildings without glazed facades.
+	for x in [-0.38,0.38]:
+		var at:=Vector3(size.x*x,0,size.y*0.40)
+		_box(site,at+Vector3(0,2.4,0),Vector3(0.13,4.8,0.13),Color("#73818a"))
+		var lamp:=_box(site,at+Vector3(0,4.8,0),Vector3(0.65,0.22,0.50),Color("#aeb9b8"))
+		items.append({"node":lamp,"surface":-1,"dark":lamp.material_override})
+	civic_windows[index]=items
+
+func update_night_lighting(night:float,refresh_state:bool=true)->void:
 	night_amount=clampf(night,0,1)
-	zone_models.update_windows(demography,night_amount)
+	zone_models.update_windows(demography,night_amount,utilities,refresh_state)
 	manual_window_glow.emission_energy_multiplier=night_amount*3.0
 	manual_window_glow.albedo_color=Color("#4b6c79").lerp(Color("#ffce82"),night_amount)
+	if is_instance_valid(city_lights):city_lights.update(self,night_amount,refresh_state)
+	if not refresh_state:return
 	manual_lit_windows=0
 	for index in manual_windows:
 		var id:="m:%d"%index
@@ -1980,7 +2356,18 @@ func update_night_lighting(night:float)->void:
 			var lit:=on and i<ceili(fraction*manual_windows[index].size())
 			window.material_override=manual_window_glow if lit else manual_window_dark
 			if lit:manual_lit_windows+=1
-	if is_instance_valid(city_lights):city_lights.update(self,night_amount)
+	civic_lit_windows=0
+	for index in civic_windows:
+		var powered:bool=index<supplied.size() and bool(supplied[index])
+		var service:Array=utilities.manual_service[index] if index<utilities.manual_service.size() else []
+		if service.size()>2:powered=bool(service[2])
+		for item in civic_windows[index]:
+			var node:MeshInstance3D=item.node
+			if not is_instance_valid(node):continue
+			var mat:Material=manual_window_glow if powered else item.dark
+			if int(item.surface)<0:node.material_override=mat
+			else:node.set_surface_override_material(int(item.surface),mat)
+			if powered:civic_lit_windows+=1
 
 func _effluent_mesh(rows:Array,material:ShaderMaterial)->void:
 	# One continuous, UV-mapped surface. The shader supplies smooth alpha & moving foam.
@@ -2018,7 +2405,7 @@ func _draw_pollution()->void:
 		for x in [-6.3,0.0,6.3]:
 			var rows:Array=[]
 			for i in range(17):
-				var t:=float(i)/16.0;var z:=lerpf(5.65,13.5,t)
+				var t:=float(i)/16.0;var z:=lerpf(5.65,16.0,t)
 				var local:=Vector3(x,-0.30,z)
 				var center:=site.position+site.basis*local
 				var level:float=terrain.WATER_LEVEL+0.075
@@ -2026,7 +2413,7 @@ func _draw_pollution()->void:
 				center.y=lerpf(maxf(site.position.y-0.30,level),level,smoothstep(0.55,1.0,t))
 				rows.append({"center":center,"right":site.basis.x.normalized(),"width":lerpf(1.6,3.8,strength)*(1.0+0.13*t)})
 			_effluent_mesh(rows,stream_mat)
-		var origin:=site.position+site.basis*Vector3(0,0,12.7)
+		var origin:=site.position+site.basis*Vector3(0,0,15.0)
 		var z0:=origin.z;var side:=1.0 if origin.x>terrain.river_x(z0) else -1.0
 		var length:=minf(310.0,65.0+amount*2.2)
 		var start_factor:=clampf(absf(origin.x-terrain.river_x(z0))/terrain.river_width(z0),0.20,0.95)
@@ -2034,8 +2421,8 @@ func _draw_pollution()->void:
 		for i in range(33):
 			var t:=float(i)/32.0;var z:=minf(2995.0,z0+t*length)
 			var rw:float=terrain.river_width(z)
-			var width:=lerpf(18.0,25.0+strength*25.0,smoothstep(0.0,0.85,t))*(1.0-0.46*smoothstep(0.65,1.0,t))
-			var factor:=lerpf(start_factor,0.43,smoothstep(0.0,1.0,t))
+			var width:=lerpf(17.0,28.0+strength*31.0,smoothstep(0.0,0.65,t))*(1.0-0.55*smoothstep(0.67,1.0,t))*(1.0+0.10*sin(t*22.0))
+			var factor:=lerpf(start_factor,0.40,smoothstep(0.0,1.0,t))+0.025*sin(t*16.0)*sin(t*PI)
 			var offset:=minf(rw-width*0.5-1.4,rw*factor)
 			plume.append({"center":Vector3(terrain.river_x(z)+side*maxf(0.0,offset),terrain.WATER_LEVEL+0.055,z),"right":Vector3.RIGHT,"width":width})
 		_effluent_mesh(plume,_flow_mat(strength,false))
@@ -2054,7 +2441,7 @@ func _refresh_utility_overlays()->void:
 
 func _rebuild()->void:
 	var roads_changed:bool=road_signature!=hash(roads)
-	var parents:Array=[visual,pipe_visual,info_visual,pollution_visual]
+	var parents:Array=[visual,pipe_visual,info_visual,pollution_visual,tunnel_overlay]
 	var preserve:Array=[]
 	if roads_changed:
 		if road_signature!=-1:
@@ -2077,8 +2464,10 @@ func _rebuild()->void:
 	commute_rebuild=true
 	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
 	_calculate_water()
-	signal_heads.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear()
+	signal_heads.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear();civic_windows.clear()
 	for road in roads:_road_draw(road)
+	for toll in tolls:_draw_toll(visual,toll)
+	tunnel_overlay.visible=is_road_tool() and road_structure=="tunnel"
 	city_lights.rebuild(self)
 	for j in junctions:
 		_junction_disc(j.p,float(j.width)*0.57,Color("#a6a8a0"),0.04,j.bridge)

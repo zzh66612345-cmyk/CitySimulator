@@ -3,6 +3,7 @@ signal map_tapped(position: Vector2)
 signal road_pointer(phase:String,position:Vector2)
 signal view_changed
 var road_edit:=false
+var placement_edit:=false
 var zone_edit:=false
 var navigation:=false
 var browse_mode:=true
@@ -31,7 +32,7 @@ var terrain_ref: Node3D
 
 func _ready() -> void:
 	fov = 48.0
-	near = 3.0
+	near = 0.65
 	far = 18000.0
 	update_pose()
 
@@ -40,7 +41,7 @@ func update_pose() -> void:
 	focus.z = clampf(focus.z,-2900.0,2900.0)
 	if is_instance_valid(terrain_ref):
 		focus.y = terrain_ref.surface_height_at(focus.x,focus.z) + 6.0
-	distance = clampf(distance,22.0 if view_mode=="street" else 55.0,8500.0)
+	distance = clampf(distance,10.0 if view_mode=="street" else 15.0,8500.0)
 	if is_instance_valid(terrain_ref):
 		terrain_ref.update_tree_lod(focus,distance)
 	match view_mode:
@@ -49,7 +50,7 @@ func update_pose() -> void:
 			pitch=deg_to_rad(maxf(angle,69.0) if road_edit else angle)
 		"plan":pitch=deg_to_rad(81.0)
 		"street":pitch=deg_to_rad(19.0)
-	pitch = clampf(pitch,deg_to_rad(17.0 if view_mode in ["street","manual"] else 30.0),deg_to_rad(83.0))
+	pitch = clampf(pitch,deg_to_rad(8.0 if view_mode in ["street","manual"] else 30.0),deg_to_rad(83.0))
 	position = focus + Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))*distance
 	look_at(focus,Vector3.UP)
 
@@ -72,7 +73,7 @@ func _map_tap(screen:Vector2)->void:
 	if browse_mode and not road_edit and not zone_edit and not navigation and now-last_tap_ms<330 and last_tap_position.distance_to(screen)<38:
 		var point=map_point(screen)
 		if point is Vector2:
-			focus.x=point.x;focus.z=point.y;distance=maxf(55.0,distance*0.62);update_pose()
+			focus.x=point.x;focus.z=point.y;distance=maxf(15.0,distance*0.62);update_pose()
 		last_tap_ms=-10000
 		return
 	last_tap_ms=now;last_tap_position=screen
@@ -136,7 +137,7 @@ func pan_between(from:Vector2,to:Vector2)->void:
 func _zoom_rotate(old_center:Vector2,new_center:Vector2,ratio:float,angle:float)->void:
 	var height:=focus.y
 	var anchor=_plane(old_center,height)
-	distance=clampf(distance*clampf(ratio,0.65,1.55),22.0 if view_mode=="street" else 55.0,8500)
+	distance=clampf(distance*clampf(ratio,0.65,1.55),10.0 if view_mode=="street" else 15.0,8500)
 	yaw=wrapf(yaw-angle,-PI,PI)
 	update_pose()
 	var moved=_plane(new_center,height)
@@ -151,11 +152,11 @@ func set_navigation(enabled:bool)->void:
 	navigation=enabled
 
 func cancel_gesture()->void:
-	if road_edit and (not touches.is_empty() or drag_button!=0):road_pointer.emit("abort",last_touch)
+	if (road_edit or placement_edit) and (not touches.is_empty() or drag_button!=0):road_pointer.emit("abort",last_touch)
 	touches.clear();drag_button=0;tap_allowed=false;multi_gesture=false;single_dragging=false;mouse_tap=false;multi_mode="";multi_start.clear();last_tap_ms=-10000
 
 func _editing()->bool:
-	return road_edit and not navigation
+	return (road_edit or placement_edit) and not navigation
 
 # Capture the entire gesture after a map touch, including a second finger
 # over the HUD, drag across UI and releases outside the map.

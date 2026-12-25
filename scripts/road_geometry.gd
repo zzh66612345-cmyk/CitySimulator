@@ -33,3 +33,15 @@ static func densify(path:Array[Vector2],spacing:float=6.0)->Array[Vector2]:
 		for j in range(count):result.append(path[i].lerp(path[i+1],float(j)/count))
 	result.append(path[-1])
 	return result
+
+# Arc-length position of a point projected onto the road centerline.
+static func station(p:Vector2,path:Array[Vector2])->Dictionary:
+	var best:=INF;var along:=0.0;var total:=0.0;var nearest:=p;var direction:=Vector2.DOWN
+	for i in range(path.size()-1):
+		var a:=path[i];var b:=path[i+1];var l:=a.distance_to(b)
+		if l<0.001:continue
+		var q:=Geometry2D.get_closest_point_to_segment(p,a,b)
+		if p.distance_squared_to(q)<best:
+			best=p.distance_squared_to(q);along=total+a.distance_to(q);nearest=q;direction=(b-a)/l
+		total+=l
+	return {"along":along,"length":total,"point":nearest,"direction":direction,"distance":sqrt(best)}

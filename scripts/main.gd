@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.11"
+const VERSION := "0.12"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -21,6 +21,8 @@ var camera: Camera3D
 var terrain: Node3D
 var construction: Node3D
 var tool_row: HBoxContainer
+var action_row: HBoxContainer
+var action_buttons: Dictionary={}
 var tool_status: Label
 var confirm_road:Button
 var cancel_road:Button
@@ -74,6 +76,8 @@ func _ready() -> void:
 		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
+	elif "--v12-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v12_test")
 	elif "--preview" in OS.get_cmdline_user_args():
 		call_deferred("_preview")
 
@@ -193,9 +197,9 @@ func _lighting() -> void:
 	world.add_child(sun)
 	if scene_mode=="game":game_env=e;game_sun=sun
 
-func _update_sky()->void:
+func _update_sky(refresh_state:bool=true)->void:
 	if not is_instance_valid(construction) or not is_instance_valid(game_sun) or sky_material==null:return
-	var hour:float=construction.demography.hour
+	var hour:float=construction.demography.hour+construction.population_clock*24.0/240.0
 	var angle:float=(hour-6.0)*TAU/24.0
 	var direction:=Vector3(cos(angle)*0.85,sin(angle),0.28).normalized()
 	var day_factor:=smoothstep(-0.18,0.42,direction.y)
@@ -210,7 +214,10 @@ func _update_sky()->void:
 	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
 	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
 	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
-	construction.update_night_lighting(1.0-smoothstep(-0.17,0.10,direction.y))
+	if construction.is_road_tool() and construction.road_structure=="tunnel":
+		game_sun.light_color=Color("#7dbae5");game_sun.light_energy=0.48
+		game_env.ambient_light_color=Color("#75a7cc");game_env.ambient_light_energy=0.56
+	construction.update_night_lighting(1.0-smoothstep(-0.17,0.10,direction.y),refresh_state)
 
 func _label(text: String,size: int=21) -> Label:
 	var item := Label.new()
@@ -446,6 +453,9 @@ func _build_toolbar() -> void:
 	status_pill.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	tool_status=_label("",16);tool_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	status_pill.add_child(tool_status);status_row.add_child(status_pill);toolbar_panel.add_child(status_row)
+	action_row=HBoxContainer.new()
+	action_row.alignment=BoxContainer.ALIGNMENT_CENTER;action_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	toolbar_panel.add_child(action_row)
 	tool_row=HBoxContainer.new()
 	tool_row.alignment=BoxContainer.ALIGNMENT_CENTER
 	tool_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -483,7 +493,7 @@ func _process(_delta:float)->void:
 	if scene_mode=="game" and is_instance_valid(construction) and not construction.simulation_paused:
 		autosave_elapsed+=_delta
 		sky_elapsed+=_delta
-		if sky_elapsed>=0.8:sky_elapsed=0.0;_update_sky()
+		if sky_elapsed>=0.033:sky_elapsed=0.0;_update_sky(false)
 		if autosave_elapsed>=15.0:
 			autosave_elapsed=0.0
 			save_game(true)
@@ -496,16 +506,18 @@ func _process(_delta:float)->void:
 	if camera.is_position_behind(point):
 		road_measure.hide();return
 	var wanted:=camera.unproject_position(point)+Vector2(16,-58)
-	measure_label.text="%d 米   %s %d°"%[roundi(float(construction.draft_result.get("length",0))),construction.draft_angle_name,construction.draft_angle]
+	measure_label.text="%d 米 · %s %d° · 费用 %d"%[roundi(float(construction.draft_result.get("length",0))),construction.draft_angle_name,construction.draft_angle,int(construction.draft_result.get("cost",0))]
 	road_measure.reset_size()
 	var rect:=get_viewport().get_visible_rect().size
-	road_measure.position=Vector2(clampf(wanted.x,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-234-road_measure.size.y))
+	road_measure.position=Vector2(clampf(wanted.x,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-270-road_measure.size.y))
 
 func _select_category(id:String)->void:
 	selected_category=id
 	if is_instance_valid(camera):
 		camera.browse_mode=id=="browse";camera.cancel_gesture();camera.set_navigation(id=="building")
 	move_button=null
+	for child in action_row.get_children():action_row.remove_child(child);child.queue_free()
+	action_buttons.clear();action_row.hide()
 	tool_row.visible=id!="browse"
 	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation"] else (-150 if id!="browse" else -88)
 	status_pill.visible=id!="browse"
@@ -523,7 +535,7 @@ func _select_category(id:String)->void:
 		_:choices=[["browse","浏览"]]
 	for choice in choices:
 		var tool_id:String=choice[0]
-		var b:=_button(choice[1],func(): construction.select_tool(tool_id);_highlight_tool())
+		var b:=_button(choice[1],func(): _choose_tool(tool_id))
 		b.custom_minimum_size.y=40
 		b.add_theme_font_size_override("font_size",16)
 		b.toggle_mode=true;b.set_meta("tool_id",tool_id)
@@ -573,9 +585,55 @@ func _select_category(id:String)->void:
 	if id=="road":
 		construction.select_tool("road_small")
 		_highlight_tool();_refresh_construction();return
-	construction.select_tool(str(choices[0][0]))
+	_choose_tool(str(choices[0][0]))
 	_highlight_tool()
 	_refresh_construction()
+
+func _choose_tool(id:String)->void:
+	construction.select_tool(id)
+	if construction.is_placement_tool():
+		camera.set_navigation(false)
+		construction.preview_placement(Vector2(camera.focus.x,camera.focus.z))
+	_highlight_tool();_refresh_construction()
+
+func _action(id:String,label:String,callback:Callable)->void:
+	var b:=_button(label,callback)
+	b.custom_minimum_size=Vector2(76,38);b.add_theme_font_size_override("font_size",16)
+	b.toggle_mode=id in ["surface","bridge","tunnel","toll","pan"]
+	action_row.add_child(b);action_buttons[id]=b
+
+func _refresh_actions()->void:
+	var placement:bool=construction.is_placement_tool()
+	var road:bool=selected_category=="road"
+	var signature:="road" if road else ("placement" if placement else "")
+	if str(action_row.get_meta("signature",""))!=signature or (not signature.is_empty() and action_buttons.is_empty()):
+		for child in action_row.get_children():action_row.remove_child(child);child.queue_free()
+		action_buttons.clear();action_row.set_meta("signature",signature)
+		if road:
+			for pair in [["surface","地面"],["bridge","桥梁"],["tunnel","隧道"]]:
+				var mode:String=pair[0]
+				_action(mode,pair[1],func():
+					if not construction.is_road_tool():construction.select_tool("highway_4")
+					construction.set_structure(mode))
+			_action("toll","收费站",func():_choose_tool("toll"))
+		if not signature.is_empty():
+			_action("cancel","× 取消",func():construction.clear_placement())
+			_action("confirm","✓ 放置",func():
+				if construction.confirm_placement():save_game())
+			_action("pan","移动地图",func():camera.set_navigation(not camera.navigation);_refresh_construction())
+	action_row.visible=not signature.is_empty()
+	_update_sky(false)
+	if action_row.visible:
+		toolbar_panel.offset_top=-260
+		for mode in ["surface","bridge","tunnel","toll"]:
+			if action_buttons.has(mode):action_buttons[mode].set_pressed_no_signal((construction.tool=="toll" and mode=="toll") or (construction.is_road_tool() and construction.road_structure==mode))
+		for key in ["cancel","confirm","pan"]:
+			action_buttons[key].visible=placement
+		action_buttons.confirm.disabled=not bool(construction.placement_result.get("ok",false))
+		action_buttons.cancel.disabled=construction.placement_point==null
+		action_buttons.pan.set_pressed_no_signal(camera.navigation)
+	else:
+		toolbar_panel.offset_top=-214 if selected_category in ["road","water","energy","civic","education","sanitation"] else (-150 if selected_category!="browse" else -88)
 
 func style_action(confirm:bool)->StyleBoxFlat:
 	var s:=StyleBoxFlat.new()
@@ -602,11 +660,13 @@ func _refresh_construction()->void:
 	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
 	if construction.is_road_tool() and construction.draft_path.size()>1:
-		tool_status.text="预计 %d  ·  %s"%[int(construction.draft_result.get("cost",0)),"确认或取消" if construction.draft_result.get("ok",false) else construction.draft_result.get("reason","")]
+		tool_status.text=construction.status
 	var zoning:bool=construction.is_zone_tool()
 	if camera.zone_edit!=zoning:
 		camera.cancel_gesture();camera.zone_edit=zoning;camera.set_navigation(zoning)
+	camera.placement_edit=construction.is_placement_tool()
 	camera.set_road_edit(construction.is_road_tool() or zoning)
+	_refresh_actions()
 	if is_instance_valid(move_button):
 		move_button.set_pressed_no_signal(not camera.navigation if zoning else camera.navigation)
 		move_button.disabled=not camera.road_edit
@@ -618,6 +678,7 @@ func _refresh_construction()->void:
 		brush_button.disabled=not construction.is_zone_tool();fill_button.disabled=not construction.is_zone_tool()
 	if selected_category=="road" and is_instance_valid(confirm_road):
 		confirm_road.disabled=not bool(construction.draft_result.get("ok",false))
+		confirm_road.visible=construction.is_road_tool();cancel_road.visible=construction.is_road_tool();straight_button.visible=construction.is_road_tool();curve_button.visible=construction.is_road_tool();move_button.visible=construction.is_road_tool()
 		cancel_road.disabled=construction.draft_start==null
 		straight_button.set_pressed_no_signal(construction.road_mode=="straight")
 		curve_button.set_pressed_no_signal(construction.road_mode=="curve")
@@ -632,6 +693,8 @@ func _on_road_pointer(phase:String,screen:Vector2)->void:
 	if not p is Vector2:
 		if phase=="up":construction.road_pointer_abort();construction.zone_abort()
 		return
+	if construction.is_placement_tool():
+		construction.preview_placement(p);return
 	if construction.is_zone_tool():
 		var before:int=construction.history.size()
 		match phase:
@@ -694,7 +757,7 @@ func show_population()->void:
 func show_gestures()->void:
 	var col:=_new_dialog(710,525)
 	col.add_child(_label("触屏操作",29))
-	for line in ["单指拖动 · 移动地图（建设道路时规划路径）","双指捏合 · 缩放地图","双指旋转 · 自由旋转视角","双指同向上下滑动 · 调整俯仰角","双指同向左右滑动 · 平移地图","浏览模式双击地面 · 聚焦并放大","三指同时触摸 · 恢复自动视角与朝向","道路或涂色工具中，双指操作不会提交建设"]:
+	for line in ["单指拖动 · 移动地图（建设道路时规划路径）","双指捏合 · 缩放地图","双指旋转 · 自由旋转视角","双指同向上下滑动 · 俯仰（下压至近地平视）","双指同向左右滑动 · 平移地图","浏览模式双击地面 · 聚焦并放大","三指同时触摸 · 恢复自动视角与朝向","建筑预览可拖动 · 双指移动视角 · ✓ 放置"]:
 		col.add_child(_label(line,19))
 	col.add_child(_button("返回",close_dialog))
 
@@ -745,7 +808,7 @@ func show_finance()->void:
 		minus.custom_minimum_size=Vector2(70,42);plus.custom_minimum_size=Vector2(70,42)
 		row.add_child(minus);row.add_child(value);row.add_child(plus);col.add_child(row)
 	col.add_child(_label("今日已结算：收入 %d   实付 %d   净额 %+d"%[int(e.today.get("income",0)),int(e.today.get("paid",0)),int(e.today.get("net",0))],18))
-	col.add_child(_label("累计未支付维护及燃料 %d · 建设费用另计"%e.unpaid,17))
+	col.add_child(_label("未支付维护及燃料 %d · 高速收费累计 +%d"%[e.unpaid,construction.toll_revenue],17))
 	col.add_child(_button("完成",func():save_game(true);close_dialog()))
 
 func pause_menu() -> void:
@@ -925,7 +988,7 @@ func _self_test() -> void:
 	assert(terrain.height_at(1100,0)>terrain.WATER_LEVEL)
 	assert(absf(terrain.height_at(terrain.river_x(0)+terrain.river_width(0),0)-terrain.WATER_LEVEL)<0.01)
 	assert(construction.place_road(Vector2(650,-100),Vector2(1000,-100),"road_small"))
-	assert(construction._snap_build_lot(Vector2(802,-67),"house").distance_to(Vector2(800,-79.6))<2.0)
+	assert(construction._snap_build_lot(Vector2(802,-67),"house").distance_to(Vector2(800,-83.2))<2.0)
 	assert(construction.place_building(Vector2(800,-65),"house"))
 	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
 	assert(construction.place_building(pump,"pump"))
@@ -1109,6 +1172,7 @@ func _self_test() -> void:
 	_test_v08_facilities()
 	_test_v10_civic()
 	_test_v11_growth_touch()
+	_test_v12_infrastructure()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1422,6 +1486,69 @@ func _test_v11_growth_touch()->void:
 	camera.cancel_gesture()
 	show_population();close_dialog();show_gestures();close_dialog()
 	print("CITY_V11_GROWTH_TOUCH_OK")
+
+func _focused_v12_test()->void:
+	start_game({}, {}, true)
+	_test_v12_infrastructure()
+	get_tree().quit()
+
+func _test_v12_infrastructure()->void:
+	var c=construction
+	var previous:Dictionary=c.snapshot()
+	# Isolate destructive testing; restore all pre-existing save data afterward.
+	close_dialog();_select_category("browse")
+	c.restore({});c.seed_external_roads()
+	assert(c.place_road(Vector2(800,-250),Vector2(1100,-250),"road_wide"))
+	assert(c.place_road(Vector2(950,-410),Vector2(950,-85),"road_small"))
+	_select_category("building")
+	var lots:Array=c.zone_cells
+	assert(lots.size()>20)
+	for i in range(lots.size()):
+		for j in range(i+1,lots.size()):
+			if Vector2(lots[i].center).distance_to(lots[j].center)<20:
+				assert(not c.LOTS.overlaps(lots[i].corners,lots[j].corners))
+	_select_category("civic")
+	_choose_tool("clinic")
+	c.preview_placement(Vector2(2300,2200))
+	assert(not c.placement_result.ok and c.placement_visual.get_child_count()>0)
+	var initial_funds:int=c.funds
+	c.preview_placement(Vector2(840,-220))
+	assert(c.placement_result.ok)
+	assert(c.funds==initial_funds)
+	assert(c.confirm_placement())
+	var b:Dictionary=c.buildings[-1]
+	var center:=Vector2(b.x,b.z)
+	# A surface road through a building has both red and unaffected portions.
+	var path:Array[Vector2]=[center-Vector2(0,45),center+Vector2(0,100)]
+	var preview:Dictionary=c._validate_road(path,"road_small","surface")
+	assert(preview.ok and preview.affected_buildings.size()==1 and preview.cost>0)
+	assert(c._conflict_at(center,preview) and not c._conflict_at(path[-1],preview))
+	assert(c.buildings.size()==1)
+	assert(c.place_road_path(path,"road_small","surface") and c.buildings.is_empty())
+	c.undo();assert(c.buildings.size()==1)
+	# Underground crossing is a separate grade and doesn't bulldoze a building.
+	var tunneled:Array[Vector2]=[Vector2(825,-390),Vector2(825,-100)]
+	_select_category("road");c.set_structure("tunnel")
+	assert(c.tunnel_overlay.visible)
+	assert(c.place_road_path(tunneled,"road_small","tunnel"))
+	var tunnel_id:int=c.roads.size()-1
+	assert(c.network.component(tunnel_id)!=c.network.component(3))
+	assert(c._road_y(Vector2(825,-245),false,c.roads[tunnel_id])<terrain.surface_height_at(825,-245)-8.0)
+	var bridged:Array[Vector2]=[Vector2(1050,-390),Vector2(1050,-100)]
+	assert(c.place_road_path(bridged,"road_small","bridge"))
+	var bridge_id:int=c.roads.size()-1
+	assert(c.network.component(bridge_id)!=c.network.component(3))
+	assert(c._road_y(Vector2(1050,-245),true,c.roads[bridge_id])>terrain.surface_height_at(1050,-245)+8.0)
+	_choose_tool("toll");c.preview_placement(Vector2(1480,-1850))
+	assert(c.placement_result.ok and c.confirm_placement() and c.tolls.size()==1)
+	var saved:Dictionary=c.snapshot()
+	assert(saved.tolls.size()==1 and str(saved.roads[tunnel_id].structure)=="tunnel")
+	c.restore(saved);assert(c.tolls.size()==1)
+	_select_category("browse")
+	camera.distance=1.0;camera.view_mode="manual";camera.update_pose()
+	assert(camera.distance<=15.1)
+	c.restore(previous);_select_category("browse")
+	print("CITY_V12_INFRASTRUCTURE_OK")
 
 func _test_v092_signal_motion(c,net,node:int,axis:Vector2)->void:
 	# Isolated controlled intersection: stop before stripe, wait for crossing,

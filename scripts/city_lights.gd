@@ -37,6 +37,7 @@ func rebuild(city)->void:
 	var occupied:Dictionary={}
 	for r in range(city.roads.size()):
 		var road:Dictionary=city.roads[r];var path:Array[Vector2]=GEO.points(road)
+		if str(road.get("structure","surface"))=="tunnel":continue
 		var highway:=str(road.kind).begins_with("highway")
 		var wide:=float(road.width)>=20.0
 		var spacing:=65.0 if highway else (44.0 if wide else 32.0)
@@ -55,7 +56,7 @@ func rebuild(city)->void:
 						if occupied.has(key):continue
 						occupied[key]=true
 						var inward:=-normal*float(side)
-						var ground:float=city._road_y(pole,bool(road.bridge))
+						var ground:float=city._road_y(pole,bool(road.bridge),road)
 						var height:=10.0 if highway else 7.6
 						var pos:=Vector3(pole.x,ground,pole.y)
 						var chunk:=Vector3(floorf(pole.x/500)*500+250,0,floorf(pole.y/500)*500+250)
@@ -106,7 +107,7 @@ func _rebuild_pools(city,power:Array)->void:
 					var uv:Vector2=(Vector2(ix,iz)+v)/5.0
 					var q:Vector2=p+dir*(uv.y-0.5)*31.0+side*(uv.x-0.5)*(float(lamp.width)*0.83+12.0)
 					# Road and terrain are both illuminated by a fixed conforming footprint.
-					var y:float=city._road_y(q,bool(lamp.bridge))+0.41
+					var y:float=city._road_y(q,bool(lamp.bridge),city.roads[int(lamp.road)])+0.41
 					if not bool(lamp.bridge):
 						var road:Dictionary=city.roads[int(lamp.road)]
 						var dist:float=absf((q-Vector2(lamp.road_center)).dot(side))
@@ -116,10 +117,11 @@ func _rebuild_pools(city,power:Array)->void:
 		var mesh:=MeshInstance3D.new();mesh.mesh=st.commit();mesh.material_override=pool_material;mesh.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		pools.add_child(mesh)
 
-func update(city,night:float)->void:
+func update(city,night:float,refresh_power:bool=true)->void:
 	lens_material.set_shader_parameter("night",night)
 	pool_material.set_shader_parameter("night",night)
 	if is_instance_valid(pools):pools.visible=night>0.035
+	if not refresh_power:return
 	var power:Array=[]
 	for s in city.utilities.road_service:power.append(bool(s[2]))
 	if power!=last_power:
