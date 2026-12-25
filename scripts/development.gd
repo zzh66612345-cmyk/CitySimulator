@@ -50,7 +50,7 @@ func reconcile(zones:Dictionary,roads:Array,legacy:bool=false)->void:
 		var z:Dictionary=zones[f.id]
 		var kind:String=z.kind
 		var rng:=RandomNumberGenerator.new();rng.seed=hash(f.id+kind)
-		var high:=kind.ends_with("high") or kind=="ind_low"
+		var high:=kind.ends_with("high") or kind in ["ind_low","office"]
 		# Vary frontage and depth. Two cells minimum; high density needs a genuine plot.
 		var want_width:=rng.randi_range(2,4) if high else rng.randi_range(1,3)
 		var want_depth:=rng.randi_range(2,4) if high else rng.randi_range(2,4)

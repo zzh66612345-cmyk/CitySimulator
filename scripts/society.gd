@@ -24,7 +24,7 @@ var delivered_trips:Array=[]
 func _init()->void:rng.seed=491425
 func _key(p:Dictionary)->String:return "%s:%.2f:%.2f"%[p.kind,float(p.x),float(p.z)]
 func _industry(kind:String)->bool:return kind in ["factory","ind_low"]
-func _trade(kind:String)->bool:return _industry(kind) or kind in ["shop","com_low","com_high"]
+func _trade(kind:String)->bool:return _industry(kind) or kind in ["shop","com_low","com_high","office"]
 func _now(city)->int:return city.demography.day*24+int(city.demography.hour)
 func _point(p:Dictionary)->Vector2:return Vector2(float(p.x),float(p.z))
 func _service(city,id:String)->bool:
@@ -123,6 +123,12 @@ func _market(city,slot:int)->void:
 		if not _running(city,key,slot):continue
 		var workers:=int(staff[live[key]])
 		var group:=int(job.commute)
+		if firm.kind=="office":
+			# Offices export services (not physical goods), only when staffed and connected.
+			if int(job.commute)>=0 and city.network.gateways.size()>0:
+				var revenue:=workers*(3+int(firm.level));firm.cash+=revenue;firm.profit+=revenue;firm.sales+=revenue
+				_record("office_sales",revenue);_record("industrial_sales",revenue)
+			continue
 		if _industry(firm.kind):
 			if not factories.has(group):factories[group]=[]
 			factories[group].append(key)
@@ -130,7 +136,14 @@ func _market(city,slot:int)->void:
 			firm.raw-=n;firm.goods+=n;firm.produced+=n
 			_record("produced",n)
 			var need:=maxi(0,workers*8-int(firm.raw)-_reserved(key,"raw"))
-			if need>0:_queue(city,"",key,"raw",mini(need,int(firm.cash)/2),slot)
+			if need>0:
+				var position:=_point(job)
+				var local_raw:=0
+				if city.urban.resource_at(position).y>=48:
+					local_raw=city.urban.extract(position,mini(need,workers*2))
+				firm.raw+=local_raw;need-=local_raw
+				if local_raw>0:_record("extracted",local_raw)
+				if need>0:_queue(city,"",key,"raw",mini(need,int(firm.cash)/2),slot)
 		else:
 			if not shops.has(group):shops[group]=[]
 			shops[group].append(key)
@@ -241,7 +254,7 @@ func _daily(city,slot:int)->void:
 				else:
 					p.school=id;seats[id]-=1;school_counts[stage]=int(school_counts.get(stage,0))+1
 					p.school_days=int(p.school_days)+1
-					if int(p.school_days)>=30:
+					if int(p.school_days)>=(24 if city.urban.policy(_point(home),"education") else 30):
 						p.education=maxi(int(p.education),{"primary":1,"secondary":2,"higher":3}[stage]);p.school_days=0
 			if incidents.size()<MAX_INCIDENTS and int(p.sick)==0 and rng.randf()<0.006+maxf(0.0,85.0-float(p.health))*0.0005:
 				p.sick=1;incidents.append({"kind":"health","person":int(p.id),"household":str(h.get("id","")),"point":[home.x,home.z],"due":slot+24,"arrival":-1,"facility":""})
@@ -282,7 +295,7 @@ func _incidents(city,slot:int)->void:
 		if facility.is_empty():continue
 		var work:Dictionary=d.workplaces[facility]
 		var plan:Dictionary=city.network.commute_route(int(work.road),_point(work),int(home.road),_point(home))
-		if plan.is_empty():continue
+		if plan.is_empty() or city.network.commute_route(int(home.road),_point(home),int(work.road),_point(work)).is_empty():continue
 		t.facility=facility;t.facility_key=city.civic.facilities[int(facility.substr(2))].key;t.arrival=slot+maxi(1,ceili(float(plan.length)/700.0));capacity[facility]-=1
 		if not member.is_empty():member.p.activity="就医";member.p.destination=facility
 		if delivered_trips.size()<6:delivered_trips.append({"mode":"service","source_id":facility,"target_id":id,"service":t.kind})

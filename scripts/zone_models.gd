@@ -114,8 +114,9 @@ func _house(z:Dictionary,deck:float)->void:
 	var pw:float=z.width;var pd:float=z.depth
 	var w:=minf(pw*0.74,21.0);var d:=ACCESS.building_depth(z,minf(pd*0.68,15.5))
 	var center:=Vector2(0,ACCESS.building_center(z,d))
-	var h:=3.6+float(v%3)*2.65
+	var h:=3.6+float(v%3)*2.65+float(int(z.get("level",1))-1)*0.65
 	var wall:Color=WALLS[v]
+	if bool(z.get("abandoned",false)):wall=wall.darkened(0.44)
 	_block(z,deck,center,w,d,h,wall)
 	_windows(z,deck,center,w,d,h)
 	if v in [0,1,2,4]:
@@ -148,6 +149,8 @@ func _low_shop(z:Dictionary,deck:float)->void:
 	_block(z,deck,c,w,d,h,WALLS[(v+2)%6])
 	_windows(z,deck,c,w,d,h,0,false)
 	var front:=c.y+d*0.5
+	for side in [-1.0,1.0]:
+		_part(z,deck,Vector3(side*(w*0.5-0.3),h*0.5,front+0.1),Vector3(0.48,h,0.45),Color("#b6b8a9"),"detail")
 	_part(z,deck,Vector3(0,1.65,front+0.07),Vector3(w*0.89,2.9,0.16),GLASS)
 	var bays:=clampi(int(w/3),2,9)
 	for i in range(bays+1):
@@ -161,8 +164,10 @@ func _tower(z:Dictionary,deck:float,residential:bool)->void:
 	var c:=Vector2(0,ACCESS.building_center(z,d*1.12))
 	var base:=3.4 if residential else 4.8
 	var floors:=clampi(roundi((pw*pd)/180.0)+v+3,5,14)
-	var h:=float(floors)*3.2
+	var h:=float(floors+int(z.get("level",1))-1)*3.2
 	var wall:Color=WALLS[v] if residential else Color("#93aab1").lerp(Color("#708b9a"),float(v)*0.14)
+	if str(z.kind)=="office":wall=Color("#b0c7d0").lerp(Color("#577f91"),float(v)*0.15)
+	if bool(z.get("abandoned",false)):wall=wall.darkened(0.42)
 	_block(z,deck,c,w*1.15,d*1.12,base,Color("#a4a5a0"))
 	_windows(z,deck,c,w*1.15,d*1.12,base,0,false)
 	_block(z,deck,c,w,d,h,wall,base)
@@ -178,6 +183,10 @@ func _tower(z:Dictionary,deck:float,residential:bool)->void:
 		if not residential:
 			_part(z,deck,Vector3(side*w*0.35,base+h*0.5,c.y+d*0.5+0.07),Vector3(0.20,h,0.22),Color("#d0d4ce"))
 		_shrub(z,deck,side*pw*0.36,-pd*0.40,1.0)
+	# Rooftop mechanical units and facade fins improve depth at street level.
+	for x in [-0.27,0.27]:
+		_part(z,deck,Vector3(w*x,base+h+0.65,c.y-d*0.16),Vector3(2.5,1.05,2.0),Color("#a8afb0"),"detail")
+		_part(z,deck,Vector3(w*x,base+h+1.21,c.y-d*0.16),Vector3(2.1,0.12,1.65),Color("#525c60"),"detail")
 	_entry(z,deck,w*1.15,d*1.12,c)
 
 func _industry(z:Dictionary,deck:float)->void:
@@ -255,7 +264,7 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 				"res_low":_house(z,deck)
 				"com_low":_low_shop(z,deck)
 				"res_high":_tower(z,deck,true)
-				"com_high":_tower(z,deck,false)
+				"com_high","office":_tower(z,deck,false)
 				"ind_low":_industry(z,deck)
 	for f in footings.values():
 		var node:=MeshInstance3D.new();node.mesh=f.st.commit();node.position=f.chunk

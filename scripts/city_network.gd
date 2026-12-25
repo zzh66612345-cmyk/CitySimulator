@@ -14,6 +14,7 @@ var signals:Dictionary={}
 var crosswalks:Array=[]
 var road_edges:Dictionary={}
 var directed_component:Dictionary={}
+var road_load:Dictionary={}
 
 func _node(p:Vector2,layer:int=0)->int:
 	var k:=Vector3i(roundi(p.x*4),roundi(p.y*4),layer)
@@ -47,6 +48,7 @@ func _edge(a:int,b:int,road:int)->void:
 func rebuild(input:Array,junctions:Array)->void:
 	nodes.clear();node_keys.clear();edges.clear();outgoing.clear();approaches.clear();signals.clear();crosswalks.clear();road_paths.clear();parents.clear();road_components.clear();road_edges.clear();directed_component.clear()
 	roads=input
+	road_load.clear()
 	var junction_nodes:Dictionary={}
 	for j in junctions:
 		var id:=_node(j.p);junction_nodes[id]=j
@@ -333,22 +335,58 @@ func legal_transition(from:int,to:int)->bool:
 	if int(a.a)!=int(b.b):return true
 	return approaches.get(a.b,[]).size()<=1 and not str(roads[a.road].kind).begins_with("highway")
 
+func _edge_cost(id:int)->float:
+	var e:Dictionary=edges[id]
+	return float(e.length)/float(e.speed)*(1.0+float(road_load.get(e.road,0.0))*1.45)
+
+func _heap_push(heap:Array,item:Vector2)->void:
+	heap.append(item);var i:=heap.size()-1
+	while i>0:
+		var parent:=(i-1)/2
+		if Vector2(heap[parent]).x<=item.x:break
+		heap[i]=heap[parent];i=parent
+	heap[i]=item
+func _heap_pop(heap:Array)->Vector2:
+	var out:Vector2=heap[0];var item:Vector2=heap.pop_back()
+	if heap.is_empty():return out
+	var i:=0
+	while i*2+1<heap.size():
+		var child:=i*2+1
+		if child+1<heap.size() and Vector2(heap[child+1]).x<Vector2(heap[child]).x:child+=1
+		if Vector2(heap[child]).x>=item.x:break
+		heap[i]=heap[child];i=child
+	heap[i]=item
+	return out
 func _path_from_edges(starts:Array,ends:Dictionary)->Array:
-	# Multi-source edge-state search. Opposite directions are distinct states.
-	var queue:Array=[];var previous:Dictionary={}
+	var heap:Array=[];var previous:Dictionary={};var costs:Dictionary={}
 	for id in starts:
-		if not previous.has(id):previous[id]=-1;queue.append(id)
-	var cursor:=0;var found:=-1
-	while cursor<queue.size():
-		var id:int=queue[cursor];cursor+=1
+		if costs.has(id):continue
+		var cost:=_edge_cost(int(id));costs[id]=cost;previous[id]=-1;_heap_push(heap,Vector2(cost,id))
+	var found:=-1
+	while not heap.is_empty():
+		var item:=_heap_pop(heap);var id:=int(item.y)
+		if item.x>float(costs[id])+0.01:continue
 		if ends.has(id):found=id;break
 		for next in outgoing.get(edges[id].b,[]):
-			if previous.has(next) or not legal_transition(id,next):continue
-			previous[next]=id;queue.append(next)
+			if not legal_transition(id,next):continue
+			var cost:=float(costs[id])+_edge_cost(next)
+			if cost>=float(costs.get(next,INF)):continue
+			costs[next]=cost;previous[next]=id;_heap_push(heap,Vector2(cost,next))
 	if found<0:return []
 	var result:Array=[]
 	while found>=0:result.push_front(found);found=int(previous[found])
 	return result
+
+func station_route(st:Dictionary,en:Dictionary)->Dictionary:
+	var route:Array=[]
+	if int(st.edge)==int(en.edge) and float(en.distance)>float(st.distance):route=[st.edge]
+	else:
+		var nexts:Array=[]
+		for next in outgoing.get(edges[st.edge].b,[]):
+			if legal_transition(st.edge,next):nexts.append(next)
+		route=_path_from_edges(nexts,{int(en.edge):true})
+		if not route.is_empty():route.push_front(st.edge)
+	return _parking_result(route,float(st.distance),float(en.distance))
 
 func _parking_result(route:Array,start:float,end:float)->Dictionary:
 	if route.is_empty():return {}

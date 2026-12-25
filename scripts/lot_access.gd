@@ -4,7 +4,7 @@ static func has_parking(plot:Dictionary)->bool:
 	var kind:=str(plot.get("kind",""))
 	if kind in ["hospital","government","university","national_library","police","factory","shop"]:return true
 	var n:=posmod(hash(Vector2(float(plot.x),float(plot.z))),6)
-	if kind in ["com_high","res_high"]:return n<4
+	if kind in ["com_high","res_high","office"]:return n<4
 	if kind=="ind_low":return n<3
 	if kind in ["res_low","com_low","house"]:return n<2
 	return false
@@ -26,7 +26,7 @@ static func envelope(plot:Dictionary)->Dictionary:
 	match str(plot.kind):
 		"res_low":w=minf(pw*0.74,21.0);d=building_depth(plot,minf(pd*0.68,15.5))
 		"com_low":w=pw*0.81;d=building_depth(plot,pd*0.62)
-		"res_high","com_high":w=pw*0.72*1.15;d=building_depth(plot,pd*0.66)
+		"res_high","com_high","office":w=pw*0.72*1.15;d=building_depth(plot,pd*0.66)
 		_:w=pw*0.80;d=building_depth(plot,pd*0.62)
 	return {"size":Vector2(w,d),"center":Vector2(0,building_center(plot,d))}
 

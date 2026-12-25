@@ -49,6 +49,10 @@ var service_budget:Dictionary={}
 var initialized:=false
 var closed_jobs:Dictionary={}
 var market_pressure:=0
+var transit_links:Dictionary={}
+var urban_ref:RefCounted
+var district_bonuses:Dictionary={}
+var district_rent:Dictionary={}
 
 func _init()->void:rng.seed=965214
 
@@ -80,8 +84,8 @@ func _family(max_people:int)->Array:
 	return members
 
 func _home_capacity(p:Dictionary)->int:
-	if p.kind=="res_low":return maxi(4,roundi(float(p.get("cells",[0]).size())*3.5))
-	if p.kind=="res_high":return roundi(float(p.get("cells",[0]).size())*16)
+	if p.kind=="res_low":return roundi(float(maxi(4,roundi(float(p.get("cells",[0]).size())*3.5)))*(1.0+0.12*(int(p.get("level",1))-1)))
+	if p.kind=="res_high":return roundi(float(p.get("cells",[0]).size())*16*(1.0+0.12*(int(p.get("level",1))-1)))
 	return 0
 
 func _job_capacity(p:Dictionary)->int:
@@ -89,6 +93,7 @@ func _job_capacity(p:Dictionary)->int:
 	match str(p.kind):
 		"com_low":return maxi(2,roundi(float(p.get("cells",[0]).size())*2.0))
 		"com_high":return maxi(4,roundi(float(p.get("cells",[0]).size())*5.0))
+		"office":return maxi(3,roundi(float(p.get("cells",[0]).size())*4.0*(1.0+0.12*(int(p.get("level",1))-1))))
 		"ind_low":return maxi(4,roundi(float(p.get("cells",[0]).size())*3.0))
 		"shop":return 8
 		"factory":return 18
@@ -104,7 +109,8 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		var hc:=_home_capacity(p);var jc:=_job_capacity(p)
 		var service:Array=utilities.zone_service.get(id,[false,false,false])
 		if hc>0:_add_home(id,p,hc,network,service,utilities.polluted_road(int(p.road)),utilities.air_pollution_at(Vector2(p.x,p.z)))
-		if jc>0:_add_job(id,p,jc,network)
+		if jc>0 and not bool(p.get("abandoned",false)):_add_job(id,p,jc,network)
+		if hc>0 and bool(p.get("abandoned",false)):homes[id].eligible=false
 	for i in range(buildings.size()):
 		var p:Dictionary=buildings[i].duplicate();p.road=network.nearest(Vector2(p.x,p.z),float(p.radius)+55,true)
 		var id:="m:%d"%i
@@ -147,6 +153,10 @@ func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:boo
 func _add_job(id:String,p:Dictionary,cap:int,network)->void:
 	workplaces[id]={"id":id,"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
 
+func _commute_ok(home:Dictionary,job:Dictionary)->bool:
+	var a:=int(home.get("commute",-1));var b:=int(job.get("commute",-2))
+	return a>=0 and b>=0 and (a==b or (transit_links.has("%d:%d"%[a,b]) and urban_ref!=null and not urban_ref.line_for(Vector2(home.x,home.z),Vector2(job.x,job.z)).is_empty()))
+
 func _assign_jobs()->void:
 	var free:Dictionary={}
 	for id in workplaces:free[id]=0 if closed_jobs.has(id) else workplaces[id].capacity
@@ -157,14 +167,15 @@ func _assign_jobs()->void:
 			var age:float=person.age
 			var selected:String=person.get("job","")
 			if age<18 or age>=65:selected=""
-			elif not workplaces.has(selected) or int(free.get(selected,0))<=0 or int(home.commute)<0 or workplaces[selected].commute!=home.commute:
+			elif not workplaces.has(selected) or int(free.get(selected,0))<=0 or not _commute_ok(home,workplaces[selected]):
 				selected=""
 				var best:=INF
 				for id in workplaces:
-					if int(free[id])<=0 or int(home.commute)<0 or workplaces[id].commute!=home.commute:continue
+					if int(free[id])<=0 or not _commute_ok(home,workplaces[id]):continue
 					var job:Dictionary=workplaces[id]
 					var dist:=Vector2(home.x,home.z).distance_squared_to(Vector2(job.x,job.z))
-					if int(person.education)>=2 and (CIVIC_DATA.has(job.kind) or job.kind=="com_high"):dist*=0.65
+					if job.kind=="office" and int(person.education)<2:continue
+					if int(person.education)>=2 and (CIVIC_DATA.has(job.kind) or job.kind in ["com_high","office"]):dist*=0.65
 					elif int(person.education)<2 and CIVIC_DATA.has(job.kind):dist*=1.8
 					if dist<best:best=dist;selected=id
 			person.job=selected
@@ -226,7 +237,7 @@ func _stats(active_plots:Dictionary)->void:
 		if not p.started:continue
 		future_homes+=_home_capacity(p)
 		if str(p.kind).begins_with("com"):future_com+=_job_capacity(p)
-		if p.kind=="ind_low":future_ind+=_job_capacity(p)
+		if p.kind in ["ind_low","office"]:future_ind+=_job_capacity(p)
 	var free_home:=maxi(0,accessible_capacity-total+future_homes)
 	var r:=clampi(roundi(92.0-float(free_home)*0.9+float(total)*0.11),0,100)
 	var c:=clampi(roundi(32.0+float(total)*0.65-float(commercial_jobs+future_com)*2.1)+market_pressure,0,100)
@@ -288,7 +299,7 @@ func _entry_people(id:String,budget:Dictionary)->int:
 func can_start(kind:String)->bool:
 	if kind.begins_with("res"):return demand.x>15
 	if kind.begins_with("com"):return demand.y>12
-	if kind=="ind_low":return demand.z>12
+	if kind in ["ind_low","office"]:return demand.z>12
 	return true
 
 func _day_tick()->void:
@@ -299,11 +310,20 @@ func _day_tick()->void:
 		var service:Array=home.service
 		var polluted:bool=home.get("polluted",false)
 		var air:float=home.get("air_pollution",0.0)
-		var happy_target:=80-(16 if polluted else 0)-roundi(air*13)+(7 if service[1] else -15)+(6 if service[0] else -22)+(5 if service[2] else -20)
+		var happy_target:=80+int(district_bonuses.get(h.home,0))-(16 if polluted else 0)-roundi(air*13)+(7 if service[1] else -15)+(6 if service[0] else -22)+(5 if service[2] else -20)
 		var access:Dictionary=civic_coverage.get(h.home,{})
 		if total>=50:
 			happy_target+=roundi(5.0*float(access.get("security",0.0))+4.0*float(access.get("fire",0.0))+3.0*float(access.get("administration",0.0))+2.0*float(access.get("library",0.0))-6.0*(1.0-float(access.get("garbage",0.0)))-5.0)
 		var adults:=0
+		var rent:=maxi(1,int(district_rent.get(h.home,2)))
+		var household_wallet:=0
+		for member in h.members:household_wallet+=int(member.wallet)
+		var housing_paid:=mini(rent,household_wallet)
+		var left:=housing_paid
+		for member in h.members:
+			var paid:=mini(left,int(member.wallet));member.wallet-=paid;left-=paid
+			member.housing_cost=housing_paid;member.days_in_city=int(member.get("days_in_city",0))+1
+		if housing_paid<rent:happy_target-=8
 		for idx in range(h.members.size()-1,-1,-1):
 			var p:Dictionary=h.members[idx]
 			p.age=float(p.age)+0.02 # 50 simulated days per year.

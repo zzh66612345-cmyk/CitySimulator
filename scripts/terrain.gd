@@ -19,6 +19,8 @@ var had_clearance:=false
 const GRID_COUNT:=6*RES+1
 var surface_x:=PackedFloat32Array()
 var surface_y:=PackedFloat32Array()
+var edits:Array=[]
+var edit_buckets:Dictionary={}
 
 func _ready() -> void:
 	noise.seed = 10327
@@ -52,7 +54,16 @@ func height_at(x: float, z: float) -> float:
 		return lerpf(1.4,WATER_LEVEL,smoothstep(0.0,width,river_distance))
 	var floodplain:=smoothstep(width+95.0,width+530.0,river_distance)
 	var bank:=smoothstep(width,width+125.0,river_distance)
-	return lerpf(WATER_LEVEL,plains+hills*floodplain,bank)
+	var base:=lerpf(WATER_LEVEL,plains+hills*floodplain,bank)
+	for brush in edit_buckets.get(Vector2i(floori(x/100.0),floori(z/100.0)),[]):
+		var p:=Vector2(float(brush.x),float(brush.z))
+		var dist:=p.distance_to(Vector2(x,z))
+		var radius:=float(brush.radius)
+		if dist>=radius:continue
+		var weight:float=(1.0-smoothstep(0.0,radius,dist))*smoothstep(width+50.0,width+100.0,river_distance)
+		if brush.mode=="level":base=lerpf(base,float(brush.height),weight)
+		else:base+=float(brush.delta)*weight
+	return maxf(WATER_LEVEL+0.3,base)
 
 func _normal_at(x: float, z: float, step: float) -> Vector3:
 	return Vector3(height_at(x-step,z)-height_at(x+step,z), 2.0*step, height_at(x,z-step)-height_at(x,z+step)).normalized()
@@ -109,6 +120,41 @@ func surface_height_at(x:float,z:float)->float:
 	var yd:=lerpf(surface_y[arow+hi],surface_y[brow+lo],t)
 	if x<=xd:return lerpf(yl,yd,clampf((x-xl)/maxf(xd-xl,0.00001),0,1))
 	return lerpf(yd,yr,clampf((x-xd)/maxf(xr-xd,0.00001),0,1))
+
+func restore_edits(data:Array)->void:
+	if edits==data:return
+	edits=data.duplicate(true)
+	refresh_edit_mesh()
+func refresh_edit_mesh()->void:
+	edit_buckets.clear()
+	for brush in edits:
+		var r:float=brush.radius
+		for i in range(floori((float(brush.x)-r)/100),floori((float(brush.x)+r)/100)+1):
+			for j in range(floori((float(brush.z)-r)/100),floori((float(brush.z)+r)/100)+1):
+				var k:=Vector2i(i,j)
+				if not edit_buckets.has(k):edit_buckets[k]=[]
+				edit_buckets[k].append(brush)
+	for child in get_children():
+		if str(child.name).begins_with("Terrain_"):remove_child(child);child.queue_free()
+	terrain_tiles=0
+	_build_terrain()
+	for g in tree_groups:
+		for i in range(g.transforms.size()):
+			var tr:Transform3D=g.transforms[i]
+			tr.origin.y=surface_height_at(tr.origin.x,tr.origin.z);g.transforms[i]=tr
+		# Existing groups are refreshed by clear_construction, including exact LOD.
+	for g in ground_groups:
+		for i in range(g.transforms.size()):
+			var tr:Transform3D=g.transforms[i]
+			tr.origin.y=surface_height_at(tr.origin.x,tr.origin.z);g.transforms[i]=tr
+	had_clearance=true
+func edit_ground(p:Vector2,mode:String,radius:float=65.0)->bool:
+	if edits.size()>=128 or absf(p.x)>HALF-radius or absf(p.y)>HALF-radius:return false
+	if absf(p.x-river_x(p.y))<river_width(p.y)+radius+65.0:return false
+	if mode not in ["raise","lower","level"]:return false
+	edits.append({"x":p.x,"z":p.y,"radius":radius,"mode":mode,"height":surface_height_at(p.x,p.y),"delta":4.0 if mode=="raise" else -4.0})
+	refresh_edit_mesh()
+	return true
 
 func _build_terrain() -> void:
 	surface_x.resize(GRID_COUNT*GRID_COUNT);surface_y.resize(GRID_COUNT*GRID_COUNT)

@@ -42,8 +42,20 @@ func budget(city)->Dictionary:
 	if not city.society.last.is_empty():
 		b.com=roundi(float(city.society.last.get("commercial_sales",0))*float(rates.com)/100.0)
 		b.ind=roundi(float(city.society.last.get("industrial_sales",0))*float(rates.ind)/100.0)
-	b.income=int(b.res)+int(b.com)+int(b.ind)
-	b.expenses=int(b.roads)+int(b.services)+fuel
+	# District tax discount is local; town-wide commercial taxes are on recorded sales.
+	var discount:=0
+	for h in d.households.values():
+		var home:Dictionary=d.homes.get(h.home,{})
+		if not home.is_empty() and city.urban.policy(Vector2(home.x,home.z),"low_tax"):discount+=roundi(float(h.members.size())*0.3*float(rates.res)/10.0)
+	b.res=maxi(0,int(b.res)-discount)
+	b.transit=int(city.urban.income_hour);b.transit_cost=int(city.urban.cost_hour)
+	b.policy_cost=0
+	for id in city.urban.districts:
+		var pol:Dictionary=city.urban.districts[id].policies
+		if pol.get("green",false):b.policy_cost+=3
+		if pol.get("education",false):b.policy_cost+=4
+	b.income=int(b.res)+int(b.com)+int(b.ind)+int(b.transit)
+	b.expenses=int(b.roads)+int(b.services)+fuel+int(b.transit_cost)+int(b.policy_cost)
 	b.net=int(b.income)-int(b.expenses)
 	return b
 
@@ -59,7 +71,7 @@ func settle(city)->bool:
 		var available:int=city.funds+int(b.income)
 		city.fuel_enabled=available>=int(b.fuel)
 		var fuel_paid:int=int(b.fuel) if city.fuel_enabled else 0
-		var upkeep:int=int(b.roads)+int(b.services)
+		var upkeep:int=int(b.roads)+int(b.services)+int(b.transit_cost)+int(b.policy_cost)
 		var upkeep_paid:=mini(upkeep,maxi(0,available-fuel_paid))
 		var paid:=fuel_paid+upkeep_paid
 		var missed:int=int(b.expenses)-paid

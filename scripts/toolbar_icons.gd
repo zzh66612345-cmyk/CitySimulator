@@ -19,6 +19,12 @@ static func make(id:String)->ImageTexture:
 			body='<path d="M3 16L24 6 45 16 24 27Z" fill="#e5d8b4" stroke="#f2e8cf" stroke-width="1.5"/><path d="M11 22V33Q24 41 37 33V22L24 29Z" fill="#92b6c5"/><path d="M44 17V35" stroke="#efcf7a" stroke-width="2.5"/>'
 		"sanitation":
 			body='<path d="M11 15H37L34 43H14Z" fill="#88b8a1" stroke="#dbe8d8" stroke-width="2"/><path d="M7 12H41M18 7H30M19 20V36M29 20V36" stroke="#e0eadf" stroke-width="2.2" stroke-linecap="round"/>'
+		"transit":
+			body='<rect x="9" y="6" width="30" height="35" rx="7" fill="#86bdcd" stroke="#eff4ed" stroke-width="2"/><rect x="13" y="11" width="22" height="16" rx="2" fill="#29485b"/><circle cx="16" cy="34" r="3" fill="#ffe5a3"/><circle cx="32" cy="34" r="3" fill="#ffe5a3"/>'
+		"planning":
+			body='<rect x="6" y="6" width="36" height="36" rx="4" fill="#85aeaa" stroke="#e4efdf" stroke-width="2"/><path d="M6 22H42M22 6V42M30 22V42" stroke="#e3ead9" stroke-width="2"/>'
+		"terrain":
+			body='<path d="M4 38L17 13 26 27 34 8 44 38Z" fill="#8eb48c" stroke="#e2efd8" stroke-width="2"/><path d="M12 23L17 13 22 22M29 20L34 8 38 20" fill="#dee3d7"/>'
 		"undo":
 			body='<path d="M17 10L5 22l12 12v-9h12c7 0 11 6 11 12 5-14-3-23-14-23H17Z" fill="#dbe6e1" stroke="#dbe6e1" stroke-width="1.2" stroke-linejoin="round"/>'
 		"view":

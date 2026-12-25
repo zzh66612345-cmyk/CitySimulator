@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.14"
+const VERSION := "0.15"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -47,11 +47,12 @@ var demand_bars:Array=[]
 var sky_material:ShaderMaterial
 var game_env:Environment
 var game_sun:DirectionalLight3D
+var rain:CPUParticles3D
 var sky_elapsed:=0.0
 var category_buttons: Dictionary = {}
 var selected_category := "browse"
 var scene_mode := "menu"
-var preferences := {"quality":1,"music":0.7,"sound":0.8}
+var preferences := {"quality":1,"fps":60,"music":0.7,"sound":0.8}
 var log_lines: Array[String] = []
 var update_label: Label
 var update_progress: ProgressBar
@@ -78,6 +79,8 @@ func _ready() -> void:
 		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
+	elif "--v15-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v15_test")
 	elif "--v14-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v14_test")
 	elif "--v13-test" in OS.get_cmdline_user_args():
@@ -216,7 +219,14 @@ func _update_sky(refresh_state:bool=true)->void:
 	sky_material.set_shader_parameter("sun_direction",direction);sky_material.set_shader_parameter("daylight",day_factor)
 	sky_material.set_shader_parameter("cloud_offset",float(construction.demography.day)*0.16+hour*0.021)
 	game_sun.look_at_from_position(Vector3.ZERO,-direction,Vector3.UP)
-	game_sun.light_energy=lerpf(0.13,0.87,day_factor)
+	var weather:float=construction.urban.weather_amount
+	sky_material.set_shader_parameter("weather",weather)
+	if is_instance_valid(rain) and is_instance_valid(camera):
+		rain.emitting=weather>0.52 and camera.distance<270 and not construction.simulation_paused
+		rain.position=Vector3(camera.focus.x,terrain.surface_height_at(camera.focus.x,camera.focus.z)+62,camera.focus.z)
+	sky_material.set_shader_parameter("zenith",top.lerp(Color("#697e8b"),weather*day_factor))
+	sky_material.set_shader_parameter("horizon",horizon.lerp(Color("#a3b3b9"),weather*day_factor))
+	game_sun.light_energy=lerpf(0.13,0.87,day_factor)*(1.0-weather*0.45)
 	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
 	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
 	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
@@ -364,6 +374,13 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	if new_map:construction.seed_external_roads()
 	else:construction.restore(city_data)
 	if new_map:camera.focus=Vector3(1120,0,160);camera.distance=1350;camera.update_pose()
+	rain=CPUParticles3D.new();rain.emitting=false;rain.amount=180;rain.lifetime=1.25
+	rain.emission_shape=CPUParticles3D.EMISSION_SHAPE_BOX;rain.emission_box_extents=Vector3(90,8,90)
+	rain.direction=Vector3(0.16,-1.0,0.05);rain.spread=4;rain.gravity=Vector3(0,-27,0)
+	rain.initial_velocity_min=42;rain.initial_velocity_max=58;rain.local_coords=false
+	var drop:=BoxMesh.new();drop.size=Vector3(0.045,1.6,0.045)
+	var rain_mat:=StandardMaterial3D.new();rain_mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED;rain_mat.albedo_color=Color(0.62,0.78,0.83,0.48);rain_mat.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA;drop.material=rain_mat
+	rain.mesh=drop;rain.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;world.add_child(rain)
 	_update_sky()
 	camera.map_tapped.connect(_on_map_tap)
 	camera.road_pointer.connect(_on_road_pointer)
@@ -477,7 +494,7 @@ func _build_toolbar() -> void:
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
 	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	categories.add_theme_constant_override("separation",8)
-	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"],["civic","公共服务"],["education","教育"],["sanitation","垃圾与殡葬"]]:
+	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"],["civic","公共服务"],["education","教育"],["sanitation","垃圾与殡葬"],["transit","公共交通"],["planning","城市管理"],["terrain","地形"]]:
 		var id:String=pair[0]
 		var b:=_icon_button(id,pair[1],func(): _select_category(id))
 		b.toggle_mode=true;categories.add_child(b);category_buttons[id]=b
@@ -542,7 +559,10 @@ func _select_category(id:String)->void:
 		"road":choices=[["road_one","单行道"],["road_small","双车道"],["road_wide","四车道"],["highway_2","双道高速"],["highway_4","四道高速"]]
 		"water":choices=[["utility_view","管网"],["intake","取水泵 3500"],["water_house","取水房 4400"],["outfall","排污口 3200"],["recycling","污水回收站 9200"]]
 		"energy":choices=[["utility_view","管网"],["wind","风力发电 4200"],["diesel","柴油发电 7800"]]
-		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["zone_erase","清除"]]
+		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["office","办公区"],["zone_erase","清除"]]
+		"transit":choices=[["transit_bus","公交站点"],["transit_metro","地铁站点"],["transit_rail","铁路站点"]]
+		"planning":choices=[["district_paint","划分行政区"],["district_erase","擦除行政区"]]
+		"terrain":choices=[["terrain_raise","抬升地形"],["terrain_lower","降低地形"],["terrain_level","平整地形"]]
 		"civic","education","sanitation":choices=CIVIC_DATA.choices(id)
 		_:choices=[["browse","浏览"]]
 	for choice in choices:
@@ -593,6 +613,20 @@ func _select_category(id:String)->void:
 			_refresh_construction())
 		move_button.toggle_mode=true;move_button.custom_minimum_size=Vector2(65,40)
 		move_button.add_theme_font_size_override("font_size",16);tool_row.add_child(move_button)
+	if id=="transit":
+		tool_row.add_child(_button("清除站点",func():construction.urban.line_draft.clear();construction._set_status("已取消线路规划")))
+		tool_row.add_child(_button("✓ 确认线路",func():
+			var u=construction.urban;var before:int=u.line_serial
+			var result:String=u.confirm_line(construction)
+			if u.line_serial>before:
+				construction.history.append({"kind":"transit","id":str(u.line_serial),"cost":int(u.lines[str(u.line_serial)].cost)})
+				construction._calculate_water();save_game()
+			construction._set_status(result)))
+		tool_row.add_child(_button("线路管理",show_transit))
+	if id=="planning":
+		tool_row.add_child(_button("政策与贷款",show_management))
+		tool_row.add_child(_button("城市统计",show_stats))
+		tool_row.add_child(_button("信息图层",show_layers))
 	# Keep previous default two-lane construction so existing touch workflows still apply.
 	if id=="road":
 		construction.select_tool("road_small")
@@ -731,7 +765,7 @@ func _on_map_tap(screen:Vector2)->void:
 	if p is Vector2:
 		var before:int=construction.history.size()
 		construction.tap(p)
-		if construction.history.size()!=before:
+		if construction.history.size()!=before or construction.tool.begins_with("district_"):
 			save_game()
 
 func save_game(quiet:bool=false) -> bool:
@@ -857,6 +891,7 @@ func show_citizen_detail(entry:Dictionary,page:int)->void:
 	var job:Dictionary=d.workplaces.get(str(p.job),{})
 	var school:Dictionary=d.workplaces.get(str(p.school),{})
 	col.add_child(_label("工作单位：%s   学校：%s"%[_business_kind(job.kind) if not job.is_empty() else "无",_business_kind(school.kind) if not school.is_empty() else "无"],19))
+	col.add_child(_label("出行方式：%s · 住房支出 %d"%[{"walk":"步行","car":"驾车","bus":"公交","metro":"地铁","rail":"铁路","taxi":"出租车","unserved":"无法抵达"}.get(p.get("travel_mode",""),"暂无"),int(p.get("housing_cost",0))],18))
 	var home:Dictionary=d.homes.get(entry.home,{})
 	if not home.is_empty():col.add_child(_label("居住位置 %.0f, %.0f · 家庭编号 %s"%[home.x,home.z,entry.household],18))
 	var family:Dictionary=d.households.get(entry.household,{});var members:=PackedStringArray()
@@ -929,7 +964,7 @@ func show_civic()->void:
 	col.add_child(_button("返回",close_dialog))
 
 func show_finance()->void:
-	var col:=_new_dialog(630,585)
+	var col:=_new_dialog(710,640)
 	var e=construction.economy
 	col.add_child(_label("城市财政",30))
 	col.add_child(_label("国库  %d   ·   小时预算（预估）"%construction.funds,21))
@@ -956,6 +991,8 @@ func show_finance()->void:
 		row.add_child(minus);row.add_child(value);row.add_child(plus);col.add_child(row)
 	col.add_child(_label("今日已结算：收入 %d   实付 %d   净额 %+d"%[int(e.today.get("income",0)),int(e.today.get("paid",0)),int(e.today.get("net",0))],18))
 	col.add_child(_label("未支付维护及燃料 %d · 高速收费累计 +%d"%[e.unpaid,construction.toll_revenue],17))
+	col.add_child(_label("公交票款 +%d · 交通运营 %d · 贷款余额 %d"%[construction.urban.income_hour,construction.urban.cost_hour,construction.urban.loan_balance],17))
+	col.add_child(_button("贷款与行政区",show_management))
 	col.add_child(_button("完成",func():save_game(true);close_dialog()))
 
 func pause_menu() -> void:
@@ -994,6 +1031,8 @@ func confirm_exit() -> void:
 
 func _apply_quality() -> void:
 	var q := clampi(int(preferences.get("quality",1)),0,2)
+	Engine.max_fps=int(preferences.get("fps",60)) if scene_mode=="game" else 30
+	if is_instance_valid(construction):construction.traffic_render_interval=[1.0/24,1.0/30,1.0/45][q]
 	get_viewport().scaling_3d_scale=[0.65,0.85,1.0][q]
 
 func _save_preferences() -> void:
@@ -1022,7 +1061,7 @@ func _volume(col: VBoxContainer,label: String,key: String) -> void:
 	col.add_child(row)
 
 func show_settings() -> void:
-	var col := _new_dialog(500,420)
+	var col := _new_dialog(500,490)
 	col.add_child(_label("设置",32))
 	var row := HBoxContainer.new()
 	row.add_child(_label("画质",21))
@@ -1038,6 +1077,11 @@ func show_settings() -> void:
 	)
 	row.add_child(options)
 	col.add_child(row)
+	var fps:=OptionButton.new()
+	for n in [30,60,90]:fps.add_item("%d FPS"%n,n)
+	fps.select([30,60,90].find(int(preferences.get("fps",60))))
+	fps.item_selected.connect(func(i:int):preferences.fps=fps.get_item_id(i);_apply_quality();_save_preferences())
+	col.add_child(fps)
 	_volume(col,"音乐","music")
 	_volume(col,"音效","sound")
 	col.add_child(_label("音频将在后续版本开放",16))
@@ -1322,6 +1366,7 @@ func _self_test() -> void:
 	_test_v12_infrastructure()
 	_test_v13_society()
 	_test_v14_utilities()
+	_test_v15_urban()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1561,6 +1606,8 @@ func _test_v10_civic()->void:
 	var home_id:String=str(c.demography.homes.keys()[0])
 	c.demography.death_events[home_id]=2
 	c.civic.last_day=c.demography.day-1;c.civic.day_tick(c)
+	assert(not c.civic.orders.is_empty())
+	c.civic.settle_orders(c,c.demography.day*24+int(c.demography.hour)+24)
 	assert(c.civic.garbage_processed>0 and c.civic.deaths_processed==2)
 	assert(c.civic.storage.size()==2)
 	var history:Dictionary=c.civic.snapshot()
@@ -2053,4 +2100,169 @@ func _preview() -> void:
 	show_utility_report()
 	await get_tree().create_timer(0.8).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v14-grid.png")
+	close_dialog();start_game({}, {}, true)
+	construction.funds=500000
+	assert(construction.place_road(Vector2(1000,160),Vector2(1000,-100),"road_small"))
+	assert(construction.place_road(Vector2(1000,-100),Vector2(1200,-100),"road_small"))
+	assert(construction.place_road(Vector2(1200,-100),Vector2(1200,160),"road_small"))
+	for kind in ["bus","rail","metro"]:
+		construction.urban.add_stop(construction,Vector2(990,50),kind)
+		construction.urban.add_stop(construction,Vector2(1210,0),kind)
+		assert(construction.urban.confirm_line(construction).contains("建设成功"))
+	_select_category("transit")
+	camera.focus=Vector3(1100,0,35);camera.distance=460;camera.update_pose()
+	construction.demography.hour=13.0;_update_sky()
+	await get_tree().create_timer(1.2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v15-transit.png")
+	show_transit()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v15-lines.png")
+	close_dialog();construction.urban.create_district();construction.urban.paint_district(Vector2(1000,50))
+	show_management()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v15-management.png")
+	show_stats()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v15-stats.png")
 	get_tree().quit()
+
+func show_transit()->void:
+	var u=construction.urban
+	var col:=_new_dialog(810,605)
+	col.add_child(_label("公共交通管理",29))
+	col.add_child(_label("累计乘车 %d 人次 · 完成失败 %d · 本小时票款 %d"%[u.total_rides,u.failed_rides,u.income_hour],18))
+	var mode:Dictionary=u.mobility
+	col.add_child(_label("步行 %d · 驾车 %d · 公交 %d · 地铁 %d · 铁路 %d · 出租 %d · 无法出行 %d"%[mode.get("walk",0),mode.get("car",0),mode.get("bus",0),mode.get("metro",0),mode.get("rail",0),mode.get("taxi",0),mode.get("unserved",0)],16))
+	var list:=_social_scroll(col)
+	for id in u.lines:
+		var line:Dictionary=u.lines[id]
+		var row:=HBoxContainer.new()
+		var label:=_label("%s · %d站 · %.0f米 · %s · 乘客 %d"%[line.name,line.stops.size(),line.length,"运行" if line.active else "断开",line.riders],17)
+		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(label)
+		row.add_child(_button("班次 %d×"%line.frequency,func():line.frequency=1+int(line.frequency)%3;save_game(true);show_transit()))
+		row.add_child(_button("删除",func():u.remove_line(construction,id);construction._calculate_water();save_game(true);show_transit()))
+		list.add_child(row)
+	if u.lines.is_empty():list.add_child(_label("尚未建设线路，请在道路旁依次设置至少两个站点。",18))
+	col.add_child(_button("出租车服务：启用" if u.taxi_enabled else "出租车服务：停用",func():u.taxi_enabled=not u.taxi_enabled;save_game(true);show_transit()))
+	col.add_child(_button("返回线路建设",func():close_dialog();_select_category("transit")))
+
+func show_management()->void:
+	var u=construction.urban
+	var col:=_new_dialog(790,630)
+	col.add_child(_label("行政区与城市政策",29))
+	col.add_child(_label("国库 %d · 贷款余额 %d · 已偿还 %d · 利息 %d"%[construction.funds,u.loan_balance,u.loan_paid,u.loan_interest],18))
+	var finance:=HBoxContainer.new()
+	finance.add_child(_button("借款 20000",func():u.borrow(construction,20000);save_game(true);show_management()))
+	finance.add_child(_button("偿还 10000",func():u.repay(construction,10000);save_game(true);show_management()))
+	finance.add_child(_button("新建行政区",func():u.create_district();save_game(true);show_management()))
+	col.add_child(finance)
+	var list:=_social_scroll(col)
+	var chooser:=OptionButton.new()
+	var ids:Array=u.districts.keys()
+	for id in ids:chooser.add_item(str(u.districts[id].name))
+	if not ids.is_empty():
+		if not ids.has(u.selected_district):u.selected_district=ids[0]
+		chooser.select(ids.find(u.selected_district))
+		chooser.item_selected.connect(func(i:int):u.selected_district=ids[i];show_management())
+		list.add_child(chooser)
+		var id:String=u.selected_district
+		var name_edit:=LineEdit.new();name_edit.text=str(u.districts[id].name);name_edit.max_length=18
+		name_edit.text_submitted.connect(func(value:String):
+			if not value.strip_edges().is_empty():u.districts[id].name=value.strip_edges();save_game(true))
+		list.add_child(name_edit)
+		u.collect_stats(construction)
+		var stat:Dictionary=u.district_stats.get(id,{})
+		list.add_child(_label("居民 %d · 就业岗位 %d · 住宅容量 %d · 垃圾积压 %d"%[stat.get("population",0),stat.get("jobs",0),stat.get("homes",0),stat.get("garbage",0)],18))
+		for pair in [["free_transit","免费公共交通"],["green","绿色社区"],["low_tax","低税政策"],["education","教育扶持"]]:
+			var policy:String=pair[0]
+			var toggle:=CheckButton.new();toggle.text=pair[1];toggle.button_pressed=bool(u.districts[id].policies.get(policy,false))
+			toggle.toggled.connect(func(v:bool):u.set_policy(id,policy,v);construction._calculate_water();save_game(true))
+			list.add_child(toggle)
+	else:list.add_child(_label("先创建行政区，然后点击地图划分范围。",18))
+	col.add_child(_button("划分行政区",func():close_dialog();_select_category("planning")))
+	col.add_child(_button("完成",func():save_game(true);close_dialog()))
+
+func show_layers()->void:
+	var col:=_new_dialog(600,590)
+	col.add_child(_label("城市信息图层",29))
+	for pair in [["none","关闭图层"],["traffic","交通拥堵 · 绿畅通 红拥堵"],["transit","公交与轨道路线"],["district","行政区"],["land","土地价值"],["pollution","空气污染"],["services","医疗与治安"],["education","教育覆盖"],["ore","矿产储量"],["fertile","土地肥力"],["forest","林木资源"]]:
+		var id:String=pair[0]
+		var b:=_button(pair[1],func():close_dialog();_select_category("browse");construction.urban.selected_layer=id;construction._set_status("信息图层 · "+str(pair[1])))
+		b.custom_minimum_size.y=35;col.add_child(b)
+
+func show_stats()->void:
+	var u=construction.urban;u.collect_stats(construction)
+	var st:Dictionary=u.city_stats
+	var col:=_new_dialog(790,610)
+	col.add_child(_label("城市统计",29))
+	col.add_child(_label("人口 %d · 就业 %d/%d · 住宅容量 %d"%[st.population,st.employed,st.jobs,st.housing],20))
+	col.add_child(_label("满意度 %d%% · 平均地价 %d · 升级建筑 %d · 废弃建筑 %d"%[st.happiness,st.average_value,st.upgraded,st.abandoned],18))
+	col.add_child(_label("道路车辆 %d · 缓行 %d · 垃圾积压 %d · 矿产开采 %d"%[st.vehicles,st.traffic_stopped,st.garbage,u.extraction_total],18))
+	col.add_child(_label("天气 %s · 公交累计 %d · 债务 %d"%[u.weather,u.total_rides,u.loan_balance],18))
+	col.add_child(_label("最近七天 · 人口 / 就业 / 资金 / 满意度",18))
+	var list:=_social_scroll(col)
+	var max_pop:=maxi(1,int(st.population))
+	for day in u.history:max_pop=maxi(max_pop,int(day.population))
+	for i in range(maxi(0,u.history.size()-7),u.history.size()):
+		var h:Dictionary=u.history[i]
+		var row:=HBoxContainer.new();row.add_child(_label("第%d天  %d"%[h.day,h.population],16))
+		var bar:=ProgressBar.new();bar.max_value=max_pop;bar.value=h.population;bar.show_percentage=false;bar.custom_minimum_size=Vector2(130,15);row.add_child(bar)
+		row.add_child(_label("就业 %d · %d元 · %d%%"%[h.jobs,h.funds,h.happiness],16));list.add_child(row)
+	col.add_child(_button("完成",close_dialog))
+
+func _focused_v15_test()->void:
+	start_game({}, {}, true)
+	_test_v15_urban()
+	get_tree().quit()
+
+func _test_v15_urban()->void:
+	var c=construction;var old:Dictionary=c.snapshot()
+	c.restore({});c.seed_external_roads()
+	c.funds=500000
+	assert(c.place_road(Vector2(1000,160),Vector2(1000,-100),"road_small"))
+	assert(c.place_road(Vector2(1000,-100),Vector2(1200,-100),"road_small"))
+	assert(c.place_road(Vector2(1200,-100),Vector2(1200,160),"road_small"))
+	var u=c.urban
+	u.add_stop(c,Vector2(990,50),"bus");u.add_stop(c,Vector2(1210,0),"bus")
+	assert(u.line_draft.size()==2)
+	var result:String=u.confirm_line(c)
+	assert(u.lines.size()==1,result)
+	assert(u.lines["1"].legs.size()==2)
+	c._sync_transit_cars()
+	var bus:Dictionary={}
+	for a in c.cars:
+		if a.has("bus_id"):bus=a;break
+	assert(not bus.is_empty(),"No bus started")
+	var previous:float=bus.get("distance",bus.get("at",0.0))
+	for _i in range(150):c._advance_traffic(0.05)
+	assert(float(bus.get("distance",bus.get("at",0.0)))!=previous or int(bus.bus_leg)>0)
+	for kind in ["metro","rail"]:
+		u.add_stop(c,Vector2(990,50),kind);u.add_stop(c,Vector2(1210,0),kind)
+		result=u.confirm_line(c)
+		assert(result.contains("建设成功"),result)
+	assert(u.lines.size()==3)
+	c.urban_view.rebuild()
+	assert(c.urban_view.trains.size()==2)
+	assert(not u.line_for(Vector2(990,50),Vector2(1210,0)).is_empty())
+	var id:String=u.create_district()
+	u.paint_district(Vector2(1000,160));u.set_policy(id,"low_tax",true)
+	assert(u.policy(Vector2(1000,160),"low_tax"))
+	var cash:int=c.funds
+	assert(u.borrow(c,20000) and c.funds==cash+20000)
+	assert(u.repay(c,4000)==4000 and u.loan_balance==16000)
+	var point:=Vector2(2000,300)
+	var stock:int=u.resource_remaining(point)
+	assert(u.extract(point,10)==10 and u.resource_remaining(point)==stock-10)
+	var h:float=terrain.height_at(point.x,point.y)
+	assert(c.edit_terrain(point,"raise"))
+	assert(terrain.height_at(point.x,point.y)>h+3.9)
+	c.undo()
+	assert(absf(terrain.height_at(point.x,point.y)-h)<0.01)
+	var snapshot:Dictionary=c.snapshot()
+	c.restore(snapshot)
+	assert(c.urban.lines.size()==3 and c.urban.policy(Vector2(1000,160),"low_tax") and c.urban.loan_balance==16000)
+	_select_category("transit");show_transit();close_dialog()
+	_select_category("planning");show_management();close_dialog();show_stats();close_dialog();show_layers();close_dialog()
+	_select_category("terrain");_select_category("browse")
+	c.restore(old)
+	print("CITY_V15_URBAN_OK")
