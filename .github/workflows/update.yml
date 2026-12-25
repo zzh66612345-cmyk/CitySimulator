@@ -96,8 +96,8 @@ jobs:
         with:
           name: CitySimulator-V0.12-Update
           path: |
-            build/city-update-v15.json
-            build/city-update-v15.pck
+            build/city-update-v${{ env.GAME_VERSION_CODE }}.json
+            build/city-update-v${{ env.GAME_VERSION_CODE }}.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
