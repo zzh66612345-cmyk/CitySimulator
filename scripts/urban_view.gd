@@ -113,7 +113,7 @@ func _draw_info()->void:
 			var f:float=float(city.urban.property.get(id,{}).get("value",40))/100.0 if layer=="land" else city.utilities.air_pollution_at(p)
 			if layer in ["services","education"]:
 				var cover:Dictionary=city.civic.home_service.get(id,{})
-				f=float(cover.get("education",0)) if layer=="education" else (float(cover.get("health",0))+float(cover.get("security",0)))*0.5
+				f=(float(cover.get("primary",0))+float(cover.get("secondary",0))+float(cover.get("higher",0)))/3.0 if layer=="education" else (float(cover.get("health",0))+float(cover.get("security",0)))*0.5
 			var col:=Color("#63bd90").lerp(Color("#cc7054"),f) if layer=="pollution" else Color("#d47763").lerp(Color("#52cf8c"),f);col.a=0.43
 			_quad(st,p,maxf(5.0,minf(float(z.width),float(z.depth))*0.5),col);count+=1
 	elif layer in ["ore","fertile","forest"]:

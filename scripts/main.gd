@@ -826,7 +826,7 @@ func show_population()->void:
 	col.add_child(_button("返回",close_dialog))
 
 func _business_kind(kind:String)->String:
-	return {"com_low":"低密商业","com_high":"高密商业","ind_low":"工业区","shop":"商店","factory":"工厂"}.get(kind,CIVIC_DATA.TYPES.get(kind,{}).get("name",kind))
+	return {"com_low":"低密商业","com_high":"高密商业","ind_low":"工业区","office":"办公区","shop":"商店","factory":"工厂"}.get(kind,CIVIC_DATA.TYPES.get(kind,{}).get("name",kind))
 
 func _social_tabs(col:VBoxContainer,active:String)->void:
 	var row:=HBoxContainer.new();col.add_child(row)
