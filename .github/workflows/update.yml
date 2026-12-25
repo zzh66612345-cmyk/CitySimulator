@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.13'
-      GAME_VERSION_CODE: '17'
+      GAME_VERSION: '0.14'
+      GAME_VERSION_CODE: '18'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -50,6 +50,7 @@ jobs:
           grep -q CITY_V11_GROWTH_TOUCH_OK build/test.log
           grep -q CITY_V12_INFRASTRUCTURE_OK build/test.log
           grep -q CITY_V13_SOCIAL_OK build/test.log
+          grep -q CITY_V14_UTILITIES_OK build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
       - name: Pack and verify V0.1.1 compatibility
         run: |
@@ -72,18 +73,18 @@ jobs:
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.12 to V0.13 upgrade and old save
+      - name: Verify V0.13 to V0.14 upgrade and old save
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v09" 89c05e95993a198dfb5d1cdafeb652ebd2e09ca0
+          git worktree add --detach "$RUNNER_TEMP/city-v09" 3402854aded5131c11b4c8758cf61658cbb83c64
           godot --headless --path "$RUNNER_TEMP/city-v09" --editor --import --quit 2>&1 | tee build/v09-import.log
           mkdir -p "$RUNNER_TEMP/v09-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 16 0.12 "$RUNNER_TEMP/v09-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 17 0.13 "$RUNNER_TEMP/v09-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v16.json" "$RUNNER_TEMP/v09-pack/city-update-v16.pck" 2>&1 | tee build/install-v09.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.12' build/install-v09.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v17.json" "$RUNNER_TEMP/v09-pack/city-update-v17.pck" 2>&1 | tee build/install-v09.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.13' build/install-v09.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v17.json" "$PWD/build/city-update-v17.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v18.json" "$PWD/build/city-update-v18.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
       - name: Render preview
@@ -92,10 +93,10 @@ jobs:
           XDG_DATA_HOME="$(mktemp -d)" timeout 420 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
           grep -q 'CITY_TOOL_MODELS_RENDERED' build/render-preview.log
           ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/render-preview.log
-          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png /tmp/city-v10-civic.png /tmp/city-v10-education.png /tmp/city-v10-sanitation.png /tmp/city-v10-services.png /tmp/city-v13-society.png /tmp/city-v13-citizens.png build/
+          cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png /tmp/city-v10-civic.png /tmp/city-v10-education.png /tmp/city-v10-sanitation.png /tmp/city-v10-services.png /tmp/city-v13-society.png /tmp/city-v13-citizens.png /tmp/city-v14-alert-close.png /tmp/city-v14-alert-district.png /tmp/city-v14-grid.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.13-Update
+          name: CitySimulator-V0.14-Update
           path: |
             build/city-update-v${{ env.GAME_VERSION_CODE }}.json
             build/city-update-v${{ env.GAME_VERSION_CODE }}.pck
@@ -118,10 +119,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.13-Update
+          name: CitySimulator-V0.14-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.13-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.13)" --notes "社会模拟：居民身份与家庭、实际商品生产与销售、货运、入学、医疗治安消防事件、个人和企业档案。保留旧存档，游戏内更新。" release/*
+          gh release create "v0.14-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.14)" --notes "管网缺失分级警示、提高水电排污容量、污水回收供水、交通灯朝向修正、紧凑沿街建筑与地基。保留旧存档，游戏内更新。" release/*

@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.13"
+const VERSION := "0.14"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -39,6 +39,8 @@ var autosave_elapsed:=0.0
 var straight_button:Button
 var curve_button:Button
 var city_status: Label
+var utility_alert_overlay:Control
+var utility_report_button:Button
 var date_status:Label
 var speed_button:Button
 var demand_bars:Array=[]
@@ -76,6 +78,8 @@ func _ready() -> void:
 		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
+	elif "--v14-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v14_test")
 	elif "--v13-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v13_test")
 	elif "--v12-test" in OS.get_cmdline_user_args():
@@ -365,6 +369,9 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	camera.road_pointer.connect(_on_road_pointer)
 	if not snapshot.is_empty():
 		camera.restore(snapshot)
+	utility_alert_overlay=preload("res://scripts/utility_alerts.gd").new()
+	utility_alert_overlay.city=construction;utility_alert_overlay.camera=camera;utility_alert_overlay.face=FONT
+	root.add_child(utility_alert_overlay)
 	var top := HBoxContainer.new()
 	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
 	top.offset_left=20
@@ -449,7 +456,9 @@ func _build_toolbar() -> void:
 		var fill:=StyleBoxFlat.new();fill.bg_color=[Color("#52bf70"),Color("#559cdd"),Color("#dfb749")][i]
 		var back:=StyleBoxFlat.new();back.bg_color=Color("#2c3d43");bar.add_theme_stylebox_override("fill",fill);bar.add_theme_stylebox_override("background",back)
 		demand_row.add_child(bar);demand_bars.append(bar)
-	hud_col.add_child(demand_row);city_hud.add_child(hud_col);root.add_child(city_hud)
+	hud_col.add_child(demand_row)
+	utility_report_button=_button("管网状态",show_utility_report);utility_report_button.custom_minimum_size.y=34;utility_report_button.add_theme_font_size_override("font_size",15)
+	hud_col.add_child(utility_report_button);city_hud.add_child(hud_col);root.add_child(city_hud)
 	var status_row:=HBoxContainer.new();status_row.alignment=BoxContainer.ALIGNMENT_CENTER;status_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	status_pill=_panel(Color(0.04,0.13,0.15,0.85))
 	var ts:=hs.duplicate() as StyleBoxFlat;status_pill.add_theme_stylebox_override("panel",ts)
@@ -659,6 +668,10 @@ func _refresh_construction()->void:
 	if is_instance_valid(speed_button):speed_button.text="暂停" if construction.time_speed==0 else "%d×"%construction.time_speed
 	for i in range(demand_bars.size()):demand_bars[i].value=residents.demand[i]
 
+	if is_instance_valid(utility_report_button):
+		var a:Vector3i=construction.utility_alert_counts
+		utility_report_button.text="缺水 %d · 排污 %d · 缺电 %d"%[a.x,a.y,a.z] if a!=Vector3i.ZERO else "管网状态 · 正常"
+		utility_report_button.modulate=Color("#ffd3ad") if a!=Vector3i.ZERO else Color.WHITE
 	city_hud.reset_size()
 	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
@@ -736,6 +749,27 @@ func load_game() -> void:
 		start_game(snapshot,data.get("construction",{}) if data.get("construction",{}) is Dictionary else {})
 	else:
 		notice("无法读取存档")
+
+func show_utility_report()->void:
+	var c=construction;var u=c.utilities
+	var col:=_new_dialog(830,590)
+	col.add_child(_label("城市管网",30))
+	col.add_child(_label("使用量 / 供应容量   ·   未满足需求   ·   受影响建筑",18))
+	for k in range(3):
+		var row:=HBoxContainer.new();col.add_child(row)
+		var item:=_label(["供水","排污","电力"][k],22);item.modulate=[Color("#49b7ee"),Color("#d1a0ee"),Color("#ffcd5c")][k];item.custom_minimum_size.x=100;row.add_child(item)
+		row.add_child(_label("%d / %d       缺口 %d       %d 栋"%[u.used[k],u.capacity[k],u.shortage[k],c.utility_alert_counts[k]],21))
+		var locate:=_button("定位",func():
+			for alert in c.utility_alert_records:
+				if int(alert.mask)&(1<<k):
+					camera.focus=Vector3(alert.point.x,0,alert.point.z);camera.distance=135;camera.update_pose();close_dialog();return)
+		locate.custom_minimum_size=Vector2(90,38);locate.disabled=c.utility_alert_counts[k]==0;row.add_child(locate)
+	col.add_child(_label("实际收集污水 %d · 处理 %d · 再生供水 +%d"%[u.wastewater_collected,u.wastewater_treated,u.recycled_water],20))
+	col.add_child(_label("放大：楼顶独立警示   缩小：按区域汇总缺失建筑数量",18))
+	col.add_child(_label("未连接与容量不足均会显示，点击建筑查看原因。",17))
+	var toggle:=_button("隐藏地图警示" if utility_alert_overlay.enabled else "显示地图警示",func():
+		utility_alert_overlay.enabled=not utility_alert_overlay.enabled;utility_alert_overlay.queue_redraw();show_utility_report())
+	col.add_child(toggle);col.add_child(_button("返回游戏",close_dialog))
 
 func show_population()->void:
 	var d=construction.demography
@@ -1106,7 +1140,7 @@ func _self_test() -> void:
 	var pump:=Vector2(terrain.river_x(0)+terrain.river_width(0)+65,0)
 	assert(construction.place_building(pump,"pump"))
 	assert(construction.place_pipe(pump,Vector2(800,-65)))
-	assert(construction.watered==1 and construction.water_capacity==180)
+	assert(construction.watered==1 and construction.water_capacity==construction.UTILITIES.SOURCE_CAP.pump.x)
 	assert(construction.funds<construction.START_FUNDS)
 	construction.undo()
 	assert(construction.watered==0)
@@ -1210,7 +1244,7 @@ func _self_test() -> void:
 	show_menu();load_game()
 	assert(construction.zones.size()==1 and not construction.committed_grid.visible)
 	assert(construction.place_building(Vector2(1340,-270),"power"))
-	assert(construction.electricity_capacity==320)
+	assert(construction.electricity_capacity==construction.UTILITIES.SOURCE_CAP.power.z)
 	assert(construction.utilities.road_service[one_id][2])
 	assert(not construction.utilities.road_service[0][2])
 	assert(construction.network.signals.size()>0)
@@ -1287,6 +1321,7 @@ func _self_test() -> void:
 	_test_v11_growth_touch()
 	_test_v12_infrastructure()
 	_test_v13_society()
+	_test_v14_utilities()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1372,7 +1407,7 @@ func _test_v08_facilities()->void:
 	assert(c.place_building(Vector2(x,z),"intake"))
 	assert(c.water_capacity==0 and not c.utilities.facility_state[0].active)
 	assert(c.place_building(Vector2(1030,220),"wind"))
-	assert(c.wind_rotors.size()==1 and c.electricity_capacity>0 and c.water_capacity==180)
+	assert(c.wind_rotors.size()==1 and c.electricity_capacity>0 and c.water_capacity==c.UTILITIES.SOURCE_CAP.intake.x)
 	var rotor:Dictionary=c.wind_rotors[0]
 	var shaft:Vector3=rotor.node.basis.y;var blade:Vector3=rotor.node.basis.x
 	c._process(0.10)
@@ -1381,9 +1416,9 @@ func _test_v08_facilities()->void:
 	assert(c.place_building(Vector2(1150,220),"diesel"))
 	assert(c.electricity_capacity>420)
 	assert(c.place_building(Vector2(980,100),"water_house"))
-	assert(c.water_capacity==360)
+	assert(c.water_capacity==c.UTILITIES.SOURCE_CAP.intake.x+c.UTILITIES.SOURCE_CAP.water_house.x)
 	assert(c.place_building(Vector2(x2,z2),"outfall"))
-	assert(c.sewage_capacity==220)
+	assert(c.sewage_capacity==c.UTILITIES.SOURCE_CAP.outfall.y)
 	assert(c.place_building(Vector2(1040,105),"house"))
 	assert(c.utilities.manual_service[-1]==[true,true,true] and c.utilities.pollution_sites.size()==1)
 	assert(c.pollution_visual.get_child_count()==4 and c.effluent_materials.size()==2)
@@ -1402,7 +1437,7 @@ func _test_v08_facilities()->void:
 	c.buildings[4]=old_outfall;c._calculate_water()
 	assert(not c.utilities.facility_state[0].get("polluted",false))
 	assert(c.place_building(Vector2(1155,75),"recycling"))
-	assert(c.sewage_capacity==640 and c.utilities.pollution_sites.is_empty() and c.pollution_visual.get_child_count()==0)
+	assert(c.sewage_capacity==c.UTILITIES.SOURCE_CAP.outfall.y+c.UTILITIES.SOURCE_CAP.recycling.y and c.utilities.pollution_sites.is_empty() and c.pollution_visual.get_child_count()==0)
 	assert(c.demography.accessible_capacity==12)
 	var before_fuel:int=c.funds
 	c.economy.last_slot=c.economy.slot(c.demography)-1
@@ -1663,6 +1698,55 @@ func _test_v12_infrastructure()->void:
 	assert(camera.distance<=15.1)
 	c.restore(previous);_select_category("browse")
 	print("CITY_V12_INFRASTRUCTURE_OK")
+
+func _focused_v14_test()->void:
+	start_game({}, {}, true)
+	_test_v14_utilities()
+	get_tree().quit()
+
+func _test_v14_utilities()->void:
+	var c=construction
+	var net=c.NETWORK.new()
+	var u=c.UTILITIES.new()
+	var roads:Array=[{"a":[0,0],"b":[1000,0],"kind":"road_small","width":12.0,"bridge":false},{"a":[0,500],"b":[1000,500],"kind":"road_small","width":12.0,"bridge":false}]
+	net.rebuild(roads,[])
+	var b:Array=[{"kind":"intake","x":80,"z":30,"radius":10},{"kind":"diesel","x":180,"z":30,"radius":10},{"kind":"recycling","x":280,"z":30,"radius":10},{"kind":"house","x":380,"z":30,"radius":10},{"kind":"shop","x":480,"z":30,"radius":10},{"kind":"house","x":380,"z":530,"radius":10}]
+	u.rebuild(net,roads,[],b,{},c.BUILD_TYPES,1,8.0,true,{"m:3":12},{"m:4":8})
+	assert(u.recycled_water>0 and u.recycled_water<=floori(u.wastewater_treated*0.72))
+	assert(u.capacity.x==c.UTILITIES.SOURCE_CAP.intake.x+u.recycled_water and u.pollution_sites.is_empty())
+	assert(u.manual_service[3]==[true,true,true] and u.manual_service[5]==[false,false,false])
+	assert(u.requested==u.used+u.shortage and u.used.x<=u.capacity.x and u.used.y<=u.capacity.y and u.used.z<=u.capacity.z)
+	var busy:Vector3i=u.manual_demand[4]
+	u.rebuild(net,roads,[],b,{},c.BUILD_TYPES,1,8.0,true,{"m:3":12})
+	assert(u.manual_demand[4].x<busy.x)
+	u.rebuild(net,roads,[],b,{},c.BUILD_TYPES,1,8.0,true,{"m:3":4000})
+	assert(u.shortage.x>0 and u.shortage.y>0 and u.road_pressure[0][0]==1 and u.road_pressure[0][1]==1)
+	var no_intake:=b.duplicate();no_intake.remove_at(0)
+	u.rebuild(net,roads,[],no_intake,{},c.BUILD_TYPES)
+	assert(u.recycled_water==0 and u.capacity.x==0 and u.wastewater_collected==0)
+	var overlay=preload("res://scripts/utility_alerts.gd")
+	var samples:Array=[{"point":Vector3(10,10,10),"mask":3},{"point":Vector3(15,10,12),"mask":5},{"point":Vector3(500,10,10),"mask":4}]
+	assert(overlay.clusters(samples,100.0).size()==3)
+	var districts:Array=overlay.clusters(samples,1000.0)
+	assert(districts.size()==2 and districts[0].counts==Vector3i(2,1,1) and districts[0].mask==7)
+	var old:Dictionary=c.snapshot()
+	c.restore({});c.seed_external_roads()
+	assert(c.place_building(Vector2(1040,105),"house"))
+	assert(c.utility_alert_counts==Vector3i.ONE and c.utility_alert_records[0].mask==7)
+	assert(c.place_road(Vector2(1000,160),Vector2(1000,-100),"road_small"))
+	assert(c.signal_heads.size()>=3)
+	for head in c.signal_heads:
+		var dir:Vector2=head.dir
+		var pos:Vector3=head.amber.global_position
+		var offset:=Vector2(pos.x,pos.z)-Vector2(c.network.nodes[head.node])
+		var n:=Vector2(-dir.y,dir.x)
+		assert(offset.dot(n)<0 and offset.dot(n)>-float(c.roads[head.road].width)*0.5)
+		var lens:Vector3=head.red.global_transform.basis.y
+		assert(Vector2(lens.x,lens.z).normalized().dot(dir)>0.99)
+		assert(int(head.red.visible)+int(head.amber.visible)+int(head.green.visible)==1)
+	show_utility_report();close_dialog()
+	c.restore(old)
+	print("CITY_V14_UTILITIES_OK")
 
 func _focused_v13_test()->void:
 	_test_v08_facilities()
@@ -1957,4 +2041,16 @@ func _preview() -> void:
 	show_citizens()
 	await get_tree().create_timer(0.7).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v13-citizens.png")
+	close_dialog();start_game({}, {}, true)
+	construction.place_building(Vector2(1040,105),"house")
+	construction.place_building(Vector2(1135,105),"house")
+	camera.focus=Vector3(1090,0,135);camera.distance=140;camera.update_pose()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v14-alert-close.png")
+	camera.distance=1000;camera.update_pose()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v14-alert-district.png")
+	show_utility_report()
+	await get_tree().create_timer(0.8).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v14-grid.png")
 	get_tree().quit()

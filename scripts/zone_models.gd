@@ -10,6 +10,8 @@ var finished_kinds:Dictionary={}
 var window_batches:Array=[]
 var window_states:Dictionary={}
 var lit_window_count:=0
+var decks:Dictionary={}
+var footings:Dictionary={}
 const ACCESS=preload("res://scripts/lot_access.gd")
 const NIGHT=preload("res://scripts/night_lights.gdshader")
 const WALLS:=[Color("#d9cbb0"),Color("#d4d6d1"),Color("#bd9e84"),Color("#b1b9b7"),Color("#e1d6c4"),Color("#b7afa1")]
@@ -36,31 +38,47 @@ func _part(z:Dictionary,deck:float,offset:Vector3,size:Vector3,color:Color,key:S
 	_add("window" if track_windows and not current_home.is_empty() and color==GLASS else key,color,pos,size,ang+turn)
 
 func _deck(z:Dictionary)->float:
-	var w:float=z.width;var d:float=z.depth
+	# Level the actual building footprint rather than the highest corner of the
+	# entire zoned parcel (which previously lifted houses above adjacent roads).
+	var env:=ACCESS.envelope(z)
 	var p:=Vector2(z.x,z.z)
-	var low:float=terrain.surface_height_at(p.x,p.y);var high:=low
-	for side in [Vector2(-1,-1),Vector2(1,-1),Vector2(1,1),Vector2(-1,1)]:
-		var q:Vector2=p+Vector2(side.x*w*0.45,side.y*d*0.45).rotated(-float(z.rotation))
-		var h:float=terrain.surface_height_at(q.x,q.y)
-		low=minf(low,h);high=maxf(high,h)
-	var deck:=high+0.16
-	var footing:=deck-low+0.25
-	if not track_windows:
-		_part(z,deck,Vector3(0,-footing*0.5,0),Vector3(w*0.93,footing,d*0.93),Color("#82775e"))
-	return deck
+	var size:Vector2=env.size
+	var center:Vector2=env.center
+	var high:float=-INF
+	for i in range(5):
+		for j in range(5):
+			var q:=p+(center+Vector2((float(i)/4.0-0.5)*size.x,(float(j)/4.0-0.5)*size.y)).rotated(-float(z.rotation))
+			high=maxf(high,terrain.surface_height_at(q.x,q.y))
+	return high+0.065
+
+func _foundation(z:Dictionary,deck:float,center:Vector2,w:float,d:float)->void:
+	# Batched skirt segments reach the terrain at every sampled edge rather
+	# than using a tall rectangular slab across the entire lot.
+	var p:=Vector2(z.x,z.z)
+	var chunk:=Vector3(floorf(p.x/500.0)*500+250,0,floorf(p.y/500.0)*500+250)
+	var id:=Vector2i(int(chunk.x),int(chunk.z))
+	if not footings.has(id):
+		var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);footings[id]={"st":st,"chunk":chunk}
+	var st:SurfaceTool=footings[id].st
+	var half:=Vector2(w,d)*0.5
+	var corners:=[center+Vector2(-half.x,-half.y),center+Vector2(half.x,-half.y),center+Vector2(half.x,half.y),center+Vector2(-half.x,half.y)]
+	for side in range(4):
+		var a:Vector2=corners[side];var b:Vector2=corners[(side+1)%4]
+		var steps:=maxi(1,ceili(a.distance_to(b)/2.5))
+		for i in range(steps):
+			var q:=p+a.lerp(b,float(i)/steps).rotated(-float(z.rotation))
+			var r:=p+a.lerp(b,float(i+1)/steps).rotated(-float(z.rotation))
+			var low_q:float=minf(deck-0.025,terrain.surface_height_at(q.x,q.y)-0.16)
+			var low_r:float=minf(deck-0.025,terrain.surface_height_at(r.x,r.y)-0.16)
+			var normal:=Vector3(r.y-q.y,0,q.x-r.x).normalized()
+			for v in [Vector3(q.x,deck,q.y),Vector3(q.x,low_q,q.y),Vector3(r.x,deck,r.y),Vector3(r.x,deck,r.y),Vector3(q.x,low_q,q.y),Vector3(r.x,low_r,r.y)]:
+				st.set_normal(normal);st.add_vertex(v-chunk)
 
 func _block(z:Dictionary,deck:float,center:Vector2,w:float,d:float,h:float,wall:Color,base:float=0)->void:
-	if base==0.0:
-		var low:=deck
-		for sx in [-1.0,1.0]:
-			for sz in [-1.0,1.0]:
-				var q:=Vector2(z.x,z.z)+Vector2(center.x+float(sx)*w*0.5,center.y+float(sz)*d*0.5).rotated(-float(z.rotation))
-				low=minf(low,terrain.surface_height_at(q.x,q.y))
-		var depth:=deck-low+0.35
-		_part(z,deck,Vector3(center.x,-depth*0.5,center.y),Vector3(w+0.18,depth,d+0.18),Color("#777970"))
+	if base==0.0:_foundation(z,deck,center,w,d)
 	_part(z,deck,Vector3(center.x,base+h*0.5,center.y),Vector3(w,h,d),wall)
 	# Slightly darker plinth and parapet add readable massing at city-scale zoom.
-	_part(z,deck,Vector3(center.x,base+0.25,center.y),Vector3(w+0.12,0.5,d+0.12),Color("#888982"))
+	_part(z,deck,Vector3(center.x,base+0.09,center.y),Vector3(w+0.08,0.18,d+0.08),Color("#888982"))
 	_part(z,deck,Vector3(center.x,base+h+0.15,center.y),Vector3(w+0.22,0.3,d+0.22),Color("#747f80"))
 
 func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:float=0.0,residential:bool=true)->void:
@@ -86,8 +104,7 @@ func _entry(z:Dictionary,deck:float,w:float,d:float,center:Vector2=Vector2.ZERO)
 	var front:float= center.y+d*0.5
 	_part(z,deck,Vector3(center.x,1.12,front+0.06),Vector3(minf(1.8,w*0.28),2.24,0.14),DARK)
 	_part(z,deck,Vector3(center.x,0.1,front+0.7),Vector3(minf(2.8,w*0.4),0.2,1.4),CONCRETE)
-	var path_len:=maxf(0.2,float(z.depth)*0.5-ACCESS.front_depth(z)-front-0.5)
-	_part(z,deck,Vector3(center.x,0.06,front+0.5+path_len*0.5),Vector3(1.55,0.12,path_len),Color("#bcb9a9"))
+	
 
 func _shrub(z:Dictionary,deck:float,x:float,zz:float,s:float)->void:
 	_part(z,deck,Vector3(x,0.66*s,zz),Vector3(1.3*s,1.25*s,1.3*s),Color("#527745"),"sphere")
@@ -178,13 +195,16 @@ func _industry(z:Dictionary,deck:float)->void:
 
 func _site(z:Dictionary,deck:float,stage:int)->void:
 	var w:float=z.width;var d:float=z.depth
-	var bw:=w*0.70;var bd:=d*0.65
-	_part(z,deck,Vector3(0,0.08,0),Vector3(w*0.86,0.16,d*0.86),Color("#a58e70"))
+	var env:=ACCESS.envelope(z)
+	var bsize:Vector2=env.size;var c:Vector2=env.center
+	var bw:=bsize.x;var bd:=bsize.y;var cz:=c.y
+	_foundation(z,deck,c,bw,bd)
+	_part(z,deck,Vector3(0,0.025,cz),Vector3(bw,0.05,bd),Color("#a58e70"))
 	if stage==0:return # Reserved site, no completed building.
 	for x in [-0.38,0.38]:
 		_part(z,deck,Vector3(w*x,2.4,d*0.36),Vector3(0.13,4.8,0.13),Color("#9a927b"))
 		_part(z,deck,Vector3(w*x,4.8,d*0.36),Vector3(0.9,0.25,0.7),Color("#ffd49a"),"site_lamp")
-	_part(z,deck,Vector3(0,0.32,-d*0.04),Vector3(bw,0.64,bd),Color("#a6a69e"))
+	_part(z,deck,Vector3(0,0.17,cz),Vector3(bw,0.34,bd),Color("#a6a69e"))
 	for side in [-1.0,1.0]:
 		_part(z,deck,Vector3(side*w*0.43,0.75,0),Vector3(0.13,1.5,d*0.88),Color("#bba16c"))
 		_part(z,deck,Vector3(0,0.75,side*d*0.44),Vector3(w*0.86,1.5,0.13),Color("#bba16c"))
@@ -193,13 +213,13 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 	if stage>=2:
 		var floors:=clampi(int(h/3.1),1,12)
 		for f in range(floors+1):
-			_part(z,deck,Vector3(0,0.6+f*3.1,-d*0.04),Vector3(bw,0.23,bd),CONCRETE)
+			_part(z,deck,Vector3(0,0.34+f*3.1,cz),Vector3(bw,0.23,bd),CONCRETE)
 		for x in [-0.43,0.0,0.43]:
 			for zz in [-0.43,0.43]:
-				_part(z,deck,Vector3(bw*x,h*0.5+0.55,-d*0.04+bd*zz),Vector3(0.42,h,0.42),Color("#939a96"))
+				_part(z,deck,Vector3(bw*x,h*0.5+0.34,cz+bd*zz),Vector3(0.42,h,0.42),Color("#939a96"))
 		if stage==3:
-			_part(z,deck,Vector3(0,h*0.37,-d*0.04),Vector3(bw*0.96,h*0.73,bd*0.95),WALLS[int(z.variant)])
-			_windows(z,deck,Vector2(0,-d*0.04),bw*0.96,bd*0.95,h*0.73)
+			_part(z,deck,Vector3(0,h*0.37,cz),Vector3(bw*0.96,h*0.73,bd*0.95),WALLS[int(z.variant)])
+			_windows(z,deck,Vector2(0,cz),bw*0.96,bd*0.95,h*0.73)
 	# Yellow tower crane on larger construction sites; compact scaffolding on small sites.
 	var mast:=maxf(7.0,h+4.0)
 	var mx:float=-w*0.38;var mz:float=-d*0.30
@@ -217,7 +237,7 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 		_part(z,deck,Vector3(w*0.31,1.37,d*0.29+1.83),Vector3(1.3,0.83,0.08),GLASS,"detail")
 
 func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
-	batches.clear();track_windows=finished
+	batches.clear();footings.clear();decks.clear();track_windows=finished
 	if finished:
 		window_batches.clear();window_states.clear();finished_kinds.clear();lit_window_count=0
 		if window_material.shader==null:
@@ -227,6 +247,7 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 		current_home=str(id) if finished else ""
 		if finished:finished_kinds[str(id)]=str(z.kind)
 		var deck:=_deck(z)
+		decks[id]=deck
 		var stage:int=development.stage(z)
 		if stage<4:_site(z,deck,stage)
 		else:
@@ -236,6 +257,10 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 				"res_high":_tower(z,deck,true)
 				"com_high":_tower(z,deck,false)
 				"ind_low":_industry(z,deck)
+	for f in footings.values():
+		var node:=MeshInstance3D.new();node.mesh=f.st.commit();node.position=f.chunk
+		var mat:=StandardMaterial3D.new();mat.albedo_color=Color("#85877b");mat.roughness=0.95;mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+		node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
 	# Shared meshes + material batches, not individual nodes for every window.
 	for id in batches:
 		var b:Dictionary=batches[id]

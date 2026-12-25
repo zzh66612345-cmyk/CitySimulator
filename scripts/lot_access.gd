@@ -1,19 +1,34 @@
 extends RefCounted
-## One physical frontage convention used by parcels, paved approaches and vehicle routes.
+## One frontage convention for geometry, parking bays and traffic access.
 static func has_parking(plot:Dictionary)->bool:
 	var kind:=str(plot.get("kind",""))
-	if kind in ["hospital","government","university","library","police","com_high","res_high","ind_low","factory","shop"]:return true
-	if kind in ["res_low","com_low","house"]:return posmod(hash(Vector2(float(plot.x),float(plot.z))),3)==0
+	if kind in ["hospital","government","university","national_library","police","factory","shop"]:return true
+	var n:=posmod(hash(Vector2(float(plot.x),float(plot.z))),6)
+	if kind in ["com_high","res_high"]:return n<4
+	if kind=="ind_low":return n<3
+	if kind in ["res_low","com_low","house"]:return n<2
 	return false
 
 static func front_depth(plot:Dictionary)->float:
-	return minf(5.5,maxf(4.6,float(plot.get("depth",20.0))*0.22)) if has_parking(plot) else 2.8
+	# Parallel bays need less depth than a full parking forecourt; the other lots
+	# get a compact front path/drop-off, not an entire asphalt parking area.
+	return 3.5 if has_parking(plot) else 2.25
 
 static func building_depth(plot:Dictionary,wanted:float)->float:
-	return minf(wanted,maxf(4.0,float(plot.depth)-front_depth(plot)-1.0))
+	return minf(wanted,maxf(4.0,float(plot.depth)-front_depth(plot)-0.8))
 
 static func building_center(plot:Dictionary,depth:float)->float:
 	return float(plot.depth)*0.5-front_depth(plot)-depth*0.5
+
+static func envelope(plot:Dictionary)->Dictionary:
+	var pw:=float(plot.width);var pd:=float(plot.depth)
+	var w:float;var d:float
+	match str(plot.kind):
+		"res_low":w=minf(pw*0.74,21.0);d=building_depth(plot,minf(pd*0.68,15.5))
+		"com_low":w=pw*0.81;d=building_depth(plot,pd*0.62)
+		"res_high","com_high":w=pw*0.72*1.15;d=building_depth(plot,pd*0.66)
+		_:w=pw*0.80;d=building_depth(plot,pd*0.62)
+	return {"size":Vector2(w,d),"center":Vector2(0,building_center(plot,d))}
 
 static func layout(plot:Dictionary)->Dictionary:
 	var center:=Vector2(float(plot.x),float(plot.z))
@@ -22,8 +37,8 @@ static func layout(plot:Dictionary)->Dictionary:
 	var manual:=bool(plot.get("manual",false))
 	var front:=d*0.5
 	var parking:=has_parking(plot)
-	var back:=front-front_depth(plot) if not manual else front-0.2
-	var parking_z:=front-1.45 if not manual else front+1.8
+	var back:=front-front_depth(plot) if not manual else front-1.15
+	var parking_z:=front-(1.35 if parking else 0.9) if not manual else front-0.10
 	var count:=clampi(floori((w-1.0)/7.0),1,3) if parking else 1
 	var slots:Array[Vector2]=[]
 	for i in range(count):

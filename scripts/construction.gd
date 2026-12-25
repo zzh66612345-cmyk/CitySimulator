@@ -153,6 +153,11 @@ var sewage_capacity:=0
 var electricity_used:=0
 var electricity_capacity:=0
 var utility_clock:=0.0
+var utility_alert_records:Array=[]
+var utility_alert_counts:=Vector3i.ZERO
+var alert_revision:=0
+var manual_decks:Dictionary={}
+var plot_decks:Dictionary={}
 var fuel_billed_hour:=-1
 var fuel_enabled:=true
 var wind_rotors:Array=[]
@@ -285,7 +290,7 @@ func select_tool(id:String)->void:
 		"outfall":status="点选河岸 · 自动朝向河流 · 排放污水会污染河流"
 		"recycling":status="道路旁空地 · 需要电力 · 优先处理污水"
 		"toll":status="拖动收费站模型至四道高速，确认后建设"
-		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 灰色未连接"
+		"utility_view":status="蓝色自来水 · 紫色污水 · 黄色电力 · 红色满载 · 灰色未连接"
 		_:status="单指拖动 · 双指缩放与旋转"
 	if CIVIC_DATA.has(id):status="道路旁空地 · "+CIVIC_DATA.TYPES[id].name+" · "+str(CIVIC_DATA.TYPES[id].cost)
 	changed.emit()
@@ -315,6 +320,7 @@ func tap(p:Vector2)->void:
 					var firm:Dictionary=society.companies.get(society._key(b),{})
 					if not firm.is_empty():status+=" · 员工 %d · 商品 %d · 余额 %d"%[society.staff.get("m:%d"%idx,0),firm.goods,firm.cash]
 				elif utilities.polluted_manual(idx):status+=" · 水质污染"
+				status+=_shortage_text(idx)
 				if not FACILITIES.has(b.kind) and utilities.air_pollution_at(_point(b))>0.35:status+=" · 空气污染"
 				changed.emit()
 				return
@@ -364,7 +370,7 @@ func _inspect_plot()->void:
 			extra=" · 员工 %d/%d"%[society.staff.get(inspected_plot,0),work.capacity]
 			var firm:Dictionary=society.companies.get(society._key(work),{})
 			if not firm.is_empty():extra+=" · 商品 %d · 余额 %d"%[firm.goods,firm.cash]
-		_set_status("%s · 已完工 · 水%s 污水%s 电%s%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺",extra])
+		_set_status("%s · 已完工 · 水%s 污水%s 电%s%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺",extra+_shortage_text(inspected_plot)])
 
 func _set_status(s:String)->void:
 	status=s;changed.emit()
@@ -397,6 +403,7 @@ func _facility_status(index:int)->String:
 		label+=" · %s %d"%[unit,int(state.output)]
 		if int(state.load)>0:label+=" · 耗电 %d"%int(state.load)
 		if kind=="outfall":label+=" · 排放 %d"%int(state.get("discharge",0))
+		if kind in ["sewage","recycling"]:label+=" · 实际处理 %d · 再生水 +%d"%[int(state.get("treated",0)),int(state.get("reclaimed",0))]
 		if bool(state.get("polluted",false)):label+=" · 水源受污染"
 		if kind=="wind":label+=" · 风力 %d%%"%roundi(utilities.wind_factor*100)
 		if kind=="diesel":label+=" · 燃料 35/小时 · 空气污染"
@@ -1196,9 +1203,13 @@ func seed_external_roads()->void:
 func _calculate_water()->void:
 	var completed:=development.completed_plots()
 	var resident_loads:Dictionary={}
+	var worker_loads:Dictionary={}
 	for family in demography.households.values():
 		resident_loads[family.home]=int(resident_loads.get(family.home,0))+family.members.size()
-	utilities.rebuild(network,roads,pipes,buildings,completed,BUILD_TYPES,demography.day,demography.hour,fuel_enabled,resident_loads)
+		for person in family.members:
+			var job:String=person.get("job","")
+			if not job.is_empty():worker_loads[job]=int(worker_loads.get(job,0))+1
+	utilities.rebuild(network,roads,pipes,buildings,completed,BUILD_TYPES,demography.day,demography.hour,fuel_enabled,resident_loads,worker_loads)
 	water_capacity=utilities.capacity.x;water_used=utilities.used.x
 	sewage_capacity=utilities.capacity.y;sewage_used=utilities.used.y
 	electricity_capacity=utilities.capacity.z;electricity_used=utilities.used.z
@@ -1220,6 +1231,58 @@ func _calculate_water()->void:
 	demography.reconcile(completed,buildings,network,utilities,development.plots)
 	civic.rebuild(self)
 	society.reconcile(self)
+	_refresh_alert_data()
+
+func _alert_mask(service:Array)->int:
+	var mask:=0
+	for k in range(3):
+		if k>=service.size() or not service[k]:mask|=1<<k
+	return mask
+
+func _manual_alert_height(kind:String)->float:
+	return float({"house":12,"shop":13,"factory":27,"wind":79,"diesel":27,"intake":10,"water_house":12,"outfall":10,"recycling":12,"pump":10,"sewage":10,"power":20,"hospital":21,"government":15,"university":22,"national_library":16,"fire_station":15}.get(kind,12))
+
+func _plot_alert_height(z:Dictionary)->float:
+	var v:=int(z.variant)
+	if str(z.kind).ends_with("high"):return float(clampi(roundi(float(z.width)*float(z.depth)/180.0)+v+3,5,14))*3.2+8.0
+	if z.kind=="res_low":return 10.0+float(v%3)*2.65
+	if z.kind=="ind_low":return 15.0+float(v%3)*1.6
+	return 8.0+float(v%3)*2.6
+
+func _refresh_alert_data()->void:
+	var next:Array=[];var counts:=Vector3i.ZERO
+	for i in range(buildings.size()):
+		var b:Dictionary=buildings[i];var mask:=0
+		if UTILITIES.SOURCE_CAP.has(b.kind):
+			var state:Dictionary=utilities.facility_state.get(i,{})
+			if not state.get("active",false):
+				if state.get("reason","")=="缺电" or b.kind in ["power","wind","diesel"]:mask=4
+				elif b.kind in ["sewage","outfall","recycling"]:mask=2
+				else:mask=1
+		else:mask=_alert_mask(utilities.manual_service[i])
+		if mask==0:continue
+		var pos:=_point(b)
+		var deck:float=manual_decks.get(i,terrain.surface_height_at(pos.x,pos.y))
+		next.append({"id":"m:%d"%i,"mask":mask,"point":Vector3(pos.x,deck+_manual_alert_height(b.kind),pos.y)})
+		for k in range(3):
+			if mask&(1<<k):counts[k]+=1
+	for id in development.completed_plots():
+		var z:Dictionary=development.plots[id]
+		var mask:=_alert_mask(utilities.zone_service.get(id,[false,false,false]))
+		if mask==0:continue
+		var deck:float=plot_decks.get(id,terrain.surface_height_at(z.x,z.z))
+		next.append({"id":id,"mask":mask,"point":Vector3(z.x,deck+_plot_alert_height(z),z.z)})
+		for k in range(3):
+			if mask&(1<<k):counts[k]+=1
+	if utility_alert_records!=next:utility_alert_records=next;alert_revision+=1
+	utility_alert_counts=counts
+
+func _shortage_text(id:Variant)->String:
+	var causes:Array=utilities.shortage_causes.get(id,[])
+	var labels:=PackedStringArray()
+	for k in range(mini(3,causes.size())):
+		if not str(causes[k]).is_empty():labels.append(["缺水","排污","缺电"][k]+":"+str(causes[k]))
+	return " · "+" ".join(labels) if not labels.is_empty() else ""
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -1448,7 +1511,7 @@ func _draw_utility_road(i:int)->void:
 	var service:Array=utilities.road_service[i]
 	var colors:=[Color("#58cfff"),Color("#c099e5"),Color("#ffdc65")]
 	for k in range(3):
-		var color:Color=colors[k] if service[k] else Color("#839094")
+		var color:Color=Color("#839094") if not service[k] else (Color("#e97565") if int(utilities.road_pressure[i][k])==1 else colors[k])
 		var offset:float=(float(k)-1.0)*minf(3.1,float(d.width)*0.26)
 		_path_band(pipe_visual,path,1.15,color,offset,0.75,bool(d.bridge),false,true)
 
@@ -1466,22 +1529,30 @@ func _draw_intersection(node_id:int)->void:
 			var q:=center+normal*offset
 			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#dad8cf"),0,0.38,false,false,false)
 		var line:=center+direction*3.5
-		_path_band(visual,[line-normal*width*0.48,line],0.38,Color("#d4d1c6"),0,0.38,false)
-		var pos:=center+normal*(float(arm.width)*0.5-0.65)+direction*2.2
+		var incoming:=false
+		for edge_id in network.road_edges.get(arm.road,[]):
+			var edge:Dictionary=network.edges[edge_id]
+			if edge.b==node_id and (network.nodes[edge.a]-p).normalized().dot(direction)>0.92:incoming=true;break
+		if not incoming:continue
+		_path_band(visual,[line-normal*width*0.48,line+normal*(width*0.48 if str(roads[arm.road].kind)=="road_one" else 0.0)],0.38,Color("#d4d1c6"),0,0.38,false)
+		var pos:=center-normal*(float(arm.width)*0.5-0.55)+direction*2.2
+		var reach:=maxf(1.7,float(arm.width)*0.28-0.55)
+		if str(roads[arm.road].kind)=="road_one":reach=float(arm.width)*0.5-0.55
 		var h:=_road_y(pos,false)
 		var pole:=Node3D.new();visual.add_child(pole);pole.position=Vector3(pos.x,h,pos.y)
 		pole.rotation.y=atan2(direction.x,direction.y)
 		_box(pole,Vector3(0,2.65,0),Vector3(0.23,5.3,0.23),Color("#78847f"))
-		_box(pole,Vector3(-1.5,5.15,0),Vector3(3.1,0.18,0.18),Color("#78847f"))
-		_box(pole,Vector3(-2.4,5.0,0),Vector3(1.73,0.68,0.47),Color("#293438"))
+		_box(pole,Vector3(-reach*0.5,5.15,0),Vector3(reach+0.32,0.18,0.18),Color("#78847f"))
+		_box(pole,Vector3(-reach,5.0,0),Vector3(1.82,0.68,0.47),Color("#293438"))
 		var lamps:Array=[]
 		for k in range(3):
 			var lens:=MeshInstance3D.new();var disk:=CylinderMesh.new()
 			disk.top_radius=0.22;disk.bottom_radius=0.22;disk.height=0.09;disk.radial_segments=12
-			lens.mesh=disk;lens.rotation.x=PI*0.5;lens.position=Vector3(-2.97+k*0.57,5.0,0.28)
+			lens.mesh=disk;lens.rotation.x=PI*0.5;lens.position=Vector3(-reach-0.57+k*0.57,5.0,0.28)
 			lens.material_override=_mat([Color("#ff574b"),Color("#ffc14d"),Color("#55e791")][k],true)
 			pole.add_child(lens);lamps.append(lens)
-		signal_heads.append({"node":node_id,"dir":direction,"red":lamps[0],"amber":lamps[1],"green":lamps[2]})
+			lens.visible=network.signal_state(node_id,direction,traffic_clock)==k if k==1 else network.signal_state(node_id,direction,traffic_clock)==(2 if k==2 else 0)
+		signal_heads.append({"node":node_id,"dir":direction,"road":arm.road,"pole":pole,"red":lamps[0],"amber":lamps[1],"green":lamps[2]})
 
 func _new_car(edge_id:int,distance:float,route:Array,route_pos:int,local:bool)->void:
 	var body:=Node3D.new();traffic_visual.add_child(body)
@@ -2001,10 +2072,10 @@ func _tick_utilities()->void:
 	society.tick(self)
 	if society.last_hour>before_social:_sync_trade_traffic()
 	economy.settle(self)
-	var before:Array=utilities.road_service.duplicate(true);var old_pollution:Array=utilities.pollution_sites.duplicate(true)
+	var before:Array=utilities.road_pressure.duplicate(true);var old_pollution:Array=utilities.pollution_sites.duplicate(true)
 	var old_pipes:Array=utilities.pipe_power.duplicate()
 	_calculate_water()
-	if before!=utilities.road_service or old_pipes!=utilities.pipe_power or old_pollution!=utilities.pollution_sites:
+	if before!=utilities.road_pressure or old_pipes!=utilities.pipe_power or old_pollution!=utilities.pollution_sites:
 		_refresh_utility_overlays()
 	else:
 		for index in facility_markers:
@@ -2040,6 +2111,8 @@ func _redraw_development(redraw_complete:bool=true)->void:
 		for node in finished_visual.get_children():
 			finished_visual.remove_child(node);node.queue_free()
 		zone_models.draw(finished_visual,development.completed_plots(),development,true)
+		plot_decks=zone_models.decks.duplicate()
+		_refresh_alert_data()
 		_rebuild_access()
 		update_night_lighting(night_amount)
 	zone_visual.visible=not is_zone_tool()
@@ -2105,6 +2178,17 @@ func _access_strip(st:SurfaceTool,a:Vector2,b:Vector2,width:float,road:int,color
 				var q:Vector2=a.lerp(b,(float(i)+uv.y)/steps)+n*((float(j)+uv.x)/across-0.5)*width
 				st.set_normal(Vector3.UP);st.set_color(color);st.add_vertex(Vector3(q.x,_access_height(q,road)+0.02,q.y))
 
+func _entry_ramp(st:SurfaceTool,a:Vector2,b:Vector2,road:int,deck:float)->void:
+	var length:=a.distance_to(b)
+	if length<0.01:return
+	var n:=Vector2(-(b-a).normalized().y,(b-a).normalized().x)
+	for i in range(4):
+		for uv in [Vector2(0,0),Vector2(0,1),Vector2(1,0),Vector2(1,0),Vector2(0,1),Vector2(1,1)]:
+			var t:float=(float(i)+uv.y)/4.0
+			var p:Vector2=a.lerp(b,t)+n*(uv.x-0.5)*1.8
+			var y:=maxf(_access_height(p,road)+0.045,lerpf(deck+0.065,_access_height(p,road)+0.05,smoothstep(0.0,1.0,t)))
+			st.set_normal(Vector3.UP);st.set_color(Color("#bab7ab"));st.add_vertex(Vector3(p.x,y,p.y))
+
 func _access_mark(st:SurfaceTool,a:Vector2,b:Vector2,road:int)->void:
 	var n:=Vector2(-(b-a).normalized().y,(b-a).normalized().x)*0.055
 	for q in [a-n,b-n,a+n,a+n,b-n,b+n]:
@@ -2123,7 +2207,7 @@ func _rebuild_access()->void:
 		if CIVIC_DATA.has(b.kind):size.x=minf(size.x,22.0)
 		var face:=_building_face(Vector2(b.x,b.z))
 		if int(face.road)<0:continue
-		z.width=size.x;z.depth=size.y;z.manual=true;z.road=face.road;z.rotation=face.rotation
+		z.width=size.x;z.depth=size.y;z.manual=true;z.road=face.road;z.rotation=b.get("rotation",face.rotation)
 		parcels["m:%d"%i]=z
 	var chunks:Dictionary={}
 	for id in parcels:
@@ -2133,19 +2217,26 @@ func _rebuild_access()->void:
 		var layout:=ACCESS.layout(plot);var center:Vector2=layout.center;var face:Vector2=layout.face
 		var rface:=_building_face(center,road)
 		if int(rface.road)<0 or float(rface.distance)>120:continue
-		var edge:Vector2=Vector2(rface.nearest)-face*(float(rface.road_width)*0.5-1.45)
+		var toward:Vector2=(Vector2(rface.nearest)-center).normalized()
+		var edge:Vector2=Vector2(rface.nearest)-toward*(float(rface.road_width)*0.5-0.55)
 		var key:=Vector2i(floori(center.x/500),floori(center.y/500))
 		if not chunks.has(key):
 			var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);chunks[key]=st
 		var st:SurfaceTool=chunks[key]
-		var width:float=minf(float(layout.width)*0.92,22.0) if layout.parking else 3.8
+		var width:float=minf(float(layout.width)*0.92,22.0) if layout.parking else 5.6
 		var back:Vector2=layout.back
-		if layout.manual:
-			# Existing setback buildings receive a paved frontage and driveway.
-			var apron_end:Vector2=Vector2(layout.front)+face*(3.2 if layout.parking else 0.7)
-			_access_strip(st,back,apron_end,width,road,Color("#50585b"))
-			_access_strip(st,apron_end,edge,minf(width,5.0),road,Color("#4b5357"))
-		else:_access_strip(st,back,edge,width,road,Color("#4d5559"))
+		var front:Vector2=layout.front
+		var paved:=Color("#555d60") if layout.parking else Color("#a19f91")
+		var apron_end:=front+face*minf(0.45,maxf(0.0,(edge-front).dot(face)))
+		# Parking / pedestrian approach ends at the actual lot boundary. Any older
+		# long setback is crossed by a narrow, terrain-following driveway only.
+		_access_strip(st,back,apron_end,width,road,paved)
+		_access_strip(st,apron_end,edge,minf(width,4.0),road,Color("#697072") if layout.parking else Color("#a19f91"))
+		# Connect the building doorway to the apron with an actual smooth ramp.
+		if not layout.manual:
+			var deck:float=plot_decks.get(id,terrain.surface_height_at(back.x,back.y))
+			_entry_ramp(st,back-face*0.35,back+face*minf(1.7,ACCESS.front_depth(plot)-0.2),road,deck)
+
 		building_access_count+=1;slots_by_lot[str(id)]=[]
 		for i in range(layout.slots.size()):
 			var p:Vector2=layout.slots[i];var along:Vector2=layout.along
@@ -2189,8 +2280,8 @@ func _snap_build_lot(p:Vector2,kind:String)->Vector2:
 				var longitudinal:=roundf((travelled+a.distance_to(q))/10.0)*10.0-travelled
 				var station:=a+direction*clampf(longitudinal,0,length)
 				var side:=1.0 if (p-q).dot(normal)>=0 else -1.0
-				var offset:=_building_size(kind).y*0.5+1.65
-				best=station+normal*side*(float(road.width)*0.5+offset+0.65)
+				var offset:=_building_size(kind).y*0.5+1.1
+				best=station+normal*side*(float(road.width)*0.5+offset)
 				nearest_dist=dist
 			travelled+=length
 	return best
@@ -2224,7 +2315,11 @@ func _ground_footing(p:Vector2,angle:float,size:Vector2,color:Color)->float:
 			var local:Vector2=local_corners[i].lerp(local_corners[(i+1)%4],float(j)/5)
 			var q:=p+local.rotated(-angle)
 			outline.append(q);high=maxf(high,terrain.surface_height_at(q.x,q.y))
-	var deck:=high+0.18
+	for i in range(1,5):
+		for j in range(1,5):
+			var q:=p+Vector2((float(i)/5.0-0.5)*size.x,(float(j)/5.0-0.5)*size.y).rotated(-angle)
+			high=maxf(high,terrain.surface_height_at(q.x,q.y))
+	var deck:=high+0.055
 	# Thin, conforming edge shade improves contact without dynamic shadow maps.
 	var shadow_v:=PackedVector3Array();var shadow_idx:=PackedInt32Array()
 	for i in range(outline.size()):
@@ -2260,8 +2355,12 @@ func _building_draw(d:Dictionary,index:int)->void:
 		_draw_facility(d,index,p,angle,face)
 		return
 	var size:Vector2={"house":Vector2(17,17),"shop":Vector2(25,22),"factory":Vector2(33,30),"pump":Vector2(22,22),"sewage":Vector2(29,29),"power":Vector2(30,29)}.get(kind,Vector2(20,20))
-	var deck:=_ground_footing(p,angle,size,Color("#849b68") if kind=="house" else Color("#aaa9a0"))
+	var forward:=Vector2(sin(angle),cos(angle))
+	var actual:Vector2={"house":Vector2(14.0,12.0),"shop":Vector2(23.0,19.0),"factory":Vector2(30.0,26.0)}.get(kind,size)
+	p+=forward*minf(1.5,maxf(0.0,(size.y-actual.y)*0.5-0.7))
+	var deck:=_ground_footing(p,angle,actual,Color("#92968a"))
 	var site:=Node3D.new();visual.add_child(site)
+	manual_decks[index]=deck
 	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
 	match kind:
 		"house":
@@ -2328,6 +2427,7 @@ func _draw_civic(d:Dictionary,index:int,p:Vector2,angle:float,_face:Dictionary)-
 	var size:Vector2=CIVIC_DATA.TYPES[d.kind].size
 	var deck:=_ground_footing(p,angle,size,Color("#a4aa96"))
 	var site:=Node3D.new();site.name="Civic_"+str(index)+"_"+str(d.kind);visual.add_child(site)
+	manual_decks[index]=deck
 	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
 	var model:=CIVIC_MODELS.instance_for(d.kind)
 	if model!=null:
@@ -2339,6 +2439,7 @@ func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary
 	var size:=FACILITIES.size_for(kind)
 	var deck:=_ground_footing(p,angle,size,Color("#a8ada6"))
 	var site:=Node3D.new();site.name="Facility_"+str(index)+"_"+kind;visual.add_child(site)
+	manual_decks[index]=deck
 	site.position=Vector3(p.x,deck,p.y);site.rotation.y=angle
 	var model:=FACILITIES.instance_for(kind)
 	if model==null:return
@@ -2526,6 +2627,7 @@ func _rebuild()->void:
 	for j in range(pipes.size()):
 		var d:Dictionary=pipes[j]
 		_ribbon(pipe_visual,_vec(d.a),_vec(d.b),4.2,Color("#4adac9") if powered_pipes[j] else Color("#8daab3"),0,1.9,false,true)
+	manual_decks.clear()
 	for j in range(buildings.size()):_building_draw(buildings[j],j)
 	_draw_pollution()
 	pipe_visual.visible=show_water;info_visual.visible=show_water
