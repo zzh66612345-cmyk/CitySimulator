@@ -97,7 +97,7 @@ func _select(camera,city,network)->void:
 			if not old.is_empty():
 				old.person=member;keep[id]=old
 			else:
-				var work:Dictionary=city.workplaces.get(str(member.get("job","")),{})
+				var work:Dictionary=city.workplaces.get(str(member.get("destination",member.get("job",""))),{})
 				var route:=_walk_route(home,work,network)
 				if route.is_empty():continue
 				var points:Array=route.points

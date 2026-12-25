@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.12"
+const VERSION := "0.13"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -76,6 +76,8 @@ func _ready() -> void:
 		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
+	elif "--v13-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v13_test")
 	elif "--v12-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v12_test")
 	elif "--preview" in OS.get_cmdline_user_args():
@@ -210,7 +212,7 @@ func _update_sky(refresh_state:bool=true)->void:
 	sky_material.set_shader_parameter("sun_direction",direction);sky_material.set_shader_parameter("daylight",day_factor)
 	sky_material.set_shader_parameter("cloud_offset",float(construction.demography.day)*0.16+hour*0.021)
 	game_sun.look_at_from_position(Vector3.ZERO,-direction,Vector3.UP)
-	game_sun.light_energy=lerpf(0.12,0.87,day_factor)
+	game_sun.light_energy=lerpf(0.13,0.87,day_factor)
 	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
 	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
 	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
@@ -375,6 +377,7 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	top.add_child(population_button)
 	top.add_child(_button("财政",show_finance))
 	top.add_child(_button("服务",show_civic))
+	top.add_child(_button("社会",show_society))
 	var date_panel:=_panel(Color(0.05,0.13,0.16,0.78))
 	date_status=_label("",17);date_panel.add_child(date_status);top.add_child(date_panel)
 	speed_button=_button("1×",func():construction.cycle_speed();save_game(true))
@@ -448,7 +451,7 @@ func _build_toolbar() -> void:
 		demand_row.add_child(bar);demand_bars.append(bar)
 	hud_col.add_child(demand_row);city_hud.add_child(hud_col);root.add_child(city_hud)
 	var status_row:=HBoxContainer.new();status_row.alignment=BoxContainer.ALIGNMENT_CENTER;status_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	status_pill=_panel(Color(0.04,0.12,0.15,0.85))
+	status_pill=_panel(Color(0.04,0.13,0.15,0.85))
 	var ts:=hs.duplicate() as StyleBoxFlat;status_pill.add_theme_stylebox_override("panel",ts)
 	status_pill.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	tool_status=_label("",16);tool_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -753,6 +756,116 @@ func show_population()->void:
 	col.add_child(_label("住宅需求 %d%% · 商业 %d%% · 工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
 	col.add_child(_label("点击已完工住宅可查看入住人数、户数和缺少的服务。",16))
 	col.add_child(_button("返回",close_dialog))
+
+func _business_kind(kind:String)->String:
+	return {"com_low":"低密商业","com_high":"高密商业","ind_low":"工业区","shop":"商店","factory":"工厂"}.get(kind,CIVIC_DATA.TYPES.get(kind,{}).get("name",kind))
+
+func _social_tabs(col:VBoxContainer,active:String)->void:
+	var row:=HBoxContainer.new();col.add_child(row)
+	for item in [["总览",show_society],["市民档案",show_citizens],["企业经营",show_businesses]]:
+		var b:=_button(item[0],item[1]);b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.disabled=item[0]==active;row.add_child(b)
+
+func show_society()->void:
+	var c=construction;var s=c.society;var d=c.demography
+	var col:=_new_dialog(900,620)
+	col.add_child(_label("城市社会",30));_social_tabs(col,"总览")
+	var active:=0
+	for key in s.live:
+		if s._running(c,key,s._now(c)):active+=1
+	col.add_child(_label("居民 %d 人   家庭 %d 户   实际就业 %d/%d   幸福度 %d%%"%[d.total,d.households.size(),d.employed,d.working,d.satisfaction],21))
+	col.add_child(_label("企业 %d 家   运营 %d 家   在途货运 %d 批"%[s.companies.size(),active,s.shipments.size()],20))
+	col.add_child(_label("最近一小时 · 生产 %d   消费 %d/%d   未满足 %d"%[s.last.get("produced",0),s.last.get("sold",0),s.last.get("demand",0),s.last.get("unmet",0)],20))
+	col.add_child(_label("累计商品流通 · 本地 %d   外部进口 %d   出口 %d"%[s.totals.get("local",0),s.totals.get("import",0),s.totals.get("export",0)],19))
+	col.add_child(_label("在校 · 小学 %d   中学 %d   大学 %d   缺学位 %d"%[s.school_counts.get("primary",0),s.school_counts.get("secondary",0),s.school_counts.get("higher",0),s.school_waiting],19))
+	var waiting:=0;var dispatched:=0
+	for event in s.incidents:
+		if int(event.arrival)>=0:dispatched+=1
+		else:waiting+=1
+	col.add_child(_label("公共服务事件 · 等待 %d   响应中 %d   未及时处置 %d"%[waiting,dispatched,s.event_counts.get("failed",0)],19))
+	col.add_child(_label("累计处理 · 医疗 %d   治安 %d   消防 %d"%[s.event_counts.get("health",0),s.event_counts.get("security",0),s.event_counts.get("fire",0)],19))
+	col.add_child(_label("商品流通每小时结算；入学、家庭变化与服务事件每日更新。",17))
+	col.add_child(_button("返回游戏",close_dialog))
+
+func _social_scroll(col:VBoxContainer)->VBoxContainer:
+	var sc:=ScrollContainer.new();sc.size_flags_vertical=Control.SIZE_EXPAND_FILL;sc.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+	col.add_child(sc)
+	var rows:=VBoxContainer.new();rows.size_flags_horizontal=Control.SIZE_EXPAND_FILL;rows.add_theme_constant_override("separation",6);sc.add_child(rows)
+	return rows
+
+func show_citizens(page:int=0)->void:
+	var d=construction.demography
+	var col:=_new_dialog(900,620)
+	col.add_child(_label("市民档案",30));_social_tabs(col,"市民档案")
+	var entries:Array=[]
+	for id in d.households:
+		for p in d.households[id].members:entries.append({"person":p,"household":id,"home":d.households[id].home})
+	var pages:=maxi(1,ceili(float(entries.size())/12.0));page=clampi(page,0,pages-1)
+	col.add_child(_label("共 %d 人 · 第 %d/%d 页 · 点击查看个人及家庭"%[entries.size(),page+1,pages],18))
+	var rows:=_social_scroll(col)
+	if entries.is_empty():rows.add_child(_label("尚无居民迁入",22))
+	for i in range(page*12,mini(entries.size(),page*12+12)):
+		var entry:Dictionary=entries[i];var p:Dictionary=entry.person
+		var work:Dictionary=d.workplaces.get(str(p.job),{})
+		var title:="%s  ·  %d岁  ·  %s  ·  %s   ·  %s"%[p.name,int(p.age),"男" if int(p.sex)==0 else "女",_business_kind(work.kind) if not work.is_empty() else ("未就业" if p.age>=18 and p.age<65 else "非劳动人口"),p.activity]
+		var b:=_button(title,func():show_citizen_detail(entry,page));b.custom_minimum_size.y=42;rows.add_child(b)
+	var footer:=HBoxContainer.new();col.add_child(footer)
+	var prev:=_button("上一页",func():show_citizens(page-1));prev.disabled=page==0;footer.add_child(prev)
+	var next:=_button("下一页",func():show_citizens(page+1));next.disabled=page+1>=pages;footer.add_child(next)
+	var back:=_button("返回游戏",close_dialog);back.size_flags_horizontal=Control.SIZE_EXPAND_FILL;footer.add_child(back)
+
+func show_citizen_detail(entry:Dictionary,page:int)->void:
+	var p:Dictionary=entry.person;var d=construction.demography
+	var col:=_new_dialog(770,590)
+	col.add_child(_label("%s  ·  市民编号 %d"%[p.name,p.id],30))
+	col.add_child(_label("年龄 %d 岁   性别 %s   学历 %s"%[int(p.age),"男" if int(p.sex)==0 else "女",["未入学","小学","中学","大学"][clampi(int(p.education),0,3)]],21))
+	col.add_child(_label("健康 %d%%   幸福度 %d%%   当前活动 %s"%[p.health,p.happy,p.activity],20))
+	col.add_child(_label("个人余额 %d   小时收入 %d   %s"%[p.wallet,p.income,"等待医疗" if int(p.sick)>0 else "健康状态稳定"],20))
+	var job:Dictionary=d.workplaces.get(str(p.job),{})
+	var school:Dictionary=d.workplaces.get(str(p.school),{})
+	col.add_child(_label("工作单位：%s   学校：%s"%[_business_kind(job.kind) if not job.is_empty() else "无",_business_kind(school.kind) if not school.is_empty() else "无"],19))
+	var home:Dictionary=d.homes.get(entry.home,{})
+	if not home.is_empty():col.add_child(_label("居住位置 %.0f, %.0f · 家庭编号 %s"%[home.x,home.z,entry.household],18))
+	var family:Dictionary=d.households.get(entry.household,{});var members:=PackedStringArray()
+	for person in family.get("members",[]):
+		var relation:="本人" if int(person.id)==int(p.id) else ("伴侣" if int(person.id)==int(p.partner) else ("父母" if person.id in p.parents else ("子女" if p.id in person.parents else "同住")))
+		members.append("%s %s %d岁"%[relation,person.name,int(person.age)])
+	var family_label:=_label("家庭成员："+ "、".join(members),18);family_label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;col.add_child(family_label)
+	col.add_child(_button("返回市民档案",func():show_citizens(page)))
+	col.add_child(_button("定位住所",func():
+		if not home.is_empty():
+			camera.focus=Vector3(float(home.x),0,float(home.z));camera.distance=145;camera.update_pose()
+		close_dialog()))
+
+func show_businesses(page:int=0)->void:
+	var c=construction;var s=c.society
+	var col:=_new_dialog(950,620)
+	col.add_child(_label("企业经营",30));_social_tabs(col,"企业经营")
+	var keys:Array=s.companies.keys()
+	var pages:=maxi(1,ceili(float(keys.size())/10.0));page=clampi(page,0,pages-1)
+	col.add_child(_label("共 %d 家企业 · 第 %d/%d 页 · 点击企业查看地址和经营明细"%[keys.size(),page+1,pages],18))
+	var rows:=_social_scroll(col)
+	if keys.is_empty():rows.add_child(_label("尚无已完工商业或工业建筑",22))
+	for i in range(page*10,mini(keys.size(),page*10+10)):
+		var key:String=keys[i];var firm:Dictionary=s.companies[key];var work:Dictionary=s._work(c,key)
+		var state:="营业" if s._running(c,key,s._now(c)) else ("停业" if int(firm.closed_until)>s._now(c) else "等待工人或水电")
+		var label:="%s · %s · 员工 %d/%d · 商品 %d · 余额 %d"%[_business_kind(firm.kind),state,s.staff.get(s.live.get(key,""),0),work.get("capacity",0),firm.goods,firm.cash]
+		var b:=_button(label,func():show_business_detail(key,page));b.custom_minimum_size.y=46;rows.add_child(b)
+	var footer:=HBoxContainer.new();col.add_child(footer)
+	var prev:=_button("上一页",func():show_businesses(page-1));prev.disabled=page==0;footer.add_child(prev)
+	var next:=_button("下一页",func():show_businesses(page+1));next.disabled=page+1>=pages;footer.add_child(next)
+	var back:=_button("返回游戏",close_dialog);back.size_flags_horizontal=Control.SIZE_EXPAND_FILL;footer.add_child(back)
+
+func show_business_detail(key:String,page:int)->void:
+	var c=construction;var s=c.society;var firm:Dictionary=s.companies[key];var work:Dictionary=s._work(c,key)
+	var col:=_new_dialog(780,570)
+	col.add_child(_label(_business_kind(firm.kind)+" · 企业经营档案",30))
+	col.add_child(_label("企业地址 %.0f, %.0f · 经营等级 %d"%[work.x,work.z,firm.level],20))
+	col.add_child(_label("员工 %d/%d · %s"%[s.staff.get(s.live[key],0),work.capacity,"营业" if s._running(c,key,s._now(c)) else "暂停营业"],20))
+	col.add_child(_label("原料库存 %d · 商品库存 %d · 在途补货 %d"%[firm.raw,firm.goods,s._reserved(key,"goods")+s._reserved(key,"raw")],21))
+	col.add_child(_label("账户余额 %d · 累计经营收支 %+d"%[firm.cash,firm.profit],21))
+	col.add_child(_label("累计生产 %d · 累计零售 %d · 小时营业收入 %d"%[firm.produced,firm.sold,firm.sales],20))
+	col.add_child(_button("返回企业名单",func():show_businesses(page)))
+	col.add_child(_button("定位企业",func():camera.focus=Vector3(float(work.x),0,float(work.z));camera.distance=155;camera.update_pose();close_dialog()))
 
 func show_gestures()->void:
 	var col:=_new_dialog(710,525)
@@ -1173,6 +1286,7 @@ func _self_test() -> void:
 	_test_v10_civic()
 	_test_v11_growth_touch()
 	_test_v12_infrastructure()
+	_test_v13_society()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1550,6 +1664,67 @@ func _test_v12_infrastructure()->void:
 	c.restore(previous);_select_category("browse")
 	print("CITY_V12_INFRASTRUCTURE_OK")
 
+func _focused_v13_test()->void:
+	_test_v08_facilities()
+	_test_v13_society()
+	get_tree().quit()
+
+func _test_v13_society()->void:
+	var c=construction;var old:Dictionary=c.snapshot()
+	assert(c.demography.total>0)
+	# Extend the developed street with real industrial and commercial parcels.
+	assert(c.place_road(Vector2(1220,160),Vector2(1220,-180),"road_small"))
+	for item in [["factory",Vector2(1270,-105)],["shop",Vector2(1170,-20)],["primary",Vector2(1170,-125)],["clinic",Vector2(1270,25)]]:
+		var ok:=false
+		for delta in [0.0,20.0,-20.0,40.0,-40.0]:
+			var position:Vector2=c._snap_build_lot(item[1]+Vector2(0,delta),item[0])
+			if c.place_building(position,item[0]):ok=true;break
+		assert(ok,"V13 fixture "+str(item[0]))
+	var d=c.demography;var s=c.society
+	var homes:Array=d.homes.keys()
+	var h:Dictionary=d.households.values()[0]
+	var members:Array=h.members
+	# Existing adults, plus a school-aged child; no phantom population added by market.
+	while members.size()<5:members.append(d._person(30.0,0))
+	members[0].age=10.0;members[0].education=0
+	d._stats(c.development.plots);c._calculate_water()
+	var keys:Dictionary={}
+	for id in d.workplaces:
+		var j:Dictionary=d.workplaces[id]
+		if j.kind in ["factory","shop","primary","clinic"]:keys[j.kind]=id
+	assert(keys.size()==4)
+	for i in range(1,5):
+		var type:String=["factory","shop","primary","clinic"][i-1]
+		members[i].job=keys[type];members[i].age=30.0
+	d._stats(c.development.plots);s.reconcile(c)
+	var people:int=d.total
+	assert(s.staff[keys.factory]>0 and s.staff[keys.shop]>0)
+	assert(not str(members[0].name).is_empty())
+	# Initial raw/material orders use a legal route; settlement cannot duplicate them.
+	var start:int=s._now(c)
+	s.last_hour=start-1;s.tick(c)
+	assert(not s.shipments.is_empty())
+	var first:Dictionary=s.snapshot();s.tick(c);assert(s.snapshot()==first)
+	for hstep in range(1,12):
+		var slot:int=start+hstep;d.day=int(slot/24);d.hour=float(slot%24)
+		s.tick(c)
+	assert(int(s.totals.get("import",0))>0 and int(s.totals.get("produced",0))>0 and int(s.totals.get("sold",0))>0 and int(s.totals.get("local",0))>0)
+	assert(d.total==people)
+	for firm in s.companies.values():assert(int(firm.goods)>=0 and int(firm.raw)>=0 and int(firm.cash)>=0)
+	s._daily(c,s._now(c));assert(not str(members[0].school).is_empty())
+	members[0].sick=1
+	s.incidents.append({"kind":"health","person":int(members[0].id),"due":s._now(c)+24,"arrival":-1,"facility":""})
+	var handled:int=s.event_counts.health
+	s._incidents(c,s._now(c));s._incidents(c,s._now(c)+5)
+	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0)
+	var saved:Dictionary=c.snapshot()
+	c.restore(saved)
+	assert(c.demography.total==people and c.society.last_hour==int(saved.society.last_hour))
+	assert(c.society.shipments==saved.society.shipments and c.society.totals==saved.society.totals)
+	show_society();show_citizens();show_businesses();close_dialog()
+	c.restore(old);assert(save_game())
+	print("CITY_V13_SOCIAL_OK")
+
 func _test_v092_signal_motion(c,net,node:int,axis:Vector2)->void:
 	# Isolated controlled intersection: stop before stripe, wait for crossing,
 	# then turn with continuous positions. Keep the actual saved city intact.
@@ -1775,4 +1950,11 @@ func _preview() -> void:
 	show_finance()
 	await get_tree().create_timer(1).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v09-finance.png")
+	close_dialog()
+	show_society()
+	await get_tree().create_timer(0.7).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v13-society.png")
+	show_citizens()
+	await get_tree().create_timer(0.7).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v13-citizens.png")
 	get_tree().quit()

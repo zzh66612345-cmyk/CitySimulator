@@ -1,0 +1,314 @@
+extends RefCounted
+## V0.13. All values are simulation units, not real currency, time or medical data.
+## Every resident participates in the economy. Rendered traffic is a bounded sample.
+const CIVIC=preload("res://scripts/civic_catalog.gd")
+const MAX_SHIPMENTS:=160
+const MAX_INCIDENTS:=160
+var companies:Dictionary={}
+var live:Dictionary={}
+var staff:Dictionary={}
+var shipments:Array=[]
+var incidents:Array=[]
+var last_hour:=-1
+var last_day:=-1
+var serial:=0
+var rng:=RandomNumberGenerator.new()
+var last:Dictionary={}
+var totals:Dictionary={}
+var school_counts:Dictionary={}
+var school_waiting:=0
+var event_counts:Dictionary={"health":0,"security":0,"fire":0,"failed":0}
+var route_cache:Dictionary={}
+var delivered_trips:Array=[]
+
+func _init()->void:rng.seed=491425
+func _key(p:Dictionary)->String:return "%s:%.2f:%.2f"%[p.kind,float(p.x),float(p.z)]
+func _industry(kind:String)->bool:return kind in ["factory","ind_low"]
+func _trade(kind:String)->bool:return _industry(kind) or kind in ["shop","com_low","com_high"]
+func _now(city)->int:return city.demography.day*24+int(city.demography.hour)
+func _point(p:Dictionary)->Vector2:return Vector2(float(p.x),float(p.z))
+func _service(city,id:String)->bool:
+	var s:Array=city.utilities.manual_service[int(id.substr(2))] if id.begins_with("m:") else city.utilities.zone_service.get(id,[false,false,false])
+	return s.size()==3 and s[0] and s[1] and s[2]
+func reconcile(city)->void:
+	var d=city.demography
+	d.market_pressure=roundi(30.0*float(last.get("unmet",0))/maxf(1.0,float(last.get("demand",0))))
+	live.clear();staff.clear();route_cache.clear()
+	for id in d.workplaces:
+		var p:Dictionary=d.workplaces[id]
+		staff[id]=0
+		if not _trade(p.kind):continue
+		var key:=_key(p)
+		live[key]=str(id)
+		if not companies.has(key):
+			companies[key]={"kind":p.kind,"cash":500+int(p.capacity)*80,"raw":0,"goods":0,"produced":0,"sold":0,"profit":0,"closed_until":0,"level":1,"sales":0}
+	for key in companies.keys():
+		if not live.has(key):companies.erase(key)
+	var closed:Dictionary={}
+	for key in live:
+		if int(companies[key].closed_until)>_now(city):closed[live[key]]=true
+	if d.closed_jobs!=closed:
+		d.closed_jobs=closed;d._assign_jobs();d._stats(city.development.plots)
+	for h in d.households.values():
+		for p in h.members:
+			d.ensure_person(p)
+			var id:String=str(p.job)
+			if staff.has(id):staff[id]=int(staff[id])+1
+	if last_hour<0:last_hour=_now(city)
+	if last_day<0:last_day=city.demography.day
+
+func _work(city,key:String)->Dictionary:
+	return city.demography.workplaces.get(live.get(key,""),{})
+func _running(city,key:String,slot:int)->bool:
+	return companies.has(key) and live.has(key) and int(companies[key].closed_until)<=slot and int(staff.get(live[key],0))>0 and _service(city,live[key])
+func _route(city,a:Dictionary,b:Dictionary,mode:String)->Dictionary:
+	var cache_key:="%s/%s/%s"%[mode,_key(a) if not a.is_empty() else "",_key(b) if not b.is_empty() else ""]
+	if route_cache.has(cache_key):return route_cache[cache_key]
+	var plan:Dictionary={}
+	if mode=="import" and not b.is_empty():plan=city.network.parking_arrival(int(b.road),_point(b))
+	elif mode=="export" and not a.is_empty():plan=city.network.parking_exit(int(a.road),_point(a))
+	elif not a.is_empty() and not b.is_empty():plan=city.network.parking_commute(int(a.road),_point(a),int(b.road),_point(b))
+	if route_cache.size()<512:route_cache[cache_key]=plan
+	return plan
+func _reserved(target:String,product:String)->int:
+	var n:=0
+	for t in shipments:
+		if t.target==target and t.product==product:n+=int(t.amount)
+	return n
+func _queue(city,source:String,target:String,product:String,amount:int,slot:int)->bool:
+	if amount<=0 or shipments.size()>=MAX_SHIPMENTS:return false
+	var mode:="import" if source.is_empty() else ("export" if target.is_empty() else "local")
+	var a:=_work(city,source);var b:=_work(city,target)
+	var plan:=_route(city,a,b,mode)
+	if plan.is_empty():return false
+	var cost:=amount*(2 if product=="raw" else 4)
+	if not target.is_empty():
+		if int(companies[target].cash)<cost:return false
+		companies[target].cash-=cost;companies[target].profit-=cost
+	if not source.is_empty():companies[source][product]-=amount
+	serial+=1
+	shipments.append({"id":serial,"source":source,"target":target,"product":product,"amount":amount,"cost":cost,"mode":mode,"due":slot+maxi(1,ceili(float(plan.length)/1800.0))})
+	# The route is reconstructed from current roads, not saved edge indices.
+	if delivered_trips.size()<6:delivered_trips.append({"source":source,"target":target,"mode":mode})
+	return true
+func _record(key:String,n:int)->void:
+	last[key]=int(last.get(key,0))+n;totals[key]=int(totals.get(key,0))+n
+func _settle_shipments(city,slot:int)->void:
+	for i in range(shipments.size()-1,-1,-1):
+		var t:Dictionary=shipments[i]
+		if int(t.due)>slot:continue
+		var valid:bool=(str(t.source).is_empty() or live.has(t.source)) and (str(t.target).is_empty() or live.has(t.target))
+		if valid:valid=not _route(city,_work(city,t.source),_work(city,t.target),t.mode).is_empty()
+		if valid:
+			if not str(t.target).is_empty():companies[t.target][t.product]+=int(t.amount)
+			if not str(t.source).is_empty():
+				var seller:Dictionary=companies[t.source]
+				seller.cash+=int(t.cost);seller.sales+=int(t.cost);seller.profit+=int(t.cost)
+				_record("industrial_sales",int(t.cost))
+			_record(t.mode,int(t.amount))
+		else:
+			if companies.has(t.target):companies[t.target].cash+=int(t.cost);companies[t.target].profit+=int(t.cost)
+			if companies.has(t.source):companies[t.source][t.product]+=int(t.amount)
+			_record("cancelled",int(t.amount))
+		shipments.remove_at(i)
+
+func _market(city,slot:int)->void:
+	var d=city.demography
+	var shops:Dictionary={};var factories:Dictionary={}
+	for key in live:
+		var firm:Dictionary=companies[key]
+		var job:=_work(city,key)
+		if int(firm.closed_until)>0 and int(firm.closed_until)<=slot:
+			firm.closed_until=0;firm.cash=maxi(int(firm.cash),100+int(job.capacity)*30)
+		if not _running(city,key,slot):continue
+		var workers:=int(staff[live[key]])
+		var group:=int(job.commute)
+		if _industry(firm.kind):
+			if not factories.has(group):factories[group]=[]
+			factories[group].append(key)
+			var n:=mini(int(firm.raw),mini(workers*2,maxi(0,workers*20-int(firm.goods))))
+			firm.raw-=n;firm.goods+=n;firm.produced+=n
+			_record("produced",n)
+			var need:=maxi(0,workers*8-int(firm.raw)-_reserved(key,"raw"))
+			if need>0:_queue(city,"",key,"raw",mini(need,int(firm.cash)/2),slot)
+		else:
+			if not shops.has(group):shops[group]=[]
+			shops[group].append(key)
+	# Retailers order from connected domestic suppliers first; imports cover shortages.
+	for group in shops:
+		for key in shops[group]:
+			var firm:Dictionary=companies[key]
+			var need:=maxi(0,int(staff[live[key]])*10-int(firm.goods)-_reserved(key,"goods"))
+			for source in factories.get(group,[]):
+				if need<=0:break
+				var n:=mini(need,mini(int(companies[source].goods),int(firm.cash)/4))
+				if _queue(city,source,key,"goods",n,slot):need-=n
+			if need>0:_queue(city,"",key,"goods",mini(need,int(firm.cash)/4),slot)
+	for group in factories:
+		for key in factories[group]:
+			var n:=maxi(0,int(companies[key].goods)-int(staff[live[key]])*10)
+			if n>0:_queue(city,key,"","goods",n,slot)
+	# One household purchase per person per four hours, staggered by household.
+	for h in d.households.values():
+		var home:Dictionary=d.homes.get(h.home,{})
+		if home.is_empty():continue
+		var group:=int(home.commute)
+		var nearby:Array=shops.get(group,[])
+		for p in h.members:
+			p.activity="在家";p.destination=""
+			var age:float=p.age
+			var job_id:String=str(p.job)
+			var hourly_wage:=0
+			if not job_id.is_empty():
+				var job:Dictionary=d.workplaces.get(job_id,{})
+				if not job.is_empty():
+					var key:=_key(job)
+					if companies.has(key):
+						var firm:Dictionary=companies[key]
+						if _running(city,key,slot):
+							hourly_wage=mini(int(firm.cash),2+int(p.education))
+							firm.cash-=hourly_wage;firm.profit-=hourly_wage
+					else:hourly_wage=3
+			p.income=hourly_wage;p.wallet=mini(10000,int(p.wallet)+hourly_wage)
+			if int(p.get("sick",0))>0:p.activity="生病"
+			elif int(slot%24)>=7 and int(slot%24)<17:
+				if not str(p.school).is_empty() and d.workplaces.has(p.school):p.destination=p.school;p.activity="上学"
+				elif not job_id.is_empty():p.destination=job_id;p.activity="工作"
+		if (int(h.members[0].id)+slot)%4!=0:continue
+		var wallet:=0
+		for p in h.members:wallet+=int(p.wallet)
+		var need:int=h.members.size()
+		_record("demand",need)
+		var bought:=0
+		for key in nearby:
+			if bought>=need:break
+			var firm:Dictionary=companies[key]
+			var n:=mini(need-bought,mini(int(firm.goods),wallet/7))
+			if n<=0:continue
+			var cost:=n*7;wallet-=cost;firm.goods-=n;firm.cash+=cost;firm.sales+=cost;firm.sold+=n;firm.profit+=cost
+			var remaining:=cost
+			for p in h.members:
+				var paid:=mini(remaining,int(p.wallet));p.wallet-=paid;remaining-=paid
+				if remaining<=0:break
+			bought+=n;_record("sold",n);_record("commercial_sales",cost)
+			for p in h.members:
+				if float(p.age)>=18 and int(slot%24)>=17 and int(slot%24)<=21:
+					p.activity="购物";p.destination=live[key];break
+		if bought<need:_record("unmet",need-bought)
+		for p in h.members:
+			p.happy=clampi(int(p.happy)+(1 if bought==need else -1),0,100)
+	for key in live:
+		var firm:Dictionary=companies[key]
+		if int(firm.cash)<2 and int(firm.closed_until)==0:firm.closed_until=slot+24
+		firm.level=clampi(1+int(int(firm.sold)+int(firm.produced))/500,1,3)
+
+func _facility(city,home:Dictionary,kind:String,remaining:Dictionary)->String:
+	var chosen:="";var best:=INF
+	for i in city.civic.facilities:
+		var f:Dictionary=city.civic.facilities[i]
+		var id:="m:%d"%int(i)
+		if f.service!=kind or not f.active or int(remaining.get(id,0))<=0 or int(f.component)!=int(home.component):continue
+		var distance:=_point(home).distance_to(f.point)
+		if distance>float(f.reach) or distance>=best:continue
+		var job:Dictionary=city.demography.workplaces.get(id,{})
+		if job.is_empty() or int(job.commute)<0 or int(job.commute)!=int(home.commute):continue
+		chosen=id;best=distance
+	return chosen
+func _capacity(city,schools:bool)->Dictionary:
+	var result:Dictionary={}
+	for i in city.civic.facilities:
+		var f:Dictionary=city.civic.facilities[i];var id:="m:%d"%int(i)
+		var workers:=int(staff.get(id,0))
+		if not f.active or workers==0:continue
+		if schools:result[id]=mini(int(f.capacity),workers*15)
+		else:result[id]=maxi(1,workers/2)
+	return result
+func _daily(city,slot:int)->void:
+	var d=city.demography
+	var seats:=_capacity(city,true)
+	school_counts.clear();school_waiting=0
+	for h in d.households.values():
+		var home:Dictionary=d.homes.get(h.home,{})
+		if home.is_empty():continue
+		for p in h.members:
+			var age:float=p.age
+			var stage:="primary" if age>=6 and age<12 else ("secondary" if age>=12 and age<18 else ("higher" if age>=18 and age<25 and int(p.education)>=2 and int(p.education)<3 else ""))
+			p.school=""
+			if str(p.get("school_track",""))!=stage:p.school_days=0;p.school_track=stage
+			if not stage.is_empty():
+				var id:=_facility(city,home,stage,seats)
+				if id.is_empty():school_waiting+=1
+				else:
+					p.school=id;seats[id]-=1;school_counts[stage]=int(school_counts.get(stage,0))+1
+					p.school_days=int(p.school_days)+1
+					if int(p.school_days)>=30:
+						p.education=maxi(int(p.education),{"primary":1,"secondary":2,"higher":3}[stage]);p.school_days=0
+			if incidents.size()<MAX_INCIDENTS and int(p.sick)==0 and rng.randf()<0.006+maxf(0.0,85.0-float(p.health))*0.0005:
+				p.sick=1;incidents.append({"kind":"health","person":int(p.id),"household":str(h.get("id","")),"point":[home.x,home.z],"due":slot+24,"arrival":-1,"facility":""})
+		if incidents.size()<MAX_INCIDENTS and rng.randf()<0.008:
+			var kind:="fire" if rng.randf()<0.45 else "security"
+			incidents.append({"kind":kind,"home_key":_key(home),"point":[home.x,home.z],"due":slot+12,"arrival":-1,"facility":""})
+func _incidents(city,slot:int)->void:
+	var d=city.demography
+	var homes:Dictionary={};var persons:Dictionary={}
+	for id in d.homes:homes[_key(d.homes[id])]=id
+	for h in d.households.values():
+		for p in h.members:persons[int(p.id)]={"p":p,"home":str(h.home)}
+	var capacity:=_capacity(city,false)
+	for t in incidents:
+		if int(t.arrival)>slot and not str(t.facility).is_empty():
+			capacity[t.facility]=maxi(0,int(capacity.get(t.facility,0))-1)
+	for i in range(incidents.size()-1,-1,-1):
+		var t:Dictionary=incidents[i]
+		var member:Dictionary=persons.get(int(t.get("person",-1)),{})
+		var id:String=str(member.get("home",homes.get(t.get("home_key",""),"")))
+		if not d.homes.has(id):incidents.remove_at(i);continue
+		var home:Dictionary=d.homes[id]
+		if int(t.arrival)>=0 and int(t.arrival)<=slot:
+			var f:Dictionary=city.civic.facilities.get(int(str(t.facility).substr(2)),{})
+			if not f.is_empty() and f.active and f.service==t.kind and str(t.get("facility_key",""))==str(f.key) and int(f.component)==int(home.component):
+				if not member.is_empty():member.p.sick=0;member.p.health=mini(100,int(member.p.health)+12)
+				event_counts[t.kind]=int(event_counts.get(t.kind,0))+1;incidents.remove_at(i);continue
+			t.arrival=-1;t.facility=""
+		if int(t.due)<=slot:
+			if not member.is_empty():member.p.sick=0;member.p.health=maxi(15,int(member.p.health)-12);member.p.happy=maxi(0,int(member.p.happy)-10)
+			else:
+				for h in d.households.values():
+					if h.home==id:
+						for p in h.members:p.happy=maxi(0,int(p.happy)-10)
+			event_counts.failed+=1;incidents.remove_at(i);continue
+		if int(t.arrival)>=0:continue
+		var facility:=_facility(city,home,t.kind,capacity)
+		if facility.is_empty():continue
+		var work:Dictionary=d.workplaces[facility]
+		var plan:Dictionary=city.network.commute_route(int(work.road),_point(work),int(home.road),_point(home))
+		if plan.is_empty():continue
+		t.facility=facility;t.facility_key=city.civic.facilities[int(facility.substr(2))].key;t.arrival=slot+maxi(1,ceili(float(plan.length)/700.0));capacity[facility]-=1
+		if not member.is_empty():member.p.activity="就医";member.p.destination=facility
+		if delivered_trips.size()<6:delivered_trips.append({"mode":"service","source_id":facility,"target_id":id,"service":t.kind})
+func tick(city)->void:
+	var now:=_now(city)
+	if last_hour<0:reconcile(city)
+	if now<=last_hour:return
+	reconcile(city)
+	delivered_trips.clear()
+	for slot in range(maxi(last_hour+1,now-23),now+1):
+		for firm in companies.values():firm.sales=0
+		last={"demand":0,"sold":0,"unmet":0,"produced":0,"import":0,"export":0,"local":0,"commercial_sales":0,"industrial_sales":0,"cancelled":0}
+		_settle_shipments(city,slot)
+		_market(city,slot)
+		if int(slot/24)>last_day:
+			last_day=int(slot/24);_daily(city,slot)
+		_incidents(city,slot)
+	last_hour=now
+	reconcile(city)
+
+func snapshot()->Dictionary:
+	return {"companies":companies.duplicate(true),"shipments":shipments.duplicate(true),"incidents":incidents.duplicate(true),"last_hour":last_hour,"last_day":last_day,"last":last.duplicate(),"totals":totals.duplicate(),"school_counts":school_counts.duplicate(),"school_waiting":school_waiting,"event_counts":event_counts.duplicate(),"serial":serial,"rng":str(rng.state)}
+func restore(data:Dictionary)->void:
+	companies=data.get("companies",{}).duplicate(true);shipments=data.get("shipments",[]).duplicate(true);incidents=data.get("incidents",[]).duplicate(true)
+	last_hour=int(data.get("last_hour",-1));last_day=int(data.get("last_day",-1));last=data.get("last",{}).duplicate();totals=data.get("totals",{}).duplicate()
+	school_counts=data.get("school_counts",{}).duplicate();school_waiting=int(data.get("school_waiting",0));event_counts=data.get("event_counts",{"health":0,"security":0,"fire":0,"failed":0}).duplicate();serial=int(data.get("serial",0))
+	rng.seed=491425
+	if data.has("rng"):rng.state=int(str(data.rng))
+	delivered_trips.clear()

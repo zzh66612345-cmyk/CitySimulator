@@ -39,6 +39,9 @@ func budget(city)->Dictionary:
 		if CIVIC_DATA.has(kind):service+=int(CIVIC_DATA.TYPES[kind].maintenance)
 		if kind=="diesel" and int(city.utilities.facility_state.get(i,{}).get("road",-1))>=0:fuel+=35
 	var b:Dictionary={"res":roundi(float(d.total)*0.9*float(rates.res)/10.0),"com":roundi(float(commercial)*3.5*float(rates.com)/10.0),"ind":roundi(float(industrial)*4.0*float(rates.ind)/10.0),"roads":ceili(road_cost),"services":service,"fuel":fuel}
+	if not city.society.last.is_empty():
+		b.com=roundi(float(city.society.last.get("commercial_sales",0))*float(rates.com)/100.0)
+		b.ind=roundi(float(city.society.last.get("industrial_sales",0))*float(rates.ind)/100.0)
 	b.income=int(b.res)+int(b.com)+int(b.ind)
 	b.expenses=int(b.roads)+int(b.services)+fuel
 	b.net=int(b.income)-int(b.expenses)

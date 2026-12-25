@@ -122,6 +122,7 @@ var simulation_paused:=false
 var time_speed:=1
 var economy:=ECONOMY.new()
 var civic:=CIVIC.new()
+var society:=preload("res://scripts/society.gd").new()
 var commute_shift:=-1
 var commute_seen:Dictionary={}
 var commute_samples:Array=[]
@@ -310,6 +311,9 @@ func tap(p:Vector2)->void:
 				elif b.kind=="house":
 					var id:="m:%d"%idx
 					status+=" · 入住 %d/12 人 · %d 户 · %s"%[int(demography.resident_count.get(id,0)),int(demography.family_count.get(id,0)),demography.home_status(id)]
+				elif b.kind in ["shop","factory"]:
+					var firm:Dictionary=society.companies.get(society._key(b),{})
+					if not firm.is_empty():status+=" · 员工 %d · 商品 %d · 余额 %d"%[society.staff.get("m:%d"%idx,0),firm.goods,firm.cash]
 				elif utilities.polluted_manual(idx):status+=" · 水质污染"
 				if not FACILITIES.has(b.kind) and utilities.air_pollution_at(_point(b))>0.35:status+=" · 空气污染"
 				changed.emit()
@@ -355,7 +359,11 @@ func _inspect_plot()->void:
 		if demography.homes.has(inspected_plot):
 			var h:Dictionary=demography.homes[inspected_plot]
 			extra=" · 入住 %d/%d 人 · %d/%d 户 · %s"%[int(demography.resident_count.get(inspected_plot,0)),int(h.capacity),int(demography.family_count.get(inspected_plot,0)),int(h.units),demography.home_status(inspected_plot)]
-		elif demography.workplaces.has(inspected_plot):extra=" · 岗位 %d"%int(demography.workplaces[inspected_plot].capacity)
+		elif demography.workplaces.has(inspected_plot):
+			var work:Dictionary=demography.workplaces[inspected_plot]
+			extra=" · 员工 %d/%d"%[society.staff.get(inspected_plot,0),work.capacity]
+			var firm:Dictionary=society.companies.get(society._key(work),{})
+			if not firm.is_empty():extra+=" · 商品 %d · 余额 %d"%[firm.goods,firm.cash]
 		_set_status("%s · 已完工 · 水%s 污水%s 电%s%s"%[label,"通" if service[0] else "缺","通" if service[1] else "缺","通" if service[2] else "缺",extra])
 
 func _set_status(s:String)->void:
@@ -848,6 +856,9 @@ func _remap_manual_ids(mapping:Dictionary)->void:
 		for person in family.members:
 			var job:=str(person.get("job",""))
 			if job.begins_with("m:"):person.job=mapping.get(job,"")
+			for key in ["school","destination"]:
+				var value:=str(person.get(key,""))
+				if value.begins_with("m:"):person[key]=mapping.get(value,"")
 	for i in range(demography.pending.size()-1,-1,-1):
 		var trip:Dictionary=demography.pending[i];var home:=str(trip.home)
 		if home.begins_with("m:"):
@@ -1145,7 +1156,7 @@ func undo()->void:
 	_set_status("已撤销上一步建设")
 
 func snapshot()->Dictionary:
-	return {"funds":funds,"tolls":tolls.duplicate(true),"toll_revenue":toll_revenue,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"civic":civic.snapshot(),"time_speed":time_speed}
+	return {"funds":funds,"tolls":tolls.duplicate(true),"toll_revenue":toll_revenue,"roads":roads.duplicate(true),"pipes":pipes.duplicate(true),"buildings":buildings.duplicate(true),"history":history.duplicate(true),"zones":zones.duplicate(true),"development":development.snapshot(),"demography":demography.snapshot(),"fuel_billed_hour":fuel_billed_hour,"fuel_enabled":fuel_enabled,"economy":economy.snapshot(),"civic":civic.snapshot(),"society":society.snapshot(),"time_speed":time_speed}
 
 func restore(data:Dictionary)->void:
 	road_signature=-1
@@ -1162,6 +1173,7 @@ func restore(data:Dictionary)->void:
 	demography.restore(data.get("demography",{}))
 	economy.restore(data.get("economy",{}),demography)
 	civic.restore(data.get("civic",{}),demography.day)
+	society.restore(data.get("society",{}))
 	time_speed=clampi(int(data.get("time_speed",1)),0,3)
 	fuel_billed_hour=int(data.get("fuel_billed_hour",-1));fuel_enabled=bool(data.get("fuel_enabled",true))
 	_rebuild()
@@ -1207,6 +1219,7 @@ func _calculate_water()->void:
 		elif z.kind=="res_high":population+=roundi(float(z.cells.size())*16.0)
 	demography.reconcile(completed,buildings,network,utilities,development.plots)
 	civic.rebuild(self)
+	society.reconcile(self)
 
 func _mat(color:Color,unshaded:bool=false)->StandardMaterial3D:
 	var m:=StandardMaterial3D.new()
@@ -1950,7 +1963,43 @@ func _sync_commuters()->void:
 		if _begin_departure(car,plan,target):
 			car.commute=id;commute_seen[id]=true;commuters_started+=1
 
+func _sync_trade_traffic()->void:
+	# Dispatch a bounded visual sample of real orders using legal parking routes.
+	# Accounting runs in simulated hours even for orders not represented by a car.
+	var budget:=2
+	for trip in society.delivered_trips:
+		if budget<=0 or cars.size()>=54:break
+		var source:String=str(trip.get("source_id",society.live.get(trip.get("source",""),"")))
+		var target:String=str(trip.get("target_id",society.live.get(trip.get("target",""),"")))
+		var destination:=_find_slot(target,false)
+		if destination.is_empty():destination=_find_slot(target,true,false)
+		if trip.mode=="import":
+			if destination.is_empty():continue
+			var bay:Dictionary=parking_slots[destination]
+			var plan:Dictionary=network.parking_arrival(int(bay.road),bay.point)
+			if plan.is_empty() or not _lane_clear(int(plan.route[0]),0.0):continue
+			_new_car(int(plan.route[0]),0.0,plan.route,0,true)
+			var car:Dictionary=cars[-1]
+			car.target_slot=destination;car.destination=plan.end;car.shuttle=true;car.color=Color("#dcad69");car.scale=1.16
+			_claim_slot(destination,car);budget-=1
+		else:
+			var origin:=_find_slot(source,false)
+			if origin.is_empty():origin=_find_slot(source,true,false)
+			if origin.is_empty() or (trip.mode!="export" and destination.is_empty()):continue
+			var bay:Dictionary=parking_slots[origin]
+			var plan:Dictionary=network.parking_exit(int(bay.road),bay.point) if trip.mode=="export" else network.parking_commute(int(bay.road),bay.point,int(parking_slots[destination].road),parking_slots[destination].point)
+			if plan.is_empty():continue
+			_new_car(int(plan.route[0]),float(plan.start),plan.route,0,true)
+			var car:Dictionary=cars[-1]
+			_park_at_slot(car,origin)
+			if _begin_departure(car,plan,destination):
+				car.shuttle=true;car.color=Color("#dcad69") if trip.mode!="service" else Color("#e26253") if trip.service=="fire" else Color("#dce7f1");car.scale=1.16;budget-=1
+			else:_retire_car(cars.size()-1)
+
 func _tick_utilities()->void:
+	var before_social:int=society.last_hour
+	society.tick(self)
+	if society.last_hour>before_social:_sync_trade_traffic()
 	economy.settle(self)
 	var before:Array=utilities.road_service.duplicate(true);var old_pollution:Array=utilities.pollution_sites.duplicate(true)
 	var old_pipes:Array=utilities.pipe_power.duplicate()
