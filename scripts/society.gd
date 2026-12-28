@@ -4,6 +4,8 @@ extends RefCounted
 const CIVIC=preload("res://scripts/civic_catalog.gd")
 const MAX_SHIPMENTS:=160
 const MAX_INCIDENTS:=160
+const INDUSTRY_SECTORS:={"auto":"综合工业","farming":"农业原料","forestry":"林业原料","mining":"矿产开采","manufacturing":"加工制造","warehouse":"仓储物流"}
+const EXTRACTORS:=["farming","forestry","mining"]
 var companies:Dictionary={}
 var live:Dictionary={}
 var staff:Dictionary={}
@@ -45,6 +47,12 @@ func reconcile(city)->void:
 			companies[key]={"kind":p.kind,"cash":500+int(p.capacity)*80,"raw":0,"goods":0,"produced":0,"sold":0,"profit":0,"closed_until":0,"level":1,"sales":0}
 	for key in companies.keys():
 		if not live.has(key):companies.erase(key)
+		elif _industry(str(companies[key].kind)):
+			var firm:Dictionary=companies[key]
+			if not INDUSTRY_SECTORS.has(str(firm.get("sector",""))):firm.sector="auto"
+			if not firm.has("extracted"):firm.extracted=0
+			if not firm.has("last_output"):firm.last_output=0
+			if not firm.has("dispatched"):firm.dispatched=0
 	var closed:Dictionary={}
 	for key in live:
 		if int(companies[key].closed_until)>_now(city):closed[live[key]]=true
@@ -90,7 +98,8 @@ func _queue(city,source:String,target:String,product:String,amount:int,slot:int)
 	serial+=1
 	shipments.append({"id":serial,"source":source,"target":target,"product":product,"amount":amount,"cost":cost,"mode":mode,"due":slot+maxi(1,ceili(float(plan.length)/1800.0))})
 	# The route is reconstructed from current roads, not saved edge indices.
-	if delivered_trips.size()<6:delivered_trips.append({"source":source,"target":target,"mode":mode})
+	if not source.is_empty() and _industry(str(companies[source].kind)):companies[source].dispatched=int(companies[source].get("dispatched",0))+amount
+	if delivered_trips.size()<6:delivered_trips.append({"source":source,"target":target,"mode":mode,"product":product,"amount":amount})
 	return true
 func _record(key:String,n:int)->void:
 	last[key]=int(last.get(key,0))+n;totals[key]=int(totals.get(key,0))+n
@@ -113,9 +122,31 @@ func _settle_shipments(city,slot:int)->void:
 			_record("cancelled",int(t.amount))
 		shipments.remove_at(i)
 
+func set_industry_sector(key:String,sector:String)->bool:
+	if not companies.has(key) or not _industry(str(companies[key].kind)) or not INDUSTRY_SECTORS.has(sector):return false
+	companies[key].sector=sector
+	return true
+
+func industry_info(city,key:String)->Dictionary:
+	if not companies.has(key) or not live.has(key):return {}
+	var f:Dictionary=companies[key];var job:=_work(city,key)
+	var sector:=str(f.get("sector","auto"));var workers:=int(staff.get(live[key],0))
+	var condition:="运行中"
+	if not _service(city,live[key]):condition="缺少水电或排污"
+	elif workers<=0:condition="缺少工人"
+	elif int(f.closed_until)>_now(city):condition="停产"
+	elif sector in EXTRACTORS:
+		if city.urban.industry_resource(_point(job),sector)<35:condition="资源不足"
+		elif city.urban.industry_remaining(_point(job),sector)<=0:condition="资源耗尽"
+		elif int(f.raw)>=workers*24:condition="原料库存已满"
+	elif sector!="warehouse":
+		if int(f.raw)<=0:condition="等待原料"
+		elif int(f.goods)>=workers*20:condition="商品库存已满"
+	return {"sector":sector,"name":INDUSTRY_SECTORS.get(sector,"综合工业"),"condition":condition,"raw":int(f.raw),"goods":int(f.goods),"workers":workers,"capacity":int(job.get("capacity",0)),"inbound":_reserved(key,"raw")+_reserved(key,"goods"),"outbound":int(f.get("dispatched",0)),"extracted":int(f.get("extracted",0)),"produced":int(f.produced),"output":int(f.get("last_output",0)),"stock":city.urban.industry_remaining(_point(job),sector) if sector in EXTRACTORS else -1}
+
 func _market(city,slot:int)->void:
 	var d=city.demography
-	var shops:Dictionary={};var factories:Dictionary={}
+	var shops:Dictionary={};var factories:Dictionary={};var suppliers:Dictionary={};var processors:Array=[];var warehouses:Array=[]
 	for key in live:
 		var firm:Dictionary=companies[key]
 		var job:=_work(city,key)
@@ -131,23 +162,55 @@ func _market(city,slot:int)->void:
 				_record("office_sales",revenue);_record("industrial_sales",revenue)
 			continue
 		if _industry(firm.kind):
+			var sector:=str(firm.get("sector","auto"));firm.last_output=0
+			if sector in EXTRACTORS:
+				if not suppliers.has(group):suppliers[group]=[]
+				suppliers[group].append(key)
+				var output:int=city.urban.extract_industry(_point(job),sector,mini(workers*3,maxi(0,workers*24-int(firm.raw))))
+				firm.raw+=output;firm.extracted=int(firm.get("extracted",0))+output;firm.last_output=output
+				if output>0:_record("extracted",output)
+				continue
 			if not factories.has(group):factories[group]=[]
 			factories[group].append(key)
+			if sector=="warehouse":warehouses.append(key);continue
+			processors.append(key)
 			var n:=mini(int(firm.raw),mini(workers*2,maxi(0,workers*20-int(firm.goods))))
-			firm.raw-=n;firm.goods+=n;firm.produced+=n
+			firm.raw-=n;firm.goods+=n;firm.produced+=n;firm.last_output=n
 			_record("produced",n)
-			var need:=maxi(0,workers*8-int(firm.raw)-_reserved(key,"raw"))
-			if need>0:
-				var position:=_point(job)
-				var local_raw:=0
-				if city.urban.resource_at(position).y>=48:
-					local_raw=city.urban.extract(position,mini(need,workers*2))
-				firm.raw+=local_raw;need-=local_raw
-				if local_raw>0:_record("extracted",local_raw)
-				if need>0:_queue(city,"",key,"raw",mini(need,int(firm.cash)/2),slot)
 		else:
 			if not shops.has(group):shops[group]=[]
 			shops[group].append(key)
+	# Processors obtain domestic materials before importing. Automatic industrial
+	# lots preserve the original mixed production mode for existing saves.
+	for key in processors:
+		var firm:Dictionary=companies[key];var job:=_work(city,key)
+		var workers:=int(staff[live[key]])
+		var need:=maxi(0,workers*8-int(firm.raw)-_reserved(key,"raw"))
+		for source in suppliers.get(int(job.commute),[]):
+			if need<=0:break
+			var n:=mini(need,mini(int(companies[source].raw),int(firm.cash)/2))
+			if _queue(city,source,key,"raw",n,slot):need-=n
+		if need>0 and str(firm.get("sector","auto"))=="auto":
+			var position:=_point(job)
+			if city.urban.resource_at(position).y>=48:
+				var raw:int=city.urban.extract(position,mini(need,workers*2))
+				firm.raw+=raw;need-=raw;firm.extracted=int(firm.get("extracted",0))+raw
+				if raw>0:_record("extracted",raw)
+		if need>0:_queue(city,"",key,"raw",mini(need,int(firm.cash)/2),slot)
+	# Distribution depots buffer goods from local factories, then supply shops.
+	for key in warehouses:
+		var firm:Dictionary=companies[key];var job:=_work(city,key)
+		var need:=maxi(0,int(staff[live[key]])*30-int(firm.goods)-_reserved(key,"goods"))
+		for source in factories.get(int(job.commute),[]):
+			if need<=0:break
+			if source==key or str(companies[source].get("sector","auto"))=="warehouse":continue
+			var n:=mini(need,mini(maxi(0,int(companies[source].goods)-int(staff[live[source]])*4),int(firm.cash)/4))
+			if _queue(city,source,key,"goods",n,slot):need-=n
+		if need>0:_queue(city,"",key,"goods",mini(need,int(firm.cash)/4),slot)
+	for group in suppliers:
+		for key in suppliers[group]:
+			var n:=maxi(0,int(companies[key].raw)-int(staff[live[key]])*10)
+			if n>0:_queue(city,key,"","raw",n,slot)
 	# Retailers order from connected domestic suppliers first; imports cover shortages.
 	for group in shops:
 		for key in shops[group]:
@@ -160,7 +223,8 @@ func _market(city,slot:int)->void:
 			if need>0:_queue(city,"",key,"goods",mini(need,int(firm.cash)/4),slot)
 	for group in factories:
 		for key in factories[group]:
-			var n:=maxi(0,int(companies[key].goods)-int(staff[live[key]])*10)
+			var reserve:=int(staff[live[key]])*(32 if str(companies[key].get("sector","auto"))=="warehouse" else 10)
+			var n:=maxi(0,int(companies[key].goods)-reserve)
 			if n>0:_queue(city,key,"","goods",n,slot)
 	# One household purchase per person per four hours, staggered by household.
 	for h in d.households.values():
@@ -268,11 +332,26 @@ func _daily(city,slot:int)->void:
 				p.sick=1;incidents.append({"kind":"health","person":int(p.id),"household":str(h.get("id","")),"point":[home.x,home.z],"due":slot+24,"arrival":-1,"facility":""})
 		if incidents.size()<MAX_INCIDENTS and rng.randf()<0.008:
 			var kind:="fire" if rng.randf()<0.45 else "security"
-			incidents.append({"kind":kind,"home_key":_key(home),"point":[home.x,home.z],"due":slot+12,"arrival":-1,"facility":""})
+			var duplicate:=false
+			for event in incidents:
+				if event.kind==kind and str(event.get("home_key",""))==_key(home):duplicate=true;break
+			if not duplicate:incidents.append({"kind":kind,"home_key":_key(home),"point":[home.x,home.z],"due":slot+12,"arrival":-1,"facility":""})
+	# Workplace fires are independent of residential events.
+	for key in live:
+		if incidents.size()>=MAX_INCIDENTS:break
+		if not _industry(str(companies[key].kind)) or int(staff.get(live[key],0))<=0:continue
+		var job:=_work(city,key)
+		if job.is_empty() or rng.randf()>0.012:continue
+		var exists:=false
+		for incident in incidents:
+			if incident.kind=="fire" and incident.get("home_key","")==key:exists=true;break
+		if not exists:incidents.append({"kind":"fire","home_key":key,"point":[job.x,job.z],"due":slot+12,"arrival":-1,"facility":""})
+
 func _incidents(city,slot:int)->void:
 	var d=city.demography
 	var homes:Dictionary={};var persons:Dictionary={}
 	for id in d.homes:homes[_key(d.homes[id])]=id
+	for id in d.workplaces:homes[_key(d.workplaces[id])]=id
 	for h in d.households.values():
 		for p in h.members:persons[int(p.id)]={"p":p,"home":str(h.home)}
 	var capacity:=_capacity(city,false)
@@ -286,17 +365,17 @@ func _incidents(city,slot:int)->void:
 		var t:Dictionary=incidents[i]
 		var member:Dictionary=persons.get(int(t.get("person",-1)),{})
 		var id:String=str(member.get("home",homes.get(t.get("home_key",""),"")))
-		if not d.homes.has(id):incidents.remove_at(i);continue
-		var home:Dictionary=d.homes[id]
+		if not d.homes.has(id) and not d.workplaces.has(id):incidents.remove_at(i);continue
+		var home:Dictionary=d.homes.get(id,d.workplaces.get(id,{}))
 		if not t.has("id"):incident_serial+=1;t.id=incident_serial;t.dispatched=false
 		t.home=id
-		if int(t.due)<=slot:
+		if int(t.due)<=slot and not bool(t.get("overdue",false)):
 			if not member.is_empty():member.p.sick=0;member.p.health=maxi(15,int(member.p.health)-12);member.p.happy=maxi(0,int(member.p.happy)-10)
 			else:
 				for h in d.households.values():
 					if h.home==id:
 						for p in h.members:p.happy=maxi(0,int(p.happy)-10)
-			event_counts.failed+=1;incidents.remove_at(i);continue
+			event_counts.failed+=1;t.overdue=true
 		if bool(t.get("dispatched",false)):continue
 		var facility:=_facility(city,home,t.kind,capacity)
 		if facility.is_empty():continue

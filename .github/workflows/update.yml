@@ -14,11 +14,11 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.19.1'
-      GAME_VERSION_CODE: '24'
+      GAME_VERSION: '0.20'
+      GAME_VERSION_CODE: '25'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -46,6 +46,8 @@ jobs:
           grep -q CITY_V18_LOGISTICS_OK build/test.log
           grep -q CITY_V18_JUNCTION_OK build/test.log
           grep -q CITY_V19_SERVICE_TRAFFIC_OK build/test.log
+          grep -q CITY_V20_SYSTEMS_OK build/test.log
+          grep -q CITY_V20_WASTE_OK build/test.log
           grep -q CITY_THROUGH_TRAFFIC_OK build/test.log
           grep -q CITY_V08_FACILITIES_OK build/test.log
           grep -q CITY_V09_ECONOMY_COMMUTE_OK build/test.log
@@ -100,6 +102,17 @@ jobs:
           XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v24.json" "$PWD/build/city-update-v24.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
+      - name: Verify bridge to current version and old save
+        if: env.GAME_VERSION_CODE != '24'
+        run: |
+          set -euo pipefail
+          data="$(mktemp -d)"
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$PWD/build/city-update-v24.json" "$PWD/build/city-update-v24.pck" 2>&1 | tee build/bridge-save.log
+          grep -q CITY_SELF_TEST_OK build/bridge-save.log
+          cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v${GAME_VERSION_CODE}.json" "$PWD/build/city-update-v${GAME_VERSION_CODE}.pck" 24 2>&1 | tee build/chain.log
+          grep -q CITY_CHAIN_TEST_OK build/chain.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/bridge-save.log build/chain.log
       - name: Verify actual package above 64 MiB, restart and rollback
         run: |
           set -euo pipefail
@@ -138,6 +151,10 @@ jobs:
           set -euo pipefail
           XDG_DATA_HOME="$(mktemp -d)" timeout 420 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --audio-driver Dummy -- --preview 2>&1 | tee build/render-preview.log
           grep -q 'CITY_TOOL_MODELS_RENDERED' build/render-preview.log
+          XDG_DATA_HOME="$(mktemp -d)" timeout 120 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 godot --path . --resolution 1024x600 --audio-driver Dummy -- --v20-preview 2>&1 | tee build/v20-preview.log
+          grep -q CITY_V20_PREVIEW_OK build/v20-preview.log
+          ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/v20-preview.log
+          cp /tmp/city-v20-roads.png /tmp/city-v20-menu.png /tmp/city-v20-tools.png build/
           ! grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' build/render-preview.log
           cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png /tmp/city-v10-civic.png /tmp/city-v10-education.png /tmp/city-v10-sanitation.png /tmp/city-v10-services.png /tmp/city-v13-society.png /tmp/city-v13-citizens.png /tmp/city-v14-alert-close.png /tmp/city-v14-alert-district.png /tmp/city-v14-grid.png /tmp/city-v15-transit.png /tmp/city-v15-lines.png /tmp/city-v15-management.png /tmp/city-v15-stats.png /tmp/city-v17-curved-neighbourhood.png /tmp/city-v17-residential-close.png build/
       - uses: actions/upload-artifact@v4
@@ -184,4 +201,4 @@ jobs:
               exit 0
             fi
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V${version})" --notes "取消游戏内更新包固定大小限制。旧 APK 先安装兼容过渡包，后续更新仅受存储及发布渠道实际限制；保留校验、重试和回退。兼容旧存档。仍需手机实测。" release/*
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V${version})" --notes "道路路缘、路口及植被优化；事件图标及现场处理；车辆来源、目的地与载量；分批多站垃圾清运；工业开采、加工、仓储与贸易；触屏菜单适配。兼容旧存档，保留 V0.19.1 过渡更新及不限固定包大小机制。仍需手机实测。" release/*

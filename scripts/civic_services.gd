@@ -87,6 +87,7 @@ func restore(data:Dictionary,day:int)->void:
 	order_serial=int(data.get("order_serial",0))
 	for order in orders:
 		if not order.has("id"):order_serial+=1;order.id=order_serial
+		order_serial=maxi(order_serial,int(order.id))
 		order.phase="queued";order.erase("fleet_id")
 	generation_slot=int(data.get("generation_slot",-1));waste_treated=int(data.get("waste_treated",0));waste_fraction=data.get("waste_fraction",{}).duplicate();waste_since=data.get("waste_since",{}).duplicate();emptying=data.get("emptying",{}).duplicate()
 	processing_fraction=data.get("processing_fraction",{}).duplicate();priority_targets=data.get("priority_targets",{}).duplicate();last_completed=data.get("last_completed",[]).duplicate(true);failed_dispatch.clear();dispatch_cursor=0
@@ -347,6 +348,7 @@ func arrived(city,id:int)->void:
 			if int(o.amount)>0 and not o.get("transfer",false):_return_waiting(o)
 			orders.remove_at(i)
 		rebuild(city,false)
+		city._refresh_city_alerts()
 		return
 
 func lost_vehicle(id:int)->void:
@@ -359,38 +361,58 @@ func reset_fleet()->void:
 func waiting_at(id:String,kind:String)->int:
 	return int(waiting_totals.get(kind+":"+id,0))
 
-func next_pickup(city,car:Dictionary)->Dictionary:
-	var loaded:=0;var depot:="";var limit:=PICKUP_LIMIT
+# A run owns multiple pickup orders but carries at most the actual depot truck capacity.
+func truck_load(car:Dictionary)->Dictionary:
+	var loaded:=0;var requested:=0;var depot:="";var limit:=PICKUP_LIMIT
+	var stops:=0;var transfer:=false
 	for order in orders:
-		if int(order.id) in car.get("service_orders",[]):
-			loaded+=int(order.amount);depot=str(order.facility)
-			if order.get("transfer",false):return {}
+		if int(order.id) not in car.get("service_orders",[]):continue
+		requested+=int(order.amount);depot=str(order.facility)
+		transfer=transfer or bool(order.get("transfer",false))
+		if order.phase=="returning":loaded+=int(order.amount);stops+=1
 	for f in facilities.values():
 		if f.key==depot:limit=int(f.truck_capacity);break
-	if loaded>=limit:return {}
+	return {"loaded":loaded,"requested":requested,"capacity":limit,"depot":depot,"stops":stops,"transfer":transfer}
+
+func next_pickup(city,car:Dictionary)->Dictionary:
+	var load:=truck_load(car)
+	var space:=int(load.capacity)-int(load.loaded)
+	if space<=0 or load.depot=="" or load.transfer:return {}
 	var source:Dictionary=city.parking_slots.get(str(car.current_slot),{})
 	if source.is_empty():return {}
 	var best:Dictionary={};var nearby:Array=[]
 	for o in orders:
-		if o.phase!="queued" or o.kind!="garbage" or o.facility!=depot or o.get("transfer",false) or int(o.amount)>limit-loaded:continue
+		if o.phase!="queued" or o.kind!="garbage" or o.facility!=load.depot or o.get("transfer",false) or int(o.amount)<=0:continue
 		var point:Dictionary=targets.get(str(o.home),{})
 		if not point.is_empty():nearby.append({"order":o,"distance":Vector2(source.point).distance_squared_to(Vector2(point.x,point.z))})
 	nearby.sort_custom(func(a,b):return float(a.distance)<float(b.distance))
-	for candidate in nearby.slice(0,12):
+	for candidate in nearby.slice(0,24):
 		var o:Dictionary=candidate.order
-		for bay in city.service_slots_by_lot.get(str(o.home),[]):
-			if not city._slot_available(bay):continue
+		if str(o.home)==str(source.lot):
+			return {"id":o.id,"amount":mini(space,int(o.amount)),"same_lot":true}
+		var bays:Array=city.service_slots_by_lot.get(str(o.home),[])
+		if bays.is_empty():bays=city.slots_by_lot.get(str(o.home),[])
+		for bay in bays:
+			if not city._slot_available(bay) or not bool(city.parking_slots[bay].legal):continue
 			var dest:Dictionary=city.parking_slots[bay]
 			var plan:Dictionary=city.network.parking_commute(int(source.road),source.point,int(dest.road),dest.point)
 			if plan.is_empty():continue
 			var back:Dictionary=city.service_plan(str(o.home),str(car.return_lot),false)
 			if back.is_empty():continue
-			if best.is_empty() or float(plan.length)<float(best.plan.length):best={"id":o.id,"dest":bay,"plan":plan}
+			if best.is_empty() or float(plan.length)<float(best.plan.length):best={"id":o.id,"dest":bay,"plan":plan,"amount":mini(space,int(o.amount))}
 	return best
 
-func assign_pickup(id:int,run:int)->void:
+# Keep the remaining part queued at the original building, so no waste vanishes.
+func assign_pickup(id:int,run:int,amount:int=-1)->int:
 	for o in orders:
-		if int(o.id)==id:o.phase="outbound";o.fleet_id=run;return
+		if int(o.id)!=id or o.phase!="queued":continue
+		if amount>0 and amount<int(o.amount):
+			o.amount=int(o.amount)-amount
+			var split:Dictionary=o.duplicate(true);order_serial+=1
+			split.id=order_serial;split.amount=amount;split.phase="outbound";split.fleet_id=run
+			orders.append(split);return order_serial
+		o.phase="outbound";o.fleet_id=run;return id
+	return -1
 
 func _generate(city,hours:int)->void:
 	var staff:Dictionary={}

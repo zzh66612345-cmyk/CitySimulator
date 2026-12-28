@@ -70,7 +70,7 @@ func _walk_route(home:Dictionary,work:Dictionary,network)->Dictionary:
 	if dest.is_empty() or int(dest.edge)!=int(base.edge) or Vector2(base.near).distance_to(dest.near)>120.0:return base
 	if float(base.side)==float(dest.side):
 		if Vector2(base.near).distance_to(dest.near)>2.0:
-			base.points=[base.near,dest.near];base.length=Vector2(base.near).distance_to(dest.near)
+			base.points=[base.near,dest.near];base.length=Vector2(base.near).distance_to(dest.near);base.to_work=true
 		return base
 	var closest:Dictionary={};var score:=INF
 	var edge:Dictionary=network.edges[base.edge]
@@ -81,7 +81,7 @@ func _walk_route(home:Dictionary,work:Dictionary,network)->Dictionary:
 	if closest.is_empty() or score>190.0:return base
 	var start:Vector2=closest.a if Vector2(closest.a).distance_to(base.near)<Vector2(closest.b).distance_to(base.near) else closest.b
 	var finish:Vector2=closest.b if start==closest.a else closest.a
-	base.points=[base.near,start,finish,dest.near];base.cross=1;base.node=closest.node
+	base.points=[base.near,start,finish,dest.near];base.cross=1;base.node=closest.node;base.to_work=true
 	return base
 
 func _select(camera,city,network)->void:
@@ -97,12 +97,13 @@ func _select(camera,city,network)->void:
 			if not old.is_empty():
 				old.person=member;keep[id]=old
 			else:
-				var work:Dictionary=city.workplaces.get(str(member.get("destination",member.get("job",""))),{})
+				var target_id:=str(member.get("destination",""))
+				var work:Dictionary=city.workplaces.get(target_id,{})
 				var route:=_walk_route(home,work,network)
 				if route.is_empty():continue
 				var points:Array=route.points
 				var distance:=0.0 if int(route.cross)>=0 else Vector2(points[0]).distance_to(points[1])*float(posmod(hash(id),1000))/1000.0
-				keep[id]={"person":member,"route":route,"segment":0,"distance":distance,"forward":true,"walking":true,"crossing":false,"stride":0.0}
+				keep[id]={"person":member,"home":str(family.home),"target":target_id if route.get("to_work",false) else "","route":route,"segment":0,"distance":distance,"forward":true,"walking":true,"crossing":false,"stride":0.0}
 			if family.members.find(member)>=1:break
 	# Keep active crossings until completed even if the camera moves.
 	for id in agents:
@@ -177,7 +178,7 @@ func draw_frame(delta:float,camera,city,network,terrain,_elapsed:float,traffic_c
 		if walking:
 			agent.distance=minf(length,float(agent.distance)+dt*speed);agent.stride=float(agent.stride)+dt*7.0
 		var pos:=a.lerp(b,clampf(float(agent.distance)/maxf(length,0.001),0,1))
-		agent.position=pos
+		agent.position=pos;agent.walking=walking;agent.displayed=visible_now and displayed<PERSON_LIMIT
 		var dir:=(b-a).normalized()
 		if walking and float(agent.distance)>=length-0.001:
 			agent.crossing=false;agent.distance=0.0

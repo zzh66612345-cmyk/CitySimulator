@@ -1373,6 +1373,27 @@ func lot_info(id:String)->Dictionary:
 		if i>=0 and i<buildings.size():return buildings[i]
 	return development.plots.get(id,{})
 
+# Pick the actual 3D building volume, not just the ground below the camera ray.
+func pick_building(origin:Vector3,direction:Vector3)->String:
+	var best:=INF;var found:=""
+	var lots:Dictionary=development.plots.duplicate()
+	for i in range(buildings.size()):lots["m:%d"%i]=buildings[i]
+	for id in lots:
+		var manual:=str(id).begins_with("m:");var z:Dictionary=lots[id] if manual else ACCESS.geometry(lots[id])
+		var center:=_point(z)
+		var size:=_building_size(str(z.kind)) if manual else Vector2(float(z.width),float(z.depth))
+		var ground:float=manual_decks.get(int(str(id).substr(2)),terrain.surface_height_at(center.x,center.y)) if manual else plot_decks.get(id,terrain.surface_height_at(center.x,center.y))
+		var height:=_manual_alert_height(z.kind) if manual else (_plot_alert_height(z) if float(z.progress)>=1.0 else maxf(2.0,_plot_alert_height(z)*float(z.progress)))
+		var basis:=Basis(Vector3.UP,float(z.get("rotation",0.0)))
+		var transform:=Transform3D(basis,Vector3(center.x,ground,center.y))
+		var local:=transform.affine_inverse()
+		var bounds:=AABB(Vector3(-size.x*0.5,-0.5,-size.y*0.5),Vector3(size.x,height+1.0,size.y))
+		var hit=bounds.intersects_ray(local*origin,local.basis*direction)
+		if hit is Vector3:
+			var distance:=origin.distance_to(transform*hit)
+			if distance<best:best=distance;found=str(id)
+	return found
+
 func lot_name(id:String)->String:
 	var z:=lot_info(id)
 	if z.is_empty():return "建筑"
@@ -1534,7 +1555,7 @@ func _find_junctions()->void:
 
 func _near_junction(p:Vector2)->bool:
 	for j in junctions:
-		if not j.get("through",false) and p.distance_to(j.p)<float(j.width)*0.70+2:return true
+		if not j.get("through",false) and p.distance_to(j.p)<float(j.width)*0.70+4:return true
 	return false
 
 func _path_normal(path:Array[Vector2],i:int)->Vector2:
@@ -1591,26 +1612,128 @@ func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset
 			indices.append_array(PackedInt32Array([base,base+2,base+1,base+1,base+2,base+3]))
 	_mesh_surface(parent,verts,indices,color,unshaded)
 
+func _road_skirt(path:Array[Vector2],width:float,bridge:bool,profile:Dictionary)->void:
+	# Side faces and a sloped compacted verge anchor the road to the actual terrain.
+	var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for side in [-1.0,1.0]:
+		for i in range(path.size()-1):
+			var a:=path[i]+_path_normal(path,i)*width*0.5*float(side)
+			var b:=path[i+1]+_path_normal(path,i+1)*width*0.5*float(side)
+			var av:=Vector3(a.x,_road_y(a,bridge,profile)+0.055,a.y)
+			var bv:=Vector3(b.x,_road_y(b,bridge,profile)+0.055,b.y)
+			var ao:=a+_path_normal(path,i)*float(side)*0.60
+			var bo:=b+_path_normal(path,i+1)*float(side)*0.60
+			var ag:=Vector3(ao.x,terrain.surface_height_at(ao.x,ao.y)-0.025,ao.y)
+			var bg:=Vector3(bo.x,terrain.surface_height_at(bo.x,bo.y)-0.025,bo.y)
+			if bridge:
+				ag=av-Vector3.UP*0.58;bg=bv-Vector3.UP*0.58
+			for v in [av,bv,ag,ag,bv,bg]:st.add_vertex(v)
+	st.generate_normals()
+	var node:=MeshInstance3D.new();node.mesh=st.commit()
+	var mat:=_mat(Color("#89897d") if not bridge else Color("#6d7476"));mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;visual.add_child(node)
+
 func _junction_patch(j:Dictionary)->void:
 	if j.get("through",false) or j.get("arms",[]).size()<2:return
 	var highway:=true
 	for arm in j.arms:highway=highway and bool(arm.highway)
+	var reach:=float(j.width)*0.5+3.2
 	for surface in [false,true]:
-		var pts:=PackedVector2Array()
-		for arm in j.arms:
-			var dir:Vector2=arm.dir;var n:=Vector2(-dir.y,dir.x)
-			var half:float=float(arm.width)*0.5-(1.2 if arm.highway else 1.65) if surface else float(arm.width)*0.5
-			var reach:float=float(j.width)*0.5+0.65
-			for side in [-1.0,1.0]:
-				pts.append(j.p+dir*reach+n*half*float(side))
-		var hull:=Geometry2D.convex_hull(pts)
-		if hull.size()<4:continue
-		var indices:=Geometry2D.triangulate_polygon(hull.slice(0,hull.size()-1))
+		var hull:=ROAD_GEOMETRY.junction_outline(j.p,j.arms,reach,surface)
+		if hull.size()<3:continue
+		var indices:=Geometry2D.triangulate_polygon(hull)
 		var verts:=PackedVector3Array()
-		for q in hull.slice(0,hull.size()-1):verts.append(Vector3(q.x,_road_y(q,j.bridge)+(0.15 if surface else 0.015),q.y))
+		for q in hull:verts.append(Vector3(q.x,_road_y(q,j.bridge)+(0.155 if surface else 0.025),q.y))
 		var color:=Color("#444a4d") if highway else Color("#505658")
 		if not surface:color=Color("#9d9e96") if highway else Color("#b5b4ac")
 		_mesh_surface(visual,verts,indices,color,false)
+
+func _road_end(path:Array[Vector2],end:int,d:Dictionary,shoulder:float,highway:bool)->void:
+	var p:=path[end]
+	for j in junctions:
+		if p.distance_to(j.p)<2.5:return
+	# Never cap an external highway entrance or a bridge/tunnel portal.
+	if absf(p.x)>2980.0 or absf(p.y)>2980.0 or d.bridge:return
+	var direction:Vector2=(p-path[1 if end==0 else end-1]).normalized()
+	var n:=Vector2(-direction.y,direction.x)
+	for top in [false,true]:
+		var half:=float(d.width)*0.5-(shoulder if top else 0.0)
+		var depth:=0.9 if top else 2.0
+		var polygon:=PackedVector2Array()
+		for k in range(13):
+			var a:=PI*float(k)/12.0
+			polygon.append(p+n*cos(a)*half+direction*sin(a)*depth)
+		var verts:=PackedVector3Array()
+		for q in polygon:verts.append(Vector3(q.x,_road_y(q,false,d)+(0.14 if top else 0.01),q.y))
+		_mesh_surface(visual,verts,Geometry2D.triangulate_polygon(polygon),Color("#444a4d") if top and highway else (Color("#505658") if top else Color("#b5b4ac")),false)
+	# Thin transverse end marking before the rounded curb.
+	_path_band(visual,[p-n*(float(d.width)*0.5-shoulder),p+n*(float(d.width)*0.5-shoulder)],0.26,Color("#b9b9ad"),0,0.26,false,false,false,false,d)
+
+func _plant_batch(points:Array,tree:bool)->void:
+	if points.is_empty():return
+	var crown:=SphereMesh.new();crown.radius=0.5;crown.height=1.0;crown.radial_segments=8;crown.rings=5
+	var trunk:=CylinderMesh.new();trunk.top_radius=0.1;trunk.bottom_radius=0.15;trunk.height=1.0;trunk.radial_segments=6
+	for is_trunk in ([false,true] if tree else [false]):
+		var mesh:Mesh=trunk if is_trunk else crown
+		mesh.surface_set_material(0,_mat(Color("#725d46") if is_trunk else (Color("#638044") if tree else Color("#718e48"))))
+		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.mesh=mesh;mm.instance_count=points.size()
+		for i in range(points.size()):
+			var at:Vector3=points[i];var height:=2.6 if tree else 0.48
+			var scale:=Vector3(1,1.5,1) if is_trunk else Vector3(1.4,height,1.4) if tree else Vector3(0.66,height,0.66)
+			var pos:=at+Vector3.UP*(0.75 if is_trunk else (2.0 if tree else 0.24))
+			mm.set_instance_transform(i,Transform3D(Basis.IDENTITY.scaled(scale),pos))
+		var node:=MultiMeshInstance3D.new();node.multimesh=mm;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;visual.add_child(node)
+
+func _road_landscape(path:Array[Vector2],d:Dictionary,highway:bool)->void:
+	if d.bridge or str(d.get("structure","surface"))!="surface":return
+	var spacing:=40.0 if highway else 26.0
+	var axis:=ROAD_GEOMETRY.points(d)
+	var bounds:=Rect2(axis[0],Vector2.ZERO)
+	for q in axis:bounds=bounds.expand(q)
+	bounds=bounds.grow(80.0)
+	var neighbours:Array=[];var access_points:Array=[]
+	for other in roads:
+		if other==d:continue
+		var other_path:=ROAD_GEOMETRY.points(other)
+		var rect:=Rect2(other_path[0],Vector2.ZERO)
+		for q in other_path:rect=rect.expand(q)
+		if bounds.intersects(rect.grow(float(other.width)+2.0),true):neighbours.append({"path":other_path,"width":other.width})
+	if not highway:
+		var rid:=roads.find(d)
+		for plot in development.plots.values():
+			if int(plot.road)!=rid:continue
+			access_points.append(ACCESS.layout(plot).front)
+		for building in buildings:
+			var center:=_point(building)
+			if not bounds.has_point(center):continue
+			var station:Dictionary=ROAD_GEOMETRY.station(center,axis)
+			if float(station.distance)<float(building.radius)+float(d.width)*0.5+8.0:
+				var nearest:Vector2=station.point
+				access_points.append(nearest+(center-nearest).normalized()*float(d.width)*0.5)
+	var distance:=0.0;var next:=spacing*0.55;var bushes:Array=[];var trees:Array=[]
+	for i in range(path.size()-1):
+		var a:=path[i];var b:=path[i+1];var length:=a.distance_to(b)
+		while next<distance+length:
+			var p:=a.lerp(b,(next-distance)/length)
+			if not _near_junction(p) and p.distance_to(path[0])>10 and p.distance_to(path[-1])>10:
+				var dir:Vector2=(b-a).normalized();var normal:=Vector2(-dir.y,dir.x)
+				for side in [-1.0,1.0]:
+					var q:=p+normal*float(side)*(float(d.width)*0.5+(0.8 if highway else -0.42))
+					if _land(q):
+						var blocked:=false
+						for other in neighbours:
+							if ROAD_GEOMETRY.distance(q,other.path)<float(other.width)*0.5+1.3:blocked=true;break
+						if not blocked:
+							for entry in access_points:
+								if absf((Vector2(entry)-q).dot(dir))<3.8 and Vector2(entry).distance_to(q)<12.0:blocked=true;break
+						if not blocked:
+							var y:float=terrain.surface_height_at(q.x,q.y) if highway else _road_y(q,false,d)+0.10
+							var at:=Vector3(q.x,y,q.y)
+							if float(d.width)>=20 and int(next/spacing)%3==0:trees.append(at)
+							else:bushes.append(at)
+			next+=spacing
+		distance+=length
+	_plant_batch(bushes,false);_plant_batch(trees,true)
 
 func _road_draw(d:Dictionary)->void:
 	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),5.0)
@@ -1623,8 +1746,11 @@ func _road_draw(d:Dictionary)->void:
 	if structure=="tunnel":
 		_draw_tunnel(d,path)
 		return
+	_road_skirt(path,width,bridge,d)
 	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#b5b4ac"),0,0,bridge,false,false,false,d)
 	_path_band(visual,path,width-2.0*shoulder,Color("#444a4d") if highway else Color("#505658"),0,0.13,bridge,false,false,false,d)
+	for end in [0,path.size()-1]:_road_end(path,end,d,shoulder,highway)
+	_road_landscape(path,d,highway)
 	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
 		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false,false,d)
@@ -1747,13 +1873,22 @@ func vehicle_details(car:Dictionary)->Dictionary:
 	elif car.has("bus_id"):description="公共交通"
 	elif car.get("service_sample",false):description="公共服务"
 	elif kind=="truck":description="货物配送" if car.local else "过境货运"
-	var destination:=""
+	var source:=str(car.get("trip_origin",car.get("service_origin","")))
+	var origin:="界外高速公路" if source.is_empty() else lot_name(source)
+	if source.is_empty() and car.has("parked") and parking_slots.has(str(car.get("current_slot",""))):origin=lot_name(str(parking_slots[car.current_slot].lot))
+	var destination:=lot_name(str(car.trip_target)) if not str(car.get("trip_target","")).is_empty() else ""
 	var key:=str(car.get("target_slot",""))
 	if parking_slots.has(key):destination=lot_name(str(parking_slots[key].lot))
 	elif car.has("bus_id"):destination="公交线路 "+str(car.bus_id)
 	elif not car.local:destination="地图外部"
+	elif car.has("parked") and parking_slots.has(str(car.get("current_slot",""))):destination=lot_name(str(parking_slots[car.current_slot].lot))
+	elif car.get("shuttle",false):destination="地图外部"
+	if car.has("bus_id"):
+		origin="公交线路 "+str(car.bus_id)
+		var line:Dictionary=urban.lines.get(str(car.bus_id),{})
+		if not line.is_empty():destination="公交线路 "+str(car.bus_id)+" · 第 %d 站"% (int(car.get("bus_leg",0))+1)
 	var status:="行驶中"
-	if car.has("parked"):status="停靠装卸" if car.get("service_sample",false) else "已停车"
+	if car.has("parked"):status="正在收集垃圾" if car.get("collecting",false) and kind=="garbage" else ("现场处置中" if car.get("responding",false) else ("停靠装卸" if car.get("service_sample",false) else "已停车"))
 	elif car.has("bus_dwell"):status="公交停站"
 	elif car.has("access"):status="进出车位"
 	elif float(car.velocity)<0.5:status="等待通行"
@@ -1771,7 +1906,7 @@ func vehicle_details(car:Dictionary)->Dictionary:
 		var start:float=float(car.distance) if j==int(car.route_pos) else 0.0
 		var end:float=float(car.get("destination",edge.length)) if j==car.route.size()-1 else float(edge.length)
 		remaining+=maxf(0.0,end-start)
-	return {"name":VEHICLE_NAMES.get(kind,kind),"purpose":description,"status":status,"speed":roundi(float(car.velocity)*3.6),"destination":destination,"remaining":roundi(remaining),"loaded":loaded,"requested":requested,"queued":queued}
+	return {"name":VEHICLE_NAMES.get(kind,kind),"origin":origin,"capacity":int(civic.truck_load(car).capacity) if kind=="garbage" else 0,"cargo":str(car.get("cargo","")),"cargo_units":int(car.get("cargo_units",0)),"purpose":description,"status":status,"speed":roundi(float(car.velocity)*3.6),"destination":destination,"remaining":roundi(remaining),"loaded":loaded,"requested":requested,"queued":queued}
 
 func road_details(id:int)->Dictionary:
 	if id<0 or id>=roads.size():return {}
@@ -2096,7 +2231,7 @@ func _sync_local_traffic()->void:
 		trip.progress=0.0;trip.dispatched=true;trip.wait=0.0;trip.stalled=0.0;trip.last_progress=0.0
 		_new_car(int(plan.route[0]),0.0,plan.route,0,true)
 		var car:Dictionary=cars[-1]
-		car.arrival=id;car.destination=plan.end;car.trip=trip;car.route_length=plan.length;car.target_slot=key
+		car.arrival=id;car.trip_origin="";car.trip_target=str(parking_slots[key].lot);car.destination=plan.end;car.trip=trip;car.route_length=plan.length;car.target_slot=key
 		car.keep_resident=resident_vehicle;car.home_lot=str(trip.home)
 		_claim_slot(key,car)
 	# Release pending requests for inaccessible plots; reconsider after road edits.
@@ -2196,8 +2331,11 @@ func _complete_parking(car:Dictionary,key:String)->void:
 	if car.has("service_order"):
 		if car.get("retire_at_bay",false):
 			for oid in car.get("service_orders",[car.service_order]):civic.arrived(self,int(oid))
-		else:civic.arrived(self,int(car.service_order))
-	if car.has("incident_id"):society.vehicle_arrived(self,int(car.incident_id));car.erase("incident_id")
+			car.erase("service_order");car.erase("service_orders")
+		else:
+			# The truck has reached the loading bay but only collects after stopping.
+			car.collecting=true
+	if car.has("incident_id"):car.responding=true
 
 func _release_junction(car:Dictionary)->void:
 	var node:=int(car.reserved)
@@ -2237,11 +2375,25 @@ func _advance_traffic(delta:float)->void:
 			if car.has("return_lot"):
 				car.parked=float(car.parked)+delta
 				if float(car.parked)>=4.0:
+					if car.get("collecting",false):
+						civic.arrived(self,int(car.service_order));car.erase("collecting")
+					if car.get("responding",false):
+						society.vehicle_arrived(self,int(car.incident_id));car.erase("incident_id");car.erase("responding");_refresh_city_alerts()
 					var source:=str(car.current_slot)
-					if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order"):
+					if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order") and not car.get("finish_run",false):
 						var stop:Dictionary=civic.next_pickup(self,car)
-						if not stop.is_empty() and _begin_departure(car,stop.plan,stop.dest):
-							car.service_order=int(stop.id);car.service_orders.append(int(stop.id));civic.assign_pickup(int(stop.id),int(car.service_orders[0]));continue
+						if not stop.is_empty():
+							if stop.get("same_lot",false):
+								var oid:int=civic.assign_pickup(int(stop.id),int(car.service_orders[0]),int(stop.amount))
+								if oid>=0:car.service_order=oid;car.service_orders.append(oid);car.collecting=true;car.parked=0.0;continue
+							elif _begin_departure(car,stop.plan,stop.dest):
+								var oid:int=civic.assign_pickup(int(stop.id),int(car.service_orders[0]),int(stop.amount))
+								if oid>=0:
+									car.service_order=oid;car.service_orders.append(oid);car.trip_origin=str(parking_slots[source].lot);car.trip_target=str(parking_slots[stop.dest].lot)
+								continue
+							# A temporarily occupied lane is not a reason to abort collection.
+							elif float(car.parked)<18.0:continue
+						car.finish_run=true
 					var target:=str(car.get("return_slot",""))
 					if not _slot_available(target):
 						target=""
@@ -2251,8 +2403,12 @@ func _advance_traffic(delta:float)->void:
 					if target.is_empty():target=_find_slot(str(car.return_lot),true,false)
 					if parking_slots.has(source) and not target.is_empty():
 						var a:Dictionary=parking_slots[source];var b:Dictionary=parking_slots[target];var plan:Dictionary=network.parking_commute(int(a.road),a.point,int(b.road),b.point)
-						if _begin_departure(car,plan,target):car.erase("return_lot");car.retire_at_bay=true
-					elif float(car.parked)>80:car.erase("return_lot");car.shuttle=true
+						if _begin_departure(car,plan,target):
+							car.trip_origin=str(a.lot);car.trip_target=str(b.lot);car.erase("return_lot");car.retire_at_bay=true
+						elif plan.is_empty() and float(car.parked)>80:_retire_car(i)
+					elif float(car.parked)>80:
+						# Depot/bay removed: recover the outstanding order instead of leaving with invisible waste.
+						_retire_car(i)
 				continue
 			if car.has("retire_at_bay"):
 				_retire_car(i);continue
@@ -2262,7 +2418,8 @@ func _advance_traffic(delta:float)->void:
 				if not parking_slots.has(key):_retire_car(i);continue
 				if float(car.parked)>=3.0:
 					var slot:Dictionary=parking_slots[key]
-					_begin_departure(car,network.parking_exit(int(slot.road),slot.point))
+					if _begin_departure(car,network.parking_exit(int(slot.road),slot.point)):
+						car.trip_origin=str(slot.lot);car.trip_target=""
 			continue
 		if car.has("access"):
 			var access:Dictionary=car.access
@@ -2440,7 +2597,7 @@ func _sync_commuters()->void:
 		var plan:=network.parking_commute(int(src.road),src.point,int(dst.road),dst.point)
 		if plan.is_empty():continue
 		if _begin_departure(car,plan,target):
-			car.commute=id;commute_seen[id]=true;commuters_started+=1
+			car.commute=id;car.trip_origin=str(src.lot);car.trip_target=str(dst.lot);commute_seen[id]=true;commuters_started+=1
 
 func service_plan(source:String,target:String,free_only:bool=true,dedicated:bool=true)->Dictionary:
 	# The non-reserving feasibility queries in service allocation reuse paths
@@ -2478,7 +2635,7 @@ func _dispatch_sample_trip(source:String,target:String,kind:String,order_id:int=
 	_new_car(int(plan.route[0]),float(plan.start),plan.route,0,true)
 	var car:Dictionary=cars[-1];_park_at_slot(car,origin)
 	if not _begin_departure(car,plan,dest):_retire_car(cars.size()-1);return false
-	car.vehicle_type=kind;car.service_origin=source;car.return_lot=source;car.return_slot=origin;car.service_sample=true
+	car.vehicle_type=kind;car.trip_origin=source;car.trip_target=target;car.service_origin=source;car.return_lot=source;car.return_slot=origin;car.service_sample=true
 	if order_id>=0:car.service_order=order_id;car.service_orders=[order_id]
 	if incident_id>=0:car.incident_id=incident_id
 	car.color={"taxi":Color("#f2bf4c"),"fire":Color("#ce423b"),"health":Color("#e1e8e5"),"security":Color("#768ea4"),"death":Color("#444b51"),"garbage":Color("#689455")}.get(kind,Color("#709b63"))
@@ -2504,7 +2661,7 @@ func _sync_trade_traffic()->void:
 			if plan.is_empty() or not _lane_clear(int(plan.route[0]),0.0):continue
 			_new_car(int(plan.route[0]),0.0,plan.route,0,true)
 			var car:Dictionary=cars[-1]
-			car.target_slot=destination;car.destination=plan.end;car.shuttle=true;car.color=Color("#dcad69");car.scale=1.16;car.vehicle_type="truck"
+			car.trip_origin="";car.trip_target=target;car.cargo=str(trip.get("product","goods"));car.cargo_units=int(trip.get("amount",0));car.target_slot=destination;car.destination=plan.end;car.shuttle=true;car.color=Color("#dcad69");car.scale=1.16;car.vehicle_type="truck"
 			_claim_slot(destination,car);budget-=1
 		else:
 			var origin:=_find_slot(source,false)
@@ -2517,7 +2674,7 @@ func _sync_trade_traffic()->void:
 			var car:Dictionary=cars[-1]
 			_park_at_slot(car,origin)
 			if _begin_departure(car,plan,destination):
-				car.shuttle=true;car.color=Color("#dcad69") if trip.mode!="service" else Color("#e26253") if trip.service=="fire" else Color("#dce7f1");car.scale=1.16;car.vehicle_type="truck";budget-=1
+				car.trip_origin=source;car.trip_target=target;car.cargo=str(trip.get("product","goods"));car.cargo_units=int(trip.get("amount",0));car.shuttle=true;car.color=Color("#dcad69") if trip.mode!="service" else Color("#e26253") if trip.service=="fire" else Color("#dce7f1");car.scale=1.16;car.vehicle_type="truck";budget-=1
 			else:_retire_car(cars.size()-1)
 
 func _tick_utilities()->void:
@@ -2565,7 +2722,12 @@ func _redraw_development(redraw_complete:bool=true)->void:
 	if redraw_complete:
 		for node in finished_visual.get_children():
 			finished_visual.remove_child(node);node.queue_free()
-		zone_models.draw(finished_visual,development.completed_plots(),development,true)
+		var completed:Dictionary=development.completed_plots()
+		for id in completed:
+			if completed[id].kind=="ind_low":
+				var z:Dictionary=completed[id].duplicate()
+				z.sector=str(society.companies.get(society._key(z),{}).get("sector","auto"));completed[id]=z
+		zone_models.draw(finished_visual,completed,development,true)
 		plot_decks=zone_models.decks.duplicate()
 		_refresh_alert_data()
 		_rebuild_access()

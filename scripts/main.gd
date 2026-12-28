@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.19.1"
+const VERSION := "0.20"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -21,6 +21,8 @@ var camera: Camera3D
 var terrain: Node3D
 var construction: Node3D
 var tool_row: HBoxContainer
+var tool_scroll:ScrollContainer
+var action_scroll:ScrollContainer
 var action_row: HBoxContainer
 var action_buttons: Dictionary={}
 var tool_status: Label
@@ -123,8 +125,41 @@ func _ready() -> void:
 		call_deferred("_focused_v13_test")
 	elif "--v12-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v12_test")
+	elif "--v20-preview" in OS.get_cmdline_user_args():
+		call_deferred("_preview_v20")
 	elif "--preview" in OS.get_cmdline_user_args():
 		call_deferred("_preview")
+
+func _preview_v20()->void:
+	start_game({})
+	var c=construction
+	c.time_speed=0
+	c.place_road(Vector2(950,160),Vector2(1300,160),"road_wide")
+	c.place_road(Vector2(1100,160),Vector2(1100,-100),"road_small")
+	c.place_road(Vector2(1100,160),Vector2(1100,360),"road_small")
+	c.place_road(Vector2(1300,160),Vector2(1450,35),"road_small")
+	c.place_road(Vector2(1300,160),Vector2(1450,295),"road_small")
+	c.place_building(c._snap_build_lot(Vector2(1030,204),"house"),"house")
+	camera.focus=Vector3(1145,0,135);camera.distance=260;camera.update_pose()
+	_select_category("browse")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v20-roads.png")
+	pause_menu()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v20-menu.png")
+	var panel:Control=current_dialog.get_child(1)
+	var screen:=get_viewport().get_visible_rect().size
+	assert(panel.position.x>=0 and panel.position.y>=0 and panel.position.x+panel.size.x<=screen.x+1 and panel.position.y+panel.size.y<=screen.y+1)
+	close_dialog();_select_category("road")
+	await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v20-tools.png")
+	print("CITY_V20_PREVIEW_OK")
+	get_tree().quit()
 
 func _theme() -> Theme:
 	var theme := Theme.new()
@@ -369,13 +404,44 @@ func _new_dialog(width: float,height: float) -> VBoxContainer:
 	var scroll:=ScrollContainer.new()
 	scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.vertical_scroll_mode=ScrollContainer.SCROLL_MODE_AUTO
+	scroll.scroll_deadzone=12;scroll.follow_focus=true;scroll.clip_contents=true
 	scroll.size_flags_vertical=Control.SIZE_EXPAND_FILL
 	p.add_child(scroll)
 	var col := VBoxContainer.new()
 	col.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 	col.add_theme_constant_override("separation",11)
 	scroll.add_child(col)
+	call_deferred("_fit_dialog_content",current_dialog,col)
 	return col
+
+func _fit_dialog_content(dialog:Control,col:VBoxContainer)->void:
+	if not is_instance_valid(dialog) or dialog!=current_dialog or not is_instance_valid(col):return
+	_fit_dialog_node(col)
+	# Prevent a new dialogue from inheriting the previous menu's scroll offset.
+	var scroll:=col.get_parent() as ScrollContainer
+	if scroll!=null:scroll.scroll_vertical=0
+
+func _fit_dialog_node(node:Node)->void:
+	if node is Label:
+		node.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+		node.mouse_filter=Control.MOUSE_FILTER_IGNORE
+		if node.get_parent() is HBoxContainer:node.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	elif node is Button:
+		node.clip_text=true
+		node.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS
+		node.mouse_filter=Control.MOUSE_FILTER_PASS
+	for child in node.get_children():_fit_dialog_node(child)
+
+func _horizontal_tools(parent:Container,row:HBoxContainer)->ScrollContainer:
+	var scroll:=ScrollContainer.new()
+	scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_AUTO
+	scroll.vertical_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.scroll_deadzone=12
+	scroll.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	scroll.mouse_filter=Control.MOUSE_FILTER_PASS
+	row.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	parent.add_child(scroll);scroll.add_child(row)
+	return scroll
 
 func close_dialog() -> void:
 	if is_instance_valid(current_dialog):
@@ -448,7 +514,7 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	top.add_child(_button("城市管理",show_city_dashboard))
 	var stretch:=Control.new();stretch.size_flags_horizontal=Control.SIZE_EXPAND_FILL;stretch.mouse_filter=Control.MOUSE_FILTER_IGNORE;top.add_child(stretch)
 	news_button=_button("城市消息 · 暂无异常",show_news)
-	news_button.custom_minimum_size.x=310;news_button.add_theme_font_size_override("font_size",17)
+	news_button.custom_minimum_size.x=230;news_button.clip_text=true;news_button.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS;news_button.add_theme_font_size_override("font_size",17)
 	top.add_child(news_button)
 	var right_space:=Control.new();right_space.size_flags_horizontal=Control.SIZE_EXPAND_FILL;right_space.mouse_filter=Control.MOUSE_FILTER_IGNORE;top.add_child(right_space)
 	view_button=_button(_view_text(),func():
@@ -521,16 +587,16 @@ func _build_toolbar() -> void:
 	status_pill=_panel(Color(0.04,0.13,0.15,0.85))
 	var ts:=hs.duplicate() as StyleBoxFlat;status_pill.add_theme_stylebox_override("panel",ts)
 	status_pill.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	tool_status=_label("",16);tool_status.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	tool_status=_label("",16);tool_status.mouse_filter=Control.MOUSE_FILTER_IGNORE;tool_status.clip_text=true;tool_status.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS;tool_status.custom_minimum_size.x=400;status_pill.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 	status_pill.add_child(tool_status);status_row.add_child(status_pill);toolbar_panel.add_child(status_row)
 	action_row=HBoxContainer.new()
 	action_row.alignment=BoxContainer.ALIGNMENT_CENTER;action_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	toolbar_panel.add_child(action_row)
+	action_scroll=_horizontal_tools(toolbar_panel,action_row);action_scroll.custom_minimum_size.y=48
 	tool_row=HBoxContainer.new()
 	tool_row.alignment=BoxContainer.ALIGNMENT_CENTER
 	tool_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	tool_row.add_theme_constant_override("separation",5)
-	toolbar_panel.add_child(tool_row)
+	tool_scroll=_horizontal_tools(toolbar_panel,tool_row);tool_scroll.custom_minimum_size.y=103
 	var categories:=HBoxContainer.new()
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
 	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -543,13 +609,16 @@ func _build_toolbar() -> void:
 		var before:int=construction.history.size()
 		construction.undo()
 		if construction.history.size()!=before:save_game())
-	categories.add_child(undo);toolbar_panel.add_child(categories)
+	categories.add_child(undo);var category_scroll:=_horizontal_tools(toolbar_panel,categories);category_scroll.custom_minimum_size.y=64
 	_select_category("browse")
 
 func _build_time_bar()->void:
 	var panel:=_panel(Color(0.04,0.10,0.13,0.89))
 	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
-	panel.offset_left=12;panel.offset_right=240;panel.offset_top=-111;panel.offset_bottom=-10
+	panel.offset_left=12;panel.offset_right=240;panel.offset_top=-116;panel.offset_bottom=-10
+	var style:=panel.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	style.content_margin_left=10;style.content_margin_right=10;style.content_margin_top=8;style.content_margin_bottom=8
+	panel.add_theme_stylebox_override("panel",style)
 	root.add_child(panel)
 	var col:=VBoxContainer.new();col.add_theme_constant_override("separation",4);panel.add_child(col)
 	date_status=_label("",16);col.add_child(date_status)
@@ -617,8 +686,8 @@ func _select_category(id:String)->void:
 		camera.browse_mode=id=="browse";camera.cancel_gesture();camera.set_navigation(id=="building")
 	move_button=null
 	for child in action_row.get_children():action_row.remove_child(child);child.queue_free()
-	action_buttons.clear();action_row.hide()
-	tool_row.visible=id!="browse"
+	action_buttons.clear();action_row.hide();action_scroll.hide()
+	tool_row.visible=id!="browse";tool_scroll.visible=tool_row.visible;tool_scroll.scroll_horizontal=0
 	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation","building"] else (-150 if id!="browse" else -88)
 	status_pill.visible=id!="browse"
 	for key in category_buttons:
@@ -738,7 +807,7 @@ func _refresh_actions()->void:
 			_action("confirm","✓ 放置",func():
 				if construction.confirm_placement():save_game())
 			_action("pan","移动地图",func():camera.set_navigation(not camera.navigation);_refresh_construction())
-	action_row.visible=not signature.is_empty()
+	action_row.visible=not signature.is_empty();action_scroll.visible=action_row.visible
 	_update_sky(false)
 	if action_row.visible:
 		toolbar_panel.offset_top=-260
@@ -853,34 +922,37 @@ func _on_road_pointer(phase:String,screen:Vector2)->void:
 		"up":construction.road_pointer_up(p)
 
 func _on_map_tap(screen:Vector2)->void:
-	if not is_instance_valid(construction) or is_instance_valid(current_dialog):
-		return
+	if not is_instance_valid(construction) or is_instance_valid(current_dialog):return
+	if construction.tool=="browse":
+		if construction.followed_vehicle>=0:_stop_vehicle_follow()
+		var best:=INF;var car_hit:Dictionary={};var person_hit:Dictionary={}
+		# Compare screen-space distances across pedestrians and traffic, rather
+		# than always selecting a nearby car first. Distant tiny traffic isn't tappable.
+		if camera.distance<=1100.0:
+			for car in construction.cars:
+				var point:Vector3=car.body.position+Vector3.UP*1.0
+				if camera.is_position_behind(point):continue
+				var dist:=camera.unproject_position(point).distance_to(screen)
+				var limit:=clampf(1400.0/maxf(camera.distance,40),7.0,22.0)
+				if dist<limit and dist<best:best=dist;car_hit=car
+		if camera.distance<=260.0:
+			for a in construction.people.agents.values():
+				if not a.has("position") or not a.get("displayed",false):continue
+				var q:Vector2=a.position
+				var point:=Vector3(q.x,terrain.surface_height_at(q.x,q.y)+1.5,q.y)
+				if camera.is_position_behind(point):continue
+				var dist:=camera.unproject_position(point).distance_to(screen)
+				if dist<17 and dist<best:best=dist;person_hit=a;car_hit={}
+		if not car_hit.is_empty():show_vehicle_detail(int(car_hit.body.get_instance_id()));return
+		if not person_hit.is_empty():
+			for h_id in construction.demography.households:
+				var fam:Dictionary=construction.demography.households[h_id]
+				for person in fam.members:
+					if int(person.id)==int(person_hit.person.id):show_citizen_detail({"person":person,"home":fam.home,"household":h_id,"agent":person_hit},0);return
+		var id:String=construction.pick_building(camera.project_ray_origin(screen),camera.project_ray_normal(screen))
+		if not id.is_empty():show_building_detail(id);return
 	var p=camera.map_point(screen)
 	if p is Vector2:
-		if construction.tool=="browse":
-			if construction.followed_vehicle>=0:_stop_vehicle_follow()
-			if camera.distance<=320.0:
-				var best_car:Dictionary={};var hit:=20.0
-				for car in construction.cars:
-					var point:Vector3=car.body.position+Vector3.UP*1.0
-					if camera.is_position_behind(point):continue
-					var d:=camera.unproject_position(point).distance_to(screen)
-					if d<hit:hit=d;best_car=car
-				if not best_car.is_empty():show_vehicle_detail(int(best_car.body.get_instance_id()));return
-			var nearest:Dictionary={};var best:=24.0
-			if camera.distance<=260:
-				for a in construction.people.agents.values():
-					if not a.has("position"):continue
-					var q:Vector2=a.position
-					var world_point:=Vector3(q.x,terrain.surface_height_at(q.x,q.y)+1.0,q.y)
-					if camera.is_position_behind(world_point):continue
-					var dist:=camera.unproject_position(world_point).distance_to(screen)
-					if dist<best:best=dist;nearest=a
-			if not nearest.is_empty():
-				for h_id in construction.demography.households:
-					var fam:Dictionary=construction.demography.households[h_id]
-					for person in fam.members:
-						if int(person.id)==int(nearest.person.id):show_citizen_detail({"person":person,"home":fam.home,"household":h_id},0);return
 		var before:int=construction.history.size()
 		construction.tap(p)
 		if construction.tool=="browse":
@@ -889,8 +961,7 @@ func _on_map_tap(screen:Vector2)->void:
 			elif camera.distance<=500.0:
 				var road:int=construction.network.nearest(p,16.0)
 				if road>=0 and construction.ROAD_GEOMETRY.distance(p,construction.network.road_paths[road])<=float(construction.roads[road].width)*0.5:show_road_detail(road)
-		if construction.history.size()!=before or construction.tool.begins_with("district_"):
-			save_game()
+		if construction.history.size()!=before or construction.tool.begins_with("district_"):save_game()
 
 func save_game(quiet:bool=false) -> bool:
 	if not is_instance_valid(camera):
@@ -1019,6 +1090,17 @@ func show_citizen_detail(entry:Dictionary,page:int)->void:
 	col.add_child(_label("出行方式：%s · 住房支出 %d"%[{"walk":"步行","car":"驾车","bus":"公交","metro":"地铁","rail":"铁路","taxi":"出租车","unserved":"无法抵达"}.get(p.get("travel_mode",""),"暂无"),int(p.get("housing_cost",0))],18))
 	var home:Dictionary=d.homes.get(entry.home,{})
 	if not home.is_empty():col.add_child(_label("居住位置 %.0f, %.0f · 家庭编号 %s"%[home.x,home.z,entry.household],18))
+	var actual:Dictionary=entry.get("agent",{})
+	var source:String=construction.lot_name(str(entry.home))
+	var destination:String=construction.lot_name(str(p.destination)) if not str(p.destination).is_empty() else source
+	if not actual.is_empty():
+		var target:=str(actual.get("target",""))
+		if target.is_empty():destination="住所附近步行"
+		else:
+			destination=construction.lot_name(target)
+			if not bool(actual.forward):
+				var old:=source;source=destination;destination=old
+	col.add_child(_label("来自："+source+"  →  前往："+destination,19))
 	var family:Dictionary=d.households.get(entry.household,{});var members:=PackedStringArray()
 	for person in family.get("members",[]):
 		var relation:="本人" if int(person.id)==int(p.id) else ("伴侣" if int(person.id)==int(p.partner) else ("父母" if person.id in p.parents else ("子女" if p.id in person.parents else "同住")))
@@ -1058,8 +1140,50 @@ func show_business_detail(key:String,page:int)->void:
 	col.add_child(_label("原料库存 %d · 商品库存 %d · 在途补货 %d"%[firm.raw,firm.goods,s._reserved(key,"goods")+s._reserved(key,"raw")],21))
 	col.add_child(_label("账户余额 %d · 累计经营收支 %+d"%[firm.cash,firm.profit],21))
 	col.add_child(_label("累计生产 %d · 累计零售 %d · 小时营业收入 %d"%[firm.produced,firm.sold,firm.sales],20))
+	if s._industry(str(firm.kind)):_add_industry_detail(col,key,func():show_business_detail(key,page))
 	col.add_child(_button("返回企业名单",func():show_businesses(page)))
 	col.add_child(_button("定位企业",func():camera.focus=Vector3(float(work.x),0,float(work.z));camera.distance=155;camera.update_pose();close_dialog()))
+
+func _add_industry_detail(col:VBoxContainer,key:String,refresh:Callable)->void:
+	var s=construction.society
+	var info:Dictionary=s.industry_info(construction,key)
+	if info.is_empty():return
+	col.add_child(_label("工业类型 · %s · %s"%[info.name,info.condition],20))
+	col.add_child(_label("原料 %d · 商品 %d · 在途补货 %d · 累计发货 %d"%[info.raw,info.goods,info.inbound,info.outbound],18))
+	col.add_child(_label("本小时产量 %d · 累计开采 %d · 累计生产 %d"%[info.output,info.extracted,info.produced],18))
+	if int(info.stock)>=0:col.add_child(_label("当地可用资源 %d"%info.stock,18))
+	var selection:=OptionButton.new();selection.custom_minimum_size.y=48
+	var ids:Array=s.INDUSTRY_SECTORS.keys()
+	for sector in ids:
+		selection.add_item(str(s.INDUSTRY_SECTORS[sector]))
+	selection.select(ids.find(info.sector))
+	selection.item_selected.connect(func(i:int):
+		if s.set_industry_sector(key,str(ids[i])):construction._redraw_development(true);save_game(true);refresh.call())
+	col.add_child(selection)
+
+func show_industry(page:int=0)->void:
+	var c=construction;var s=c.society
+	var col:=_new_dialog(820,660);col.add_child(_label("工业与物流",30))
+	var keys:Array=[]
+	var raw:=0;var goods:=0;var workers:=0;var output:=0
+	for key in s.companies:
+		if not s._industry(str(s.companies[key].kind)):continue
+		keys.append(key);var info:Dictionary=s.industry_info(c,key)
+		raw+=int(info.get("raw",0));goods+=int(info.get("goods",0));workers+=int(info.get("workers",0));output+=int(info.get("output",0))
+	col.add_child(_label("工业企业 %d · 员工 %d · 本小时产量 %d"%[keys.size(),workers,output],20))
+	col.add_child(_label("原料库存 %d · 商品库存 %d · 在途运输 %d"%[raw,goods,s.shipments.size()],18))
+	col.add_child(_label("原料开采 → 加工制造 → 仓储物流 → 商业与界外市场",19))
+	var pages:=maxi(1,ceili(float(keys.size())/8.0));page=clampi(page,0,pages-1)
+	if keys.is_empty():col.add_child(_label("先规划工业区，等待工厂施工与工人入驻。",18))
+	for key in keys.slice(page*8,page*8+8):
+		var info:Dictionary=s.industry_info(c,key);var id:String=str(s.live[key])
+		col.add_child(_button("%s · %s · %s"%[c.lot_name(id),info.name,info.condition],func():show_building_detail(id)))
+	var row:=HBoxContainer.new();col.add_child(row)
+	var prev:=_button("上一页",func():show_industry(page-1));prev.disabled=page==0;row.add_child(prev)
+	row.add_child(_label("%d / %d"%[page+1,pages],18))
+	var next:=_button("下一页",func():show_industry(page+1));next.disabled=page>=pages-1;row.add_child(next)
+	col.add_child(_button("自然资源图层",func():close_dialog();_select_category("browse");c.urban.selected_layer="ore"))
+	col.add_child(_button("返回游戏",close_dialog))
 
 func show_gestures()->void:
 	var col:=_new_dialog(710,525)
@@ -1192,9 +1316,14 @@ func show_vehicle_detail(id:int)->void:
 	var col:=_new_dialog(620,480);col.add_child(_label(str(d.name),29))
 	col.add_child(_label("用途 · "+str(d.purpose),20))
 	col.add_child(_label("%s · 当前速度 %d km/h"%[d.status,d.speed],20))
-	if not str(d.destination).is_empty():col.add_child(_label("目的地 · "+str(d.destination),19))
+	col.add_child(_label("来自 · "+str(d.origin),19))
+	if not str(d.destination).is_empty():col.add_child(_label("前往 · "+str(d.destination),19))
 	col.add_child(_label("本段剩余路线 %d 米"%d.remaining,19))
-	if int(d.requested)>0:col.add_child(_label("已装载 %d / %d 单位 · 待停靠 %d"%[d.loaded,d.requested,d.queued],18))
+	if int(d.cargo_units)>0:col.add_child(_label("货物 · %s %d 单位"%["原料" if d.cargo=="raw" else "商品",d.cargo_units],18))
+	if int(d.capacity)>0:
+		col.add_child(_label("垃圾载量 %d / %d 单位 · 剩余容量 %d"%[d.loaded,d.capacity,maxi(0,int(d.capacity)-int(d.loaded))],19))
+		var load_bar:=ProgressBar.new();load_bar.max_value=d.capacity;load_bar.value=d.loaded;load_bar.custom_minimum_size.y=19;col.add_child(load_bar)
+	elif int(d.requested)>0:col.add_child(_label("已装载 %d / %d 单位 · 待停靠 %d"%[d.loaded,d.requested,d.queued],18))
 	col.add_child(_button("跟随车辆与显示路线",func():_start_vehicle_follow(id)))
 	col.add_child(_button("返回游戏",close_dialog))
 
@@ -1234,7 +1363,8 @@ func _update_vehicle_follow(delta:float)->void:
 	follow_clock=0.0
 	var d:Dictionary=construction.vehicle_details(car)
 	follow_label.text="%s\n%s · %d km/h\n剩余路线 %d 米"%[d.name,d.status,d.speed,d.remaining]
-	if int(d.requested)>0:follow_label.text+="\n载量 %d / %d"%[d.loaded,d.requested]
+	if int(d.capacity)>0:follow_label.text+="\n载量 %d / %d"%[d.loaded,d.capacity]
+	elif int(d.requested)>0:follow_label.text+="\n载量 %d / %d"%[d.loaded,d.requested]
 	construction.update_follow_route(car)
 
 func show_road_detail(id:int)->void:
@@ -1289,7 +1419,7 @@ func show_finance()->void:
 	col.add_child(_button("完成",func():save_game(true);close_dialog()))
 
 func pause_menu() -> void:
-	var col := _new_dialog(335,310)
+	var col := _new_dialog(370,390)
 	col.add_child(_label("游戏菜单",30))
 	col.add_child(_button("继续游玩",close_dialog))
 	col.add_child(_button("保存游戏",func():
@@ -1967,6 +2097,28 @@ func _test_v18_logistics(c)->void:
 		if c.civic.garbage_processed==before+27:break
 	assert(collected_two and c.civic.garbage_processed==before+27,"Multi-stop waste truck did not deliver both pickups")
 	assert(c.civic.orders.is_empty())
+	for j in range(c.cars.size()-1,-1,-1):c._retire_car(j)
+	c.civic.garbage_waiting.clear();c.civic.orders.clear();c.civic.rebuild(c)
+	var capacity:int=c.civic.facilities[index].truck_capacity
+	var run:int=c.civic.order_serial+1;c.civic.order_serial+=2
+	var baseline:int=c.civic.garbage_processed
+	c.civic.orders=[{"id":run,"home":home,"facility":depot.key,"kind":"garbage","amount":capacity-20,"phase":"outbound","fleet_id":run},{"id":run+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":70,"phase":"queued"}]
+	c.civic.rebuild(c)
+	assert(c._dispatch_sample_trip(base,home,"garbage",run))
+	var seen_pickup:=false;var seen_partial:=false
+	for j in range(18000):
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		for car in c.cars:
+			if run not in car.get("service_orders",[]):continue
+			var load:Dictionary=c.civic.truck_load(car)
+			assert(int(load.loaded)<=capacity)
+			if car.get("collecting",false) and int(car.service_order)==run:
+				seen_pickup=true;assert(int(load.loaded)==0)
+			if int(load.loaded)==capacity:seen_partial=true
+		if c.civic.garbage_processed>=baseline+capacity:break
+	assert(seen_pickup and seen_partial and c.civic.garbage_processed==baseline+capacity)
+	assert(c.civic.waiting_at(stop,"garbage")==50)
+	print("CITY_V20_WASTE_OK")
 	c.civic.restore(previous,c.demography.day);c.civic.rebuild(c)
 	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
 	# Real transfer facility and recycler must accept and process material on a
@@ -2288,6 +2440,28 @@ func _test_v13_society()->void:
 	assert(c.demography.total==people and c.society.last_hour==int(saved.society.last_hour))
 	assert(c.society.shipments==saved.society.shipments and c.society.totals==saved.society.totals)
 	show_society();show_citizens();show_businesses();close_dialog()
+	# New industry sectors persist and the extraction stock is independently tracked.
+	var factory_key:String=s._key(d.workplaces[keys.factory])
+	assert(s.set_industry_sector(factory_key,"warehouse"))
+	assert(s.industry_info(c,factory_key).sector=="warehouse")
+	var industry_save:Dictionary=s.snapshot()
+	var industry_copy=preload("res://scripts/society.gd").new();industry_copy.restore(industry_save)
+	assert(industry_copy.companies[factory_key].sector=="warehouse")
+	assert(s.set_industry_sector(factory_key,"manufacturing"))
+	var point:=Vector2(500,500)
+	var forest:int=c.urban.industry_remaining(point,"forestry")
+	var taken:int=c.urban.extract_industry(point,"forestry",10)
+	assert(c.urban.industry_remaining(point,"forestry")==forest-taken)
+	for dirs in [[Vector2.RIGHT,Vector2.UP,Vector2.LEFT,Vector2.DOWN],[Vector2.RIGHT,Vector2.UP,Vector2.LEFT],[Vector2.RIGHT,Vector2( -0.5,0.866),Vector2(-0.5,-0.866)]]:
+		var arms:Array=[]
+		for dir in dirs:arms.append({"dir":dir,"width":12.0,"highway":false})
+		var poly:PackedVector2Array=c.ROAD_GEOMETRY.junction_outline(Vector2.ZERO,arms,10.0,true)
+		assert(poly.size()>=6 and not Geometry2D.triangulate_polygon(poly).is_empty())
+	var target_id:String=str(d.homes.keys()[0]);var home:Dictionary=d.homes[target_id]
+	var p:=Vector3(home.x,terrain.surface_height_at(home.x,home.z)+100,home.z)
+	assert(c.pick_building(p,Vector3.DOWN)==target_id)
+	show_industry();close_dialog()
+	print("CITY_V20_SYSTEMS_OK")
 	c.restore(old);assert(save_game())
 	print("CITY_V13_SOCIAL_OK")
 
@@ -2644,7 +2818,7 @@ func show_management()->void:
 func show_city_dashboard()->void:
 	var col:=_new_dialog(620,540)
 	col.add_child(_label("城市管理",30))
-	for pair in [["人口与家庭",show_population],["财政与电力交易",show_finance],["公共服务",show_civic],["服务调度中心",show_dispatch_center],["车辆与交通",show_vehicle_list],["社会与企业",show_society],["建设需求",show_demands],["城市统计",show_stats],["城市管网",show_utility_report]]:
+	for pair in [["人口与家庭",show_population],["财政与电力交易",show_finance],["公共服务",show_civic],["服务调度中心",show_dispatch_center],["车辆与交通",show_vehicle_list],["社会与企业",show_society],["工业与物流",show_industry],["建设需求",show_demands],["城市统计",show_stats],["城市管网",show_utility_report]]:
 		col.add_child(_button(pair[0],pair[1]))
 	col.add_child(_button("返回游戏",close_dialog))
 
@@ -2722,7 +2896,17 @@ func show_building_detail(id:String)->void:
 		col.add_child(_button("取消优先清运" if c.civic.priority_targets.has(id) else "设为优先清运",func():
 			c.civic.mark_priority(id,not c.civic.priority_targets.has(id));save_game(true);show_building_detail(id)))
 	var firm:Dictionary=c.society.companies.get(c.society._key(z),{})
-	if not firm.is_empty():col.add_child(_label("就业 %d · 商品 %d · 企业余额 %d"%[c.society.staff.get(id,0),firm.goods,firm.cash],19))
+	if not firm.is_empty():
+		col.add_child(_label("就业 %d · 商品 %d · 企业余额 %d"%[c.society.staff.get(id,0),firm.goods,firm.cash],19))
+		if c.society._industry(str(firm.kind)):
+			_add_industry_detail(col,c.society._key(z),func():show_building_detail(id))
+	var road:int=c.network.nearest(Vector2(z.x,z.z),120.0,true)
+	col.add_child(_label("接入道路：%s"%("道路 %d"%road if road>=0 else "未接入"),18))
+	var incoming:=0;var outgoing:=0
+	for car in c.cars:
+		if str(car.get("trip_target",""))==id:incoming+=1
+		if str(car.get("trip_origin",""))==id:outgoing+=1
+	col.add_child(_label("当前车辆 · 前往 %d 辆 · 离开 %d 辆"%[incoming,outgoing],18))
 	if not manual:
 		var state:Dictionary=c.urban.property.get(id,{})
 		col.add_child(_label("建设进度 %d%% · 等级 %d · 地价 %d · %s"%[roundi(float(z.progress)*100),state.get("level",1),state.get("value",40),"已废弃" if state.get("abandoned",false) else "正常"],19))

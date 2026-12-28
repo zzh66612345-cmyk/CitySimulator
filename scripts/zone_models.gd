@@ -199,14 +199,27 @@ func _tower(z:Dictionary,deck:float,residential:bool)->void:
 func _industry(z:Dictionary,deck:float)->void:
 	var w:float=float(z.width)*0.80;var d:float=ACCESS.building_depth(z,float(z.depth)*0.62)
 	var c:=Vector2(0,ACCESS.building_center(z,d))
+	var sector:=str(z.get("sector","auto"))
 	var h:=6.5+float(int(z.variant)%3)*1.6
-	_block(z,deck,c,w,d,h,Color("#a9aaa1"))
+	var wall:Color={"farming":Color("#c0ae88"),"forestry":Color("#9b8765"),"mining":Color("#a49a8b"),"warehouse":Color("#a9b6bc"),"manufacturing":Color("#b0afa7")}.get(sector,Color("#a9aaa1"))
+	if sector=="warehouse":h=7.5
+	elif sector in ["farming","forestry","mining"]:h=5.2
+	_block(z,deck,c,w,d,h,wall)
 	_part(z,deck,Vector3(0,h+0.85,c.y),Vector3(w+0.45,1.7,d+0.4),Color("#777d81"),"roof")
 	for i in range(maxi(2,int(w/5))):
 		var x:float=-w*0.44+w*(float(i)+0.5)/maxi(2,int(w/5))
 		_part(z,deck,Vector3(x,1.7,c.y+d*0.5+0.06),Vector3(2.6,3.3,0.16),Color("#57646a"))
 		_part(z,deck,Vector3(x,h-1.3,c.y+d*0.5+0.04),Vector3(2.2,0.9,0.1),GLASS)
-	_part(z,deck,Vector3(w*0.33,h+2.7,c.y-d*0.25),Vector3(1.35,5.4,1.35),Color("#8c7468"))
+	if sector in ["auto","manufacturing"]:
+		_part(z,deck,Vector3(w*0.33,h+2.7,c.y-d*0.25),Vector3(1.35,5.4,1.35),Color("#8c7468"))
+	elif sector=="warehouse":
+		for i in range(3):_part(z,deck,Vector3(w*(float(i)-1.0)*0.28,h+1.0,c.y),Vector3(maxf(1.0,w*0.20),0.6,d*0.55),Color("#648296"),"detail")
+	else:
+		# Small sector-specific equipment on the industrial roof: silos, timber
+		# handling machinery and mineral hoppers (not copied assets).
+		var color:Color={"farming":Color("#c9c2a0"),"forestry":Color("#917452"),"mining":Color("#75828b")}[sector]
+		for i in range(2):
+			_part(z,deck,Vector3(w*(float(i)-0.5)*0.35,h+2.0,c.y-d*0.20),Vector3(maxf(1.0,w*0.22),3.0,maxf(1.0,d*0.30)),color,"detail")
 	_part(z,deck,Vector3(-w*0.30,h+0.75,c.y-d*0.2),Vector3(3.2,1.3,2.8),Color("#8f9899"))
 
 func _site(z:Dictionary,deck:float,stage:int)->void:

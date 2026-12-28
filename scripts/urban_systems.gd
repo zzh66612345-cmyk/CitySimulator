@@ -94,6 +94,27 @@ func extract(p:Vector2,wanted:int)->int:
 	resource_stock[k]=resource_remaining(p)-n;extraction_total+=n
 	return n
 
+# Independent resource stocks prevent forestry/mining extraction from sharing one reserve.
+func industry_resource(p:Vector2,sector:String)->int:
+	var fields:=resource_at(p)
+	return fields.x if sector=="farming" else (fields.z if sector=="forestry" else fields.y)
+
+func industry_remaining(p:Vector2,sector:String)->int:
+	if sector=="mining":return resource_remaining(p)
+	if sector=="farming":return industry_resource(p,sector)*100
+	return int(resource_stock.get("forest:"+key(p),industry_resource(p,sector)*70))
+
+func extract_industry(p:Vector2,sector:String,wanted:int)->int:
+	var quality:=industry_resource(p,sector)
+	if quality<35:return 0
+	var amount:=mini(maxi(0,wanted),maxi(1,roundi(float(wanted)*quality/100.0)))
+	if sector=="mining":return extract(p,amount)
+	if sector=="forestry":
+		amount=mini(amount,industry_remaining(p,sector))
+		resource_stock["forest:"+key(p)]=industry_remaining(p,sector)-amount
+	extraction_total+=amount
+	return amount
+
 func stop_plan(city,p:Vector2)->Dictionary:
 	var r:int=city.network.nearest(p,34.0,true)
 	if r<0:return {}

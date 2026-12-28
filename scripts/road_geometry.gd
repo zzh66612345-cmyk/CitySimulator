@@ -45,3 +45,39 @@ static func station(p:Vector2,path:Array[Vector2])->Dictionary:
 			best=p.distance_squared_to(q);along=total+a.distance_to(q);nearest=q;direction=(b-a)/l
 		total+=l
 	return {"along":along,"length":total,"point":nearest,"direction":direction,"distance":sqrt(best)}
+
+# Offset-arm outline with tangent corner fillets. Shared by every junction type.
+static func junction_outline(center:Vector2,arms:Array,reach:float,asphalt:bool)->PackedVector2Array:
+	var sorted:=arms.duplicate()
+	sorted.sort_custom(func(a,b):return Vector2(a.dir).angle()<Vector2(b.dir).angle())
+	var polygon:=PackedVector2Array()
+	for i in range(sorted.size()):
+		var a:Dictionary=sorted[i];var b:Dictionary=sorted[(i+1)%sorted.size()]
+		var da:Vector2=a.dir;var db:Vector2=b.dir
+		var na:=Vector2(-da.y,da.x);var nb:=Vector2(-db.y,db.x)
+		var ha:=float(a.width)*0.5-(1.2 if a.highway else 1.65) if asphalt else float(a.width)*0.5
+		var hb:=float(b.width)*0.5-(1.2 if b.highway else 1.65) if asphalt else float(b.width)*0.5
+		var begin:=center+da*reach-na*ha
+		var finish:=center+da*reach+na*ha
+		var next:=center+db*reach-nb*hb
+		polygon.append(begin);polygon.append(finish)
+		var hit=Geometry2D.line_intersects_line(finish,da,next,db)
+		if hit is Vector2 and Vector2(hit).distance_to(center)<reach*1.5 and (Vector2(hit)-finish).dot(da)<0.01 and (Vector2(hit)-next).dot(db)<0.01:
+			var corner:Vector2=hit
+			var radius:=minf(2.8,minf(finish.distance_to(corner),next.distance_to(corner))*0.6)
+			var x:=corner+(finish-corner).normalized()*radius
+			var y:=corner+(next-corner).normalized()*radius
+			polygon.append(x)
+			for j in range(1,6):
+				var t:=float(j)/5.0
+				polygon.append(x.lerp(corner,t).lerp(corner.lerp(y,t),t))
+	# Eliminate consecutive duplicate vertices; very acute angles fall back to
+	# a safe convex join rather than emitting a self-intersecting road mesh.
+	var clean:=PackedVector2Array()
+	for p in polygon:
+		if clean.is_empty() or clean[-1].distance_to(p)>0.02:clean.append(p)
+	if clean.size()>2 and clean[0].distance_to(clean[-1])<0.02:clean.remove_at(clean.size()-1)
+	if Geometry2D.triangulate_polygon(clean).is_empty():
+		clean=Geometry2D.convex_hull(polygon)
+		if clean.size()>1:clean.remove_at(clean.size()-1)
+	return clean

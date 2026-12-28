@@ -146,6 +146,19 @@ func _draw()->void:
 			draw_rect(Rect2(center+Vector2(-5,-3),Vector2(10,10)),col)
 			draw_line(center+Vector2(-7,-5),center+Vector2(7,-5),col,2,true)
 			draw_line(center+Vector2(-2,-7),center+Vector2(2,-7),col,2,true)
+		elif r.kind=="fire":
+			# Original pictogram: outer flame with a warm inner flame.
+			draw_colored_polygon(PackedVector2Array([center+Vector2(0,-10),center+Vector2(2,-3),center+Vector2(6,-6),center+Vector2(9,2),center+Vector2(6,8),center+Vector2(0,10),center+Vector2(-7,7),center+Vector2(-9,1),center+Vector2(-4,-7),center+Vector2(-3,-1)]),col)
+			draw_colored_polygon(PackedVector2Array([center+Vector2(0,-2),center+Vector2(4,4),center+Vector2(3,8),center+Vector2(-3,8),center+Vector2(-4,4)]),Color("#ffd36d"))
+		elif r.kind=="security":
+			draw_circle(center+Vector2(0,-1),9,col)
+			draw_circle(center+Vector2(0,0),6,Color("#d3dbe0"))
+			draw_rect(Rect2(center+Vector2(-8,-4),Vector2(16,7)),Color("#263543"))
+			for x in [-3.5,3.5]:draw_circle(center+Vector2(x,-0.7),1.8,Color("#eaf0ed"))
+			draw_line(center+Vector2(-3,5),center+Vector2(3,5),Color("#263543"),1.5)
+		elif r.kind=="health":
+			draw_rect(Rect2(center+Vector2(-2.5,-9),Vector2(5,18)),col)
+			draw_rect(Rect2(center+Vector2(-9,-2.5),Vector2(18,5)),col)
 		else:
-			draw_string(face,center+Vector2(-8,5),{"death":"殡","fire":"火","health":"医","security":"警","abandoned":"弃"}.get(r.kind,"!"),HORIZONTAL_ALIGNMENT_LEFT,-1,15,col)
+			draw_string(face,center+Vector2(-8,5),{"death":"殡","abandoned":"弃"}.get(r.kind,"!"),HORIZONTAL_ALIGNMENT_LEFT,-1,15,col)
 		if clustered:draw_string(face,center+Vector2(10,5),str(r.count),HORIZONTAL_ALIGNMENT_LEFT,-1,14,col)
