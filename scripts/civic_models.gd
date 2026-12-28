@@ -137,6 +137,16 @@ func build(kind:String)->Node3D:
 				cylinder(Vector3(x,26,-11),1.44,3.0,"#ab6d56")
 			for x in [-15.0,-5.0]:garage(x,8.06,7,5,"#606f73")
 			slab(0,12,44,8,"#626c70");door(15,5.06)
+		"waste_recovery":
+			block(-5,-5,w*0.65,d*0.64,8,"#a9b6a9","#47756b",1)
+			for x in [-12.0,0.0,12.0]:
+				box(Vector3(x,1.3,8),Vector3(7,2.6,5),["#5384a3","#67a36a","#bd9e58"][int((x+12)/12)])
+			box(Vector3(14,1.2,-6),Vector3(5,2.4,11),"#8a9290")
+		"waste_transfer":
+			block(0,-5,w*0.83,d*0.58,7,"#b3b5aa","#677c7a",1)
+			for x in [-9.0,0.0,9.0]:garage(x,2.2,6,5,"#687779")
+			slab(0,8,w-4,8,"#636b6b")
+			box(Vector3(12,2.4,-5),Vector3(4,4.8,6),"#c39c54")
 		"cemetery":
 			slab(0,0,3,d,"#b9b4a2");slab(0,3,w-4,2.2,"#b9b4a2")
 			block(0,-d*0.38,9,7,4,"#c7c3b4","#707c78",1);door(0,-d*0.38+3.56)

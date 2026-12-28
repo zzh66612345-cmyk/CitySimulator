@@ -9,7 +9,7 @@ void vertex() {
 }
 void fragment() {
 	float glow = clamp(powered * night,0.0,1.0);
-	ALBEDO = mix(off_color.rgb*(1.0-night*0.72),on_color.rgb,glow);
-	EMISSION = on_color.rgb * glow * 2.5;
+	ALBEDO = mix(off_color.rgb*(1.0-night*0.72),on_color.rgb,glow*0.72);
+	EMISSION = on_color.rgb * glow * 0.9;
 	ROUGHNESS = 0.65;
 }

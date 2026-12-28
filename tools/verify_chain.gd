@@ -6,7 +6,10 @@ func _same_fiscal(a:Dictionary,b:Dictionary)->bool:
 		if int(a.get(k,-1))!=int(b.get(k,-1)):return false
 	for bucket in ["rates","last","today","yesterday"]:
 		var x:Dictionary=a.get(bucket,{});var y:Dictionary=b.get(bucket,{})
-		if x.size()!=y.size():return false
+		if bucket=="rates" and not y.has("office"):
+			if int(x.get("office",-1))!=int(y.get("ind",10)):return false
+			if x.size()!=y.size()+1:return false
+		elif x.size()!=y.size():return false
 		for k in y:
 			if not x.has(k) or absf(float(x[k])-float(y[k]))>0.00001:return false
 	return true
@@ -16,25 +19,25 @@ func _verify()->void:
 	manager.boot()
 	await process_frame
 	await process_frame
-	if manager.current_code()!=20:
-		push_error("Expected installed V0.16");quit(2);return
+	if manager.current_code()!=21:
+		push_error("Expected installed V0.17");quit(2);return
 	current_scene.load_game()
 	var old_city=current_scene.construction
 	if old_city.demography.total<=0 or old_city.buildings.size()!=7:
-		push_error("Missing populated V0.16 test city");quit(5);return
+		push_error("Missing populated V0.17 test city");quit(5);return
 	if not current_scene.save_game():
-		push_error("Cannot persist V0.16 city");quit(5);return
+		push_error("Cannot persist V0.17 city");quit(5);return
 	var old_save=JSON.parse_string(FileAccess.get_file_as_string("user://city-save.json"))
 	var expected_people:int=old_city.demography.total
 	if not old_save is Dictionary or not old_save.get("construction",{}).has("development"):
-		push_error("Missing V0.16 saved parcels");quit(5);return
+		push_error("Missing V0.17 saved parcels");quit(5);return
 	var args:=OS.get_cmdline_user_args()
 	if args.size()<2 or not manager.test_local_pack(args[0],args[1]):
 		push_error("Upgrade activation failed");quit(3);return
 	await process_frame
 	await process_frame
-	if manager.current_code()!=21 or current_scene==null or not current_scene.get_script().resource_path.begins_with("res://updates/v21/"):
-		push_error("V0.17 scene did not activate");quit(4);return
+	if manager.current_code()!=22 or current_scene==null or not current_scene.get_script().resource_path.begins_with("res://updates/v22/"):
+		push_error("V0.18 scene did not activate");quit(4);return
 	current_scene.load_game()
 	var new_city=current_scene.construction
 	if new_city.roads!=old_save.construction.roads or new_city.zones!=old_save.construction.zones or new_city.buildings!=old_save.construction.buildings or new_city.funds!=int(old_save.construction.funds):

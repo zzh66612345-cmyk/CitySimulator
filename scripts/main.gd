@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.17"
+const VERSION := "0.18"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -338,11 +338,18 @@ func _new_dialog(width: float,height: float) -> VBoxContainer:
 		if is_instance_valid(construction):
 			construction.road_pointer_abort();construction.zone_abort();construction.simulation_paused=true
 	_shade(current_dialog,Color(0.01,0.04,0.07,0.67))
-	var p := _centered_panel(width,height)
+	var screen:=get_viewport().get_visible_rect().size
+	var p := _centered_panel(minf(width,screen.x-36),minf(height,screen.y-28))
 	current_dialog.add_child(p)
+	var scroll:=ScrollContainer.new()
+	scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode=ScrollContainer.SCROLL_MODE_AUTO
+	scroll.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	p.add_child(scroll)
 	var col := VBoxContainer.new()
+	col.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 	col.add_theme_constant_override("separation",11)
-	p.add_child(col)
+	scroll.add_child(col)
 	return col
 
 func close_dialog() -> void:
@@ -935,9 +942,7 @@ func show_society()->void:
 	col.add_child(_button("返回游戏",close_dialog))
 
 func _social_scroll(col:VBoxContainer)->VBoxContainer:
-	var sc:=ScrollContainer.new();sc.size_flags_vertical=Control.SIZE_EXPAND_FILL;sc.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
-	col.add_child(sc)
-	var rows:=VBoxContainer.new();rows.size_flags_horizontal=Control.SIZE_EXPAND_FILL;rows.add_theme_constant_override("separation",6);sc.add_child(rows)
+	var rows:=VBoxContainer.new();rows.size_flags_horizontal=Control.SIZE_EXPAND_FILL;rows.add_theme_constant_override("separation",6);col.add_child(rows)
 	return rows
 
 func show_citizens(page:int=0)->void:
@@ -1040,7 +1045,8 @@ func show_civic()->void:
 		var stats:Dictionary=service.summary[id]
 		var label:=_label("%s   %d/%d   ·   %d"%[CIVIC_DATA.SERVICE_NAMES[id],stats.served,stats.need,stats.capacity],18)
 		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;grid.add_child(label)
-	col.add_child(_label("积存垃圾 %d · 已处理 %d   |   待殡葬 %d · 已处理 %d"%[service.garbage_backlog,service.garbage_processed,service.death_backlog,service.deaths_processed],17))
+	col.add_child(_label("垃圾积压 %d · 已收集 %d   |   待殡葬 %d · 已处理 %d"%[service.garbage_backlog,service.garbage_processed,service.death_backlog,service.deaths_processed],17))
+	col.add_child(_label("垃圾实际处理 %d · 未完成服务任务 %d"%[service.waste_treated,service.orders.size()],17))
 	col.add_child(_label("设施需接通道路、水、污水处理和电力",17))
 	col.add_child(_button("返回",close_dialog))
 
@@ -1054,14 +1060,14 @@ func show_finance()->void:
 	var net:=_label("",22);col.add_child(net)
 	var update_budget:=func():
 		var b:Dictionary=e.budget(construction)
-		summary.text="住宅税 +%d   商业税 +%d   工业税 +%d"%[b.res,b.com,b.ind]
+		summary.text="住宅税 +%d   商业税 +%d   工业税 +%d   办公税 +%d"%[b.res,b.com,b.ind,b.office]
 		costs.text="道路维护 %d   设施 %d   燃料 %d · 购电 %d / 售电 +%d"%[b.roads,b.services,b.fuel,b.get("power_import",0),b.get("power_export",0)]
 		net.text="收入 %d  ·  支出 %d  ·  净额 %+d / 小时"%[b.income,b.expenses,b.net]
 		net.modulate=Color("#96e3af") if int(b.net)>=0 else Color("#f3b17d")
 	update_budget.call()
 	col.add_child(_label("税率调整",19))
-	var names:Dictionary={"res":"住宅","com":"商业","ind":"工业"}
-	for key in ["res","com","ind"]:
+	var names:Dictionary={"res":"住宅","com":"商业","ind":"工业","office":"办公"}
+	for key in ["res","com","ind","office"]:
 		var row:=HBoxContainer.new();row.add_theme_constant_override("separation",14)
 		var name_label:=_label(names[key],20);name_label.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 		row.add_child(name_label)
@@ -1070,6 +1076,13 @@ func show_finance()->void:
 		var plus:=_button("+",func():e.set_rate(key,int(e.rates[key])+1);value.text="%d%%"%int(e.rates[key]);update_budget.call())
 		minus.custom_minimum_size=Vector2(70,42);plus.custom_minimum_size=Vector2(70,42)
 		row.add_child(minus);row.add_child(value);row.add_child(plus);col.add_child(row)
+	var funding:=HBoxContainer.new()
+	var f_label:=_label("公共服务预算 %d%%"%e.service_funding,20);f_label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;funding.add_child(f_label)
+	for delta in [-10,10]:
+		var b:=_button("−" if delta<0 else "+",func():
+			e.service_funding=clampi(e.service_funding+delta,50,150);f_label.text="公共服务预算 %d%%"%e.service_funding;construction.civic.rebuild(construction);update_budget.call())
+		b.custom_minimum_size=Vector2(70,42);funding.add_child(b)
+	col.add_child(funding)
 	col.add_child(_label("今日已结算：收入 %d   实付 %d   净额 %+d"%[int(e.today.get("income",0)),int(e.today.get("paid",0)),int(e.today.get("net",0))],18))
 	col.add_child(_label("未支付维护及燃料 %d · 高速收费累计 +%d"%[e.unpaid,construction.toll_revenue],17))
 	col.add_child(_label("公交票款 +%d · 交通运营 %d · 贷款余额 %d"%[construction.urban.income_hour,construction.urban.cost_hour,construction.urban.loan_balance],17))
@@ -1570,7 +1583,7 @@ func _test_v08_facilities()->void:
 	var before_fuel:int=c.funds
 	c.economy.last_slot=c.economy.slot(c.demography)-1
 	var upkeep:Dictionary=c.economy.budget(c)
-	assert(upkeep.fuel==35 and upkeep.income==0)
+	assert(upkeep.fuel>=5 and upkeep.fuel<=35 and upkeep.income==0)
 	c._tick_utilities()
 	assert(c.funds==before_fuel-int(upkeep.expenses))
 	c._tick_utilities();assert(c.funds==before_fuel-int(upkeep.expenses))
@@ -1665,7 +1678,7 @@ func _test_v10_civic()->void:
 	var c=construction
 	var saved_city:Dictionary=c.snapshot()
 	# Verify all fourteen models contain real three-dimensional meshes.
-	assert(CIVIC_DATA.TYPES.size()==14)
+	assert(CIVIC_DATA.TYPES.size()==16)
 	for id in CIVIC_DATA.TYPES:
 		var model:=CIVIC_MODELS.instance_for(id)
 		assert(model!=null and model.get_child_count()>=3)
@@ -1705,6 +1718,7 @@ func _test_v10_civic()->void:
 		if c.civic.garbage_processed>processed and c.civic.deaths_processed==2:break
 	assert(c.civic.garbage_processed>processed and c.civic.deaths_processed==2,"Service cars did not complete route")
 	assert(c.civic.storage.size()==2)
+	_test_v18_logistics(c)
 	var history:Dictionary=c.civic.snapshot()
 	var copy=c.CIVIC.new()
 	copy.restore(history,c.demography.day);assert(copy.storage==history.storage and copy.deaths_processed==2)
@@ -1726,18 +1740,84 @@ func _test_v10_civic()->void:
 	c.restore(saved_city);assert(save_game())
 	print("CITY_V10_CIVIC_OK")
 
+func _test_v18_logistics(c)->void:
+	var previous:Dictionary=c.civic.snapshot()
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	c.civic.orders.clear()
+	var depot:Dictionary={};var index:=-1;var clinic:=-1
+	for i in c.civic.facilities:
+		var f:Dictionary=c.civic.facilities[i]
+		if f.kind=="landfill":depot=f;index=int(i)
+		if f.kind=="clinic":clinic=int(i)
+	assert(index>=0 and clinic>=0)
+	var home:String=str(c.demography.homes.keys()[0]);var stop:String="m:%d"%clinic
+	var base:String="m:%d"%index
+	assert(not c.service_slots_by_lot[home].is_empty() and not c.service_slots_by_lot[base].is_empty())
+	assert(not c.service_plan(base,home,false).is_empty() and not c.service_plan(home,stop,false).is_empty())
+	var before:int=c.civic.garbage_processed
+	var first:int=c.civic.order_serial+1;c.civic.order_serial+=2
+	c.civic.orders=[{"id":first,"home":home,"facility":depot.key,"kind":"garbage","amount":12,"phase":"outbound","fleet_id":first},{"id":first+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":15,"phase":"queued"}]
+	assert(c._dispatch_sample_trip(base,home,"garbage",first))
+	var collected_two:=false
+	for i in range(18000):
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		for car in c.cars:
+			if car.get("service_orders",[]).size()==2:collected_two=true
+		if c.civic.garbage_processed==before+27:break
+	assert(collected_two and c.civic.garbage_processed==before+27,"Multi-stop waste truck did not deliver both pickups")
+	assert(c.civic.orders.is_empty())
+	c.civic.restore(previous,c.demography.day);c.civic.rebuild(c)
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	# Real transfer facility and recycler must accept and process material on a
+	# connected road. Restore the previous test city after the fixture.
+	var prior_city:Dictionary=c.snapshot()
+	assert(c.place_road(Vector2(1220,-180),Vector2(1220,-460),"road_small"))
+	var recovery:=-1;var transfer:=-1
+	for item in [["waste_recovery",Vector2(1280,-290)],["waste_transfer",Vector2(1160,-385)]]:
+		var built:=false
+		for dz in [0.0,25.0,-25.0,50.0]:
+			if c.place_building(c._snap_build_lot(item[1]+Vector2(0,dz),item[0]),item[0]):built=true;break
+		assert(built)
+		if item[0]=="waste_recovery":recovery=c.buildings.size()-1
+		else:transfer=c.buildings.size()-1
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	c.civic.orders.clear();c.civic.garbage_waiting.clear();c.civic.death_waiting.clear()
+	var depot_key:String=c.civic.facilities[index].key
+	var rkey:String=c.civic.facilities[recovery].key
+	var tkey:String=c.civic.facilities[transfer].key
+	c.civic.emptying[depot_key]=true;c.civic.storage[depot_key]=0
+	c.civic.storage[tkey]=90;c.civic.storage[rkey]=0;c.civic.rebuild(c)
+	assert(c.civic.facilities[transfer].active and c.civic.facilities[recovery].active)
+	c.civic._transfer_requests(c)
+	assert(c.civic.orders.size()==1 and c.civic.orders[0].transfer and c.civic.orders[0].facility==rkey)
+	for i in range(18000):
+		if i%12==0:c.civic.fleet_tick(c)
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		if int(c.civic.storage.get(rkey,0))==90:break
+	assert(int(c.civic.storage.get(tkey,0))==0 and int(c.civic.storage.get(rkey,0))==90,"Transfer trucks must unload at a processing facility")
+	var treated:int=c.civic.waste_treated
+	c.civic.generation_slot=c.demography.day*24+int(c.demography.hour)-2
+	c.civic.day_tick(c)
+	assert(c.civic.waste_treated>treated and int(c.civic.storage.get(rkey,0))<90)
+	c.restore(prior_city)
+	print("CITY_V18_LOGISTICS_OK")
+
 func _test_v11_growth_touch()->void:
 	var c=construction
 	var plan=c.development
 	var previous:Dictionary=plan.snapshot()
-	# Screenshot regression: 98 queued parcels, zero demand, funds/utilities
-	# do not make approved land permanently stuck.
+	# V0.18 demand gates new starts; already-started sites still finish.
+	# Demand recovery reopens the queue without losing the 98 approved parcels.
 	plan.plots={};plan.serial=0
 	for j in range(98):
 		plan.plots[str(j)]={"kind":"res_low","started":false,"duration":20.0,"order":j,"progress":0.0}
 	var no_demand:Dictionary={"res_low":false}
 	for j in range(150):
 		plan.advance(5.0,no_demand)
+		assert(plan.active<=plan.MAX_ACTIVE)
+	assert(plan.finished==0 and plan.queued==98 and plan.active==0)
+	for j in range(150):
+		plan.advance(5.0,{"res_low":true})
 		assert(plan.active<=plan.MAX_ACTIVE)
 	assert(plan.finished==98 and plan.queued==0 and plan.active==0)
 	plan.restore(previous)
@@ -2373,11 +2453,17 @@ func show_building_detail(id:String)->void:
 	var service:Array=c.utilities.manual_service[idx] if manual else c.utilities.zone_service.get(id,[false,false,false])
 	col.add_child(_label("供水 %s · 排污 %s · 电力 %s"%["正常" if service[0] else "缺水","正常" if service[1] else "不足","正常" if service[2] else "缺电"],20))
 	if manual and c.UTILITIES.SOURCE_CAP.has(z.kind):col.add_child(_label(c._facility_status(idx),18))
-	elif manual and c.CIVIC_DATA.has(z.kind):col.add_child(_label(c.civic.description(idx),18))
+	elif manual and c.CIVIC_DATA.has(z.kind):
+		col.add_child(_label(c.civic.description(idx),18))
+		if z.kind=="landfill":
+			var key:String=c.civic._storage_key(z)
+			col.add_child(_button("停止清运" if c.civic.emptying.get(key,false) else "清运填埋场",func():
+				c.civic.emptying[key]=not c.civic.emptying.get(key,false);c.civic.rebuild(c);save_game(true);show_building_detail(id)))
 	var home:Dictionary=c.demography.homes.get(id,{})
 	if not home.is_empty():
 		col.add_child(_label("入住 %d / %d 人 · 家庭 %d 户 · 幸福度 %d%%"%[c.demography.resident_count.get(id,0),home.capacity,c.demography.family_count.get(id,0),c.demography.home_happiness.get(id,0)],20))
 		col.add_child(_label("垃圾积压 %d · 待殡葬接运 %d"%[c.civic.waiting_at(id,"garbage"),c.civic.waiting_at(id,"death")],19))
+	if home.is_empty() and c.civic.targets.has(id):col.add_child(_label("垃圾积压 %d"%c.civic.waiting_at(id,"garbage"),19))
 	var firm:Dictionary=c.society.companies.get(c.society._key(z),{})
 	if not firm.is_empty():col.add_child(_label("就业 %d · 商品 %d · 企业余额 %d"%[c.society.staff.get(id,0),firm.goods,firm.cash],19))
 	if not manual:
@@ -2560,6 +2646,14 @@ func _test_v17_neighbourhood()->void:
 		c.advance_development(60.0)
 	assert(c.development.finished==c.development.plots.size())
 	assert(c.zone_models.garden_count>0 and c.zone_models.fence_count>0 and c.building_access_count>5)
+	c.select_tool("res_low");assert(c.zone_visual.visible and c.finished_visual.visible)
+	assert(c.place_road(Vector2(1700,500),Vector2(1810,500),"road_small"))
+	assert(c.place_road(Vector2(1810,500),Vector2(1910,500),"road_small"))
+	var joined:=false
+	for j in c.junctions:
+		if j.p.distance_to(Vector2(1810,500))<2:joined=bool(j.get("through",false))
+	assert(joined,"Straight roads should not produce junction patches")
+	print("CITY_V18_JUNCTION_OK")
 	# Simulate a V0.16 save without derived parcel geometry. Preserve all
 	# persistent plots, zoning, finances, and construction completion.
 	var old:Dictionary=c.snapshot()

@@ -272,7 +272,7 @@ func _property_day(city)->bool:
 					if position.distance_to(_sp(stop.point))<float(TRANSIT[line.kind].reach):near_transit=true;break
 		if near_transit:value+=12
 		if policy(position,"green"):value+=6
-		var tax:float=city.economy.rates.res if resident else city.economy.rates.com if str(z.kind).begins_with("com") else city.economy.rates.ind
+		var tax:float=city.economy.rates.res if resident else city.economy.rates.com if str(z.kind).begins_with("com") else (city.economy.rates.office if z.kind=="office" else city.economy.rates.ind)
 		value-=maxf(0.0,tax-10.0)*1.6
 		state.value=clampi(roundi(value),0,100)
 		var occupancy:=float(people)/maxi(1,cap)

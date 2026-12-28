@@ -240,7 +240,7 @@ func _capacity(city,schools:bool)->Dictionary:
 		var workers:=int(staff.get(id,0))
 		if not f.active or workers==0:continue
 		if schools:result[id]=mini(int(f.capacity),workers*15)
-		else:result[id]=maxi(1,workers/2)
+		else:result[id]=mini(int(f.get("fleet",2)),maxi(1,workers/2))
 	return result
 func _daily(city,slot:int)->void:
 	var d=city.demography
@@ -276,9 +276,12 @@ func _incidents(city,slot:int)->void:
 	for h in d.households.values():
 		for p in h.members:persons[int(p.id)]={"p":p,"home":str(h.home)}
 	var capacity:=_capacity(city,false)
-	for t in incidents:
-		if bool(t.get("dispatched",false)) and not str(t.facility).is_empty():
-			capacity[t.facility]=maxi(0,int(capacity.get(t.facility,0))-1)
+	for car in city.cars:
+		if str(car.get("vehicle_type","")) in ["health","fire","security"]:
+			var depot:String=str(car.get("service_origin",""))
+			if not depot.is_empty():capacity[depot]=maxi(0,int(capacity.get(depot,0))-1)
+	# Earliest deadlines first; remove backwards without invalidating indexes.
+	incidents.sort_custom(func(a,b):return int(a.get("due",0))>int(b.get("due",0)))
 	for i in range(incidents.size()-1,-1,-1):
 		var t:Dictionary=incidents[i]
 		var member:Dictionary=persons.get(int(t.get("person",-1)),{})

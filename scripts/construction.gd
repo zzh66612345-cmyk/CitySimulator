@@ -34,6 +34,8 @@ const BUILD_TYPES:={
 	"crematorium":CIVIC_DATA.TYPES["crematorium"],
 	"cemetery":CIVIC_DATA.TYPES["cemetery"],
 	"incinerator":CIVIC_DATA.TYPES["incinerator"],
+	"waste_recovery":CIVIC_DATA.TYPES["waste_recovery"],
+	"waste_transfer":CIVIC_DATA.TYPES["waste_transfer"],
 	"landfill":CIVIC_DATA.TYPES["landfill"],
 	"national_library":CIVIC_DATA.TYPES["national_library"],
 	"university":CIVIC_DATA.TYPES["university"],
@@ -194,6 +196,7 @@ var vehicle_batches:Dictionary={}
 var access_visual:Node3D
 var parking_slots:Dictionary={}
 var slots_by_lot:Dictionary={}
+var service_slots_by_lot:Dictionary={}
 var parking_owner:Dictionary={}
 var traffic_gateway_cursor:=0
 var resident_cars_seeded:=false
@@ -285,7 +288,7 @@ func select_tool(id:String)->void:
 	if not is_road_tool():road_structure="surface";tunnel_overlay.hide()
 	inspected_plot="";inspected_manual=-1;inspected_person=-1
 	zone_pending.clear();zone_active=false;zone_last=null
-	zone_visual.visible=not is_zone_tool()
+	zone_visual.visible=true
 	clear_draft(false)
 	_update_committed_grid()
 	anchor=null
@@ -1381,10 +1384,10 @@ func _city_warning(id:String,kind:String,detail:String)->Dictionary:
 
 func _refresh_city_alerts()->void:
 	var next:Array=[]
-	for id in demography.homes:
+	for id in civic.targets:
 		for kind in ["garbage","death"]:
 			var n:int=civic.waiting_at(str(id),kind)
-			if n<=0:continue
+			if n<=0 or (kind=="garbage" and n<8):continue
 			var status:="等待设施或合法往返路线"
 			for o in civic.orders:
 				if o.home==id and o.kind==kind and o.phase=="outbound":status="服务车辆正在前往";break
@@ -1402,6 +1405,9 @@ func _refresh_city_alerts()->void:
 		if not bool(urban.property[id].get("abandoned",false)):continue
 		var w:=_city_warning(str(id),"abandoned","建筑已废弃 · 改善需求与公共服务，或拆除重建")
 		if not w.is_empty():next.append(w)
+	next.sort_custom(func(a,b):
+		var priority:Dictionary={"fire":0,"health":1,"security":2,"death":3,"garbage":4,"abandoned":5}
+		return int(priority.get(a.kind,6))<int(priority.get(b.kind,6)))
 	if next!=city_alerts:city_alerts=next;city_alert_revision+=1
 
 func _shortage_text(id:Variant)->String:
@@ -1499,9 +1505,28 @@ func _find_junctions()->void:
 					var hit=Geometry2D.segment_intersects_segment(a[k],a[k+1],b[m],b[m+1])
 					if hit is Vector2:_junction_add(hit,width,bridge,[i,j])
 
+	# Collect true incident arms, including the two halves of a crossing segment.
+	for j in junctions:
+		var arms:Array=[]
+		for rid in j.roads:
+			var road:Dictionary=roads[rid]
+			var path:Array[Vector2]=paths[rid]
+			for k in range(path.size()-1):
+				var a:Vector2=path[k];var b:Vector2=path[k+1]
+				if Geometry2D.get_closest_point_to_segment(j.p,a,b).distance_to(j.p)>1.6:continue
+				for q in [a,b]:
+					if q.distance_to(j.p)<0.8:continue
+					var direction:Vector2=(q-j.p).normalized()
+					var merged:=false
+					for arm in arms:
+						if direction.dot(arm.dir)>0.98:arm.width=maxf(arm.width,road.width);merged=true;break
+					if not merged:arms.append({"dir":direction,"width":road.width,"highway":ROAD_TYPES[road.kind].highway})
+		j.arms=arms
+		j.through=arms.size()==2 and arms[0].dir.dot(arms[1].dir)<-0.985 and absf(arms[0].width-arms[1].width)<0.1 and arms[0].highway==arms[1].highway
+
 func _near_junction(p:Vector2)->bool:
 	for j in junctions:
-		if p.distance_to(j.p)<float(j.width)*0.70+2:return true
+		if not j.get("through",false) and p.distance_to(j.p)<float(j.width)*0.70+2:return true
 	return false
 
 func _path_normal(path:Array[Vector2],i:int)->Vector2:
@@ -1558,15 +1583,26 @@ func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset
 			indices.append_array(PackedInt32Array([base,base+2,base+1,base+1,base+2,base+3]))
 	_mesh_surface(parent,verts,indices,color,unshaded)
 
-func _junction_disc(p:Vector2,radius:float,color:Color,elevation:float,bridge:bool)->void:
-	var verts:=PackedVector3Array([Vector3(p.x,_road_y(p,bridge)+elevation,p.y)])
-	var indices:=PackedInt32Array()
-	for i in range(33):
-		var angle:=TAU*float(i)/32
-		var q:=p+Vector2(cos(angle),sin(angle))*radius
-		verts.append(Vector3(q.x,_road_y(q,bridge)+elevation,q.y))
-		if i>0:indices.append_array(PackedInt32Array([0,i,i+1]))
-	_mesh_surface(visual,verts,indices,color,false)
+func _junction_patch(j:Dictionary)->void:
+	if j.get("through",false) or j.get("arms",[]).size()<2:return
+	var highway:=true
+	for arm in j.arms:highway=highway and bool(arm.highway)
+	for surface in [false,true]:
+		var pts:=PackedVector2Array()
+		for arm in j.arms:
+			var dir:Vector2=arm.dir;var n:=Vector2(-dir.y,dir.x)
+			var half:float=float(arm.width)*0.5-(1.2 if arm.highway else 1.65) if surface else float(arm.width)*0.5
+			var reach:float=float(j.width)*0.5+0.65
+			for side in [-1.0,1.0]:
+				pts.append(j.p+dir*reach+n*half*float(side))
+		var hull:=Geometry2D.convex_hull(pts)
+		if hull.size()<4:continue
+		var indices:=Geometry2D.triangulate_polygon(hull.slice(0,hull.size()-1))
+		var verts:=PackedVector3Array()
+		for q in hull.slice(0,hull.size()-1):verts.append(Vector3(q.x,_road_y(q,j.bridge)+(0.15 if surface else 0.015),q.y))
+		var color:=Color("#444a4d") if highway else Color("#505658")
+		if not surface:color=Color("#9d9e96") if highway else Color("#b5b4ac")
+		_mesh_surface(visual,verts,indices,color,false)
 
 func _road_draw(d:Dictionary)->void:
 	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),5.0)
@@ -1844,7 +1880,7 @@ func _seed_saved_resident_cars()->void:
 	if resident_cars_seeded:return
 	resident_cars_seeded=true
 	for family in demography.households.values():
-		if parked_registry.size()>=12 or cars.size()>=60:break
+		if parked_registry.size()>=12 or cars.size()>=48:break
 		var lot:=str(family.home);var key:=_find_slot(lot,true)
 		if key.is_empty():continue
 		var slot:Dictionary=parking_slots[key]
@@ -1865,7 +1901,7 @@ func _sync_transit_cars()->void:
 	for car in cars:
 		if car.has("bus_id"):running[car.bus_id]=true
 	for id in urban.lines:
-		if cars.size()>=58:break
+		if cars.size()>=48:break
 		var l:Dictionary=urban.lines[id]
 		if l.kind!="bus" or not l.active or running.has(id) or l.legs.is_empty():continue
 		var leg:Dictionary=l.legs[0]
@@ -1896,7 +1932,7 @@ func _sync_local_traffic()->void:
 		elif c.has("resident") and c.has("parked") and not parking_slots.has(str(c.get("current_slot",""))):_retire_car(i)
 	for trip in demography.pending:
 		var id:=int(trip.members[0].id)
-		if active.has(id) or cars.size()>=60 or float(trip.progress)>=1.0:continue
+		if active.has(id) or cars.size()>=48 or float(trip.progress)>=1.0:continue
 		var home:Dictionary=demography.homes.get(trip.home,{})
 		if home.is_empty() or not home.eligible:continue
 		var key:=""
@@ -1939,7 +1975,7 @@ func _sync_local_traffic()->void:
 	for c in cars:
 		if not c.local:through+=1
 	local_traffic_size=cars.size()-through
-	if through<through_target and cars.size()<60 and not through_routes_cache.is_empty() and traffic_spawn_clock>=2.5:
+	if through<through_target and cars.size()<48 and not through_routes_cache.is_empty() and traffic_spawn_clock>=2.5:
 		for i in range(through_routes_cache.size()):
 			var r:=(traffic_gateway_cursor+i)%through_routes_cache.size()
 			var route:Array=through_routes_cache[r]
@@ -2024,7 +2060,10 @@ func _complete_parking(car:Dictionary,key:String)->void:
 	if car.has("commute"):
 		commuters_finished+=1;car.erase("commute")
 	_park_at_slot(car,key)
-	if car.has("service_order"):civic.arrived(self,int(car.service_order))
+	if car.has("service_order"):
+		if car.get("retire_at_bay",false):
+			for oid in car.get("service_orders",[car.service_order]):civic.arrived(self,int(oid))
+		else:civic.arrived(self,int(car.service_order))
 	if car.has("incident_id"):society.vehicle_arrived(self,int(car.incident_id));car.erase("incident_id")
 
 func _release_junction(car:Dictionary)->void:
@@ -2034,7 +2073,8 @@ func _release_junction(car:Dictionary)->void:
 
 func _retire_car(i:int)->void:
 	var car:Dictionary=cars[i];_release_junction(car)
-	if car.has("service_order"):civic.lost_vehicle(int(car.service_order))
+	if car.has("service_order"):
+		for oid in car.get("service_orders",[car.service_order]):civic.lost_vehicle(int(oid))
 	if car.has("incident_id"):society.vehicle_lost(int(car.incident_id))
 	if car.has("trip"):
 		car.trip.dispatched=false;car.trip.progress=0.0;car.trip.wait=0.0
@@ -2064,8 +2104,17 @@ func _advance_traffic(delta:float)->void:
 			if car.has("return_lot"):
 				car.parked=float(car.parked)+delta
 				if float(car.parked)>=4.0:
-					var source:=str(car.current_slot);var target:=str(car.get("return_slot",""))
-					if not _slot_available(target):target=_find_slot(str(car.return_lot),false)
+					var source:=str(car.current_slot)
+					if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order"):
+						var stop:Dictionary=civic.next_pickup(self,car)
+						if not stop.is_empty() and _begin_departure(car,stop.plan,stop.dest):
+							car.service_order=int(stop.id);car.service_orders.append(int(stop.id));civic.assign_pickup(int(stop.id),int(car.service_orders[0]));continue
+					var target:=str(car.get("return_slot",""))
+					if not _slot_available(target):
+						target=""
+						for bay in service_slots_by_lot.get(str(car.return_lot),[]):
+							if _slot_available(bay):target=bay;break
+					if target.is_empty():target=_find_slot(str(car.return_lot),false)
 					if target.is_empty():target=_find_slot(str(car.return_lot),true,false)
 					if parking_slots.has(source) and not target.is_empty():
 						var a:Dictionary=parking_slots[source];var b:Dictionary=parking_slots[target];var plan:Dictionary=network.parking_commute(int(a.road),a.point,int(b.road),b.point)
@@ -2258,10 +2307,12 @@ func _sync_commuters()->void:
 		if _begin_departure(car,plan,target):
 			car.commute=id;commute_seen[id]=true;commuters_started+=1
 
-func service_plan(source:String,target:String,free_only:bool=true)->Dictionary:
+func service_plan(source:String,target:String,free_only:bool=true,dedicated:bool=true)->Dictionary:
 	var best:Dictionary={}
-	var origins:Array=slots_by_lot.get(source,[])
-	var destinations:Array=slots_by_lot.get(target,[])
+	var origins:Array=service_slots_by_lot.get(source,[]) if dedicated else slots_by_lot.get(source,[])
+	if origins.is_empty():origins=slots_by_lot.get(source,[])
+	var destinations:Array=service_slots_by_lot.get(target,[]) if dedicated else slots_by_lot.get(target,[])
+	if destinations.is_empty():destinations=slots_by_lot.get(target,[])
 	for origin in origins:
 		if not parking_slots.has(origin) or not bool(parking_slots[origin].legal) or (free_only and parking_owner.has(origin)):continue
 		var a:Dictionary=parking_slots[origin]
@@ -2285,8 +2336,8 @@ func _dispatch_sample_trip(source:String,target:String,kind:String,order_id:int=
 	_new_car(int(plan.route[0]),float(plan.start),plan.route,0,true)
 	var car:Dictionary=cars[-1];_park_at_slot(car,origin)
 	if not _begin_departure(car,plan,dest):_retire_car(cars.size()-1);return false
-	car.vehicle_type=kind;car.return_lot=source;car.return_slot=origin;car.service_sample=true
-	if order_id>=0:car.service_order=order_id
+	car.vehicle_type=kind;car.service_origin=source;car.return_lot=source;car.return_slot=origin;car.service_sample=true
+	if order_id>=0:car.service_order=order_id;car.service_orders=[order_id]
 	if incident_id>=0:car.incident_id=incident_id
 	car.color={"taxi":Color("#f2bf4c"),"fire":Color("#ce423b"),"health":Color("#e1e8e5"),"security":Color("#768ea4"),"death":Color("#444b51"),"garbage":Color("#689455")}.get(kind,Color("#709b63"))
 	return true
@@ -2299,7 +2350,7 @@ func _sync_trade_traffic()->void:
 		if trip.mode=="service":
 			if _dispatch_sample_trip(str(trip.source_id),str(trip.target_id),str(trip.service)):budget-=1
 			continue
-		if budget<=0 or cars.size()>=54:break
+		if budget<=0 or cars.size()>=48:break
 		var source:String=str(trip.get("source_id",society.live.get(trip.get("source",""),"")))
 		var target:String=str(trip.get("target_id",society.live.get(trip.get("target",""),"")))
 		var destination:=_find_slot(target,false)
@@ -2377,7 +2428,7 @@ func _redraw_development(redraw_complete:bool=true)->void:
 		_refresh_alert_data()
 		_rebuild_access()
 		update_night_lighting(night_amount)
-	zone_visual.visible=not is_zone_tool()
+	zone_visual.visible=true
 
 func _process(delta:float)->void:
 	if is_instance_valid(urban_view):urban_view.frame(minf(delta,0.1),minf(delta,0.1)*(0.0 if simulation_paused else time_speed))
@@ -2464,7 +2515,7 @@ func _rebuild_access()->void:
 	if not is_instance_valid(access_visual):return
 	for child in access_visual.get_children():access_visual.remove_child(child);child.queue_free()
 	var previous_slots:=parking_slots.duplicate()
-	parking_slots.clear();slots_by_lot.clear();building_access_count=0
+	parking_slots.clear();slots_by_lot.clear();service_slots_by_lot.clear();building_access_count=0
 	var parcels:Dictionary=development.completed_plots()
 	for i in range(buildings.size()):
 		var b:Dictionary=buildings[i]
@@ -2518,6 +2569,20 @@ func _rebuild_access()->void:
 			for side in [-1.0,1.0]:
 				_access_mark(st,p+face*float(side)*1.35-along*2.8,p+face*float(side)*1.35+along*2.8,road)
 				_access_mark(st,p+along*float(side)*2.8-face*1.35,p+along*float(side)*2.8+face*1.35,road)
+		# Independent loading bays are reserved for municipal and emergency vehicles.
+		service_slots_by_lot[str(id)]=[]
+		var depot:bool=CIVIC_DATA.has(plot.kind)
+		var bay_count:=3 if depot else 1
+		for i in range(bay_count):
+			var along:Vector2=layout.along
+			var shift:=(-1.0+float(i))*6.0 if depot else minf(float(layout.width)*0.4,4.5)
+			var p:Vector2=edge-toward*1.8+along*shift
+			var legal:bool=not network.parking_frontage(road,p,false).is_empty() and not network.parking_frontage(road,p,true).is_empty()
+			if not legal:continue
+			var slot:="svc:"+str(id)+"/"+str(i)
+			parking_slots[slot]={"point":p,"road":road,"lot":str(id),"temporary":true,"along":along,"legal":true,"signature":road_signature}
+			service_slots_by_lot[str(id)].append(slot)
+			_access_strip(st,p-toward*1.45,p+toward*1.45,4.4,road,Color("#858b87"))
 	for st in chunks.values():
 		var node:=MeshInstance3D.new();node.mesh=st.commit()
 		var mat:=StandardMaterial3D.new();mat.vertex_color_use_as_albedo=true;mat.roughness=0.98;mat.cull_mode=BaseMaterial3D.CULL_DISABLED
@@ -2756,7 +2821,7 @@ func _register_service_lights(site:Node3D,model:Node3D,index:int,size:Vector2)->
 func update_night_lighting(night:float,refresh_state:bool=true)->void:
 	night_amount=clampf(night,0,1)
 	zone_models.update_windows(demography,night_amount,utilities,refresh_state)
-	manual_window_glow.emission_energy_multiplier=night_amount*3.0
+	manual_window_glow.emission_energy_multiplier=night_amount*0.9
 	manual_window_glow.albedo_color=Color("#4b6c79").lerp(Color("#ffce82"),night_amount)
 	if is_instance_valid(city_lights):city_lights.update(self,night_amount,refresh_state)
 	if not refresh_state:return
@@ -2765,7 +2830,7 @@ func update_night_lighting(night:float,refresh_state:bool=true)->void:
 		var id:="m:%d"%index
 		var home:Dictionary=demography.homes.get(id,{})
 		var residents:int=int(demography.resident_count.get(id,0))
-		var fraction:=clampf(float(residents)/maxi(1,int(home.get("capacity",1)))+0.2,0.0,1.0)
+		var fraction:=clampf(float(residents)/maxi(1,int(home.get("capacity",1)))*0.65,0.0,0.65)
 		var on:bool=residents>0 and not home.is_empty() and bool(home.service[2])
 		for i in range(manual_windows[index].size()):
 			var window:MeshInstance3D=manual_windows[index][i]
@@ -2889,8 +2954,7 @@ func _rebuild()->void:
 	tunnel_overlay.visible=is_road_tool() and road_structure=="tunnel"
 	city_lights.rebuild(self)
 	for j in junctions:
-		_junction_disc(j.p,float(j.width)*0.57,Color("#a6a8a0"),0.04,j.bridge)
-		_junction_disc(j.p,float(j.width)*0.57-1.05,Color("#3a4248"),0.20,j.bridge)
+		_junction_patch(j)
 	for node_id in network.signals:_draw_intersection(node_id)
 	for i in range(roads.size()):_draw_utility_road(i)
 	for wire in power_lines:_draw_power_line(wire)

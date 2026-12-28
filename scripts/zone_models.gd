@@ -419,10 +419,19 @@ func update_windows(demography,night:float,utilities=null,refresh_state:bool=tru
 		var home:Dictionary=demography.homes[id]
 		var count:int=int(demography.resident_count.get(id,0))
 		if count>0 and bool(home.service[2]):
-			state[id]=clampf(float(count)/maxi(1,int(home.capacity))*0.9+0.10,0.14,0.93)
+			state[id]=clampf(float(count)/maxi(1,int(home.capacity))*0.65,0.025,0.65)
 	if utilities!=null:
+		var staff:Dictionary={}
+		for family in demography.households.values():
+			for person in family.members:
+				var job:String=str(person.get("job",""))
+				if not job.is_empty():staff[job]=int(staff.get(job,0))+1
 		for id in finished_kinds:
-			if not str(finished_kinds[id]).begins_with("res") and bool(utilities.zone_service.get(id,[false,false,false])[2]):state[id]=0.8
+			if not str(finished_kinds[id]).begins_with("res") and bool(utilities.zone_service.get(id,[false,false,false])[2]):
+				var workers:int=staff.get(id,0)
+				var cap:int=demography.workplaces.get(id,{}).get("capacity",1)
+				var hours_factor:=0.15 if demography.hour<6.0 or demography.hour>22.0 else 0.65 if str(finished_kinds[id])=="office" and demography.hour>18.0 else 1.0
+				state[id]=clampf(float(workers)/maxi(1,cap)*0.45*hours_factor,0,0.45)
 	if state==window_states:return
 	window_states=state;lit_window_count=0
 	var seen:Dictionary={}

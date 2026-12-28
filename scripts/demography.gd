@@ -250,20 +250,22 @@ func _stats(active_plots:Dictionary)->void:
 	for id in homes:
 		var h:Dictionary=homes[id]
 		if h.eligible and _available_units(id)>0:housing[h.kind].available+=mini(maxi(0,int(vacancy[id])),_available_units(id)*4)
-	var commercial_jobs:=0;var industry_jobs:=0
+	var commercial_jobs:=0;var industry_jobs:=0;var office_jobs:=0
 	for p in workplaces.values():
 		jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
 		if str(p.kind).begins_with("com") or p.kind=="shop":commercial_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
+		elif p.kind=="office":office_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
 		elif not CIVIC_DATA.has(str(p.kind)):industry_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
-	var future_homes:=0;var future_com:=0;var future_ind:=0
+	var future_homes:=0;var future_com:=0;var future_ind:=0;var future_office:=0
 	for p in active_plots.values():
 		if float(p.progress)>=1.0:continue
 		planned_capacity+=_home_capacity(p)
 		if not p.started:continue
 		future_homes+=_home_capacity(p)
 		if str(p.kind).begins_with("com"):future_com+=_job_capacity(p)
-		if p.kind in ["ind_low","office"]:future_ind+=_job_capacity(p)
-	var free_home:=maxi(0,accessible_capacity-total+future_homes)
+		if p.kind=="ind_low":future_ind+=_job_capacity(p)
+		if p.kind=="office":future_office+=_job_capacity(p)
+	var free_home:=maxi(0,accessible_capacity-total+future_homes+roundi(float(maxi(0,capacity-accessible_capacity))*0.35))
 	var r:=clampi(roundi(92.0-float(free_home)*0.9+float(total)*0.11),0,100)
 	var c:=clampi(roundi(32.0+float(total)*0.65-float(commercial_jobs+future_com)*2.1)+market_pressure,0,100)
 	var i:=clampi(roundi(28.0+float(working)*0.8-float(industry_jobs+future_ind)*2.0),0,100)
@@ -276,7 +278,7 @@ func _stats(active_plots:Dictionary)->void:
 		for p in h.members:
 			if int(p.education)>=2 and float(p.age)>=18 and float(p.age)<65:educated+=1
 	var skill:=float(educated)/maxi(1,working)
-	zone_demand={"res_low":clampi(r+10-roundi(urbanization*24),0,100),"res_high":clampi(r-8+roundi(urbanization*25),0,100),"com_low":c,"com_high":clampi(c-10+roundi(urbanization*20),0,100),"ind_low":i,"office":clampi(i-8+roundi(skill*22),0,100)}
+	zone_demand={"res_low":clampi(r+10-roundi(urbanization*24),0,100),"res_high":clampi(r-8+roundi(urbanization*25),0,100),"com_low":c,"com_high":clampi(c-10+roundi(urbanization*20),0,100),"ind_low":i,"office":clampi(roundi(10.0+float(educated)*1.6+float(total)*0.025-float(office_jobs+future_office)*1.7+skill*12),0,100)}
 	satisfaction=roundi(happiness/total) if total>0 else 75
 	average_health=roundi(health/total) if total>0 else 100
 
@@ -330,7 +332,10 @@ func _entry_people(id:String,budget:Dictionary)->int:
 	return 0
 
 func can_start(kind:String)->bool:
-	if zone_demand.has(kind):return int(zone_demand[kind])>12
+	if zone_demand.has(kind):
+		# Starter plots are allowed even before households have arrived.
+		if total==0 and kind.begins_with("res") and capacity<40:return true
+		return int(zone_demand[kind])>12
 	return true
 
 func _day_tick()->void:
@@ -469,13 +474,18 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 	if arrivals_changed:_assign_jobs()
 	_stats(active_plots)
 	tick_clock+=seconds
-	if tick_clock>=2.2 and pending.size()<MAX_ARRIVALS and total+pending_people<MAX_RESIDENTS:
+	var free:=0
+	for id in homes:
+		if homes[id].eligible:free+=maxi(0,int(vacancy.get(id,0)))
+	var limit:=clampi(6+ceili(float(free)/65.0),8,36)
+	var interval:=lerpf(2.2,0.55,clampf(float(free)/320.0,0.0,1.0))
+	if tick_clock>=interval and pending.size()<limit and total+pending_people<MAX_RESIDENTS:
 		tick_clock=0.0
 		var best:=""
 		var score:=-INF
 		var budget:=_migration_budget()
 		for id in homes:
-			if homes[id].eligible and int(vacancy.get(id,0))>0 and _available_units(id)>0 and not arrival_cooldown.has(id) and int(reserved_families.get(id,0))==0 and _entry_people(id,budget)>0:
+			if homes[id].eligible and int(vacancy.get(id,0))>0 and _available_units(id)>0 and not arrival_cooldown.has(id) and int(reserved_families.get(id,0))<clampi(ceili(float(homes[id].units)/14.0),1,3) and _entry_people(id,budget)>0:
 				var rank:=float(vacancy[id])/maxf(1.0,float(homes[id].capacity))*100.0-float(homes[id].route.size())*0.15
 				if rank>score:best=id;score=rank
 		if not best.is_empty():
