@@ -27,12 +27,60 @@ var waste_fraction:Dictionary={}
 var waste_since:Dictionary={}
 var emptying:Dictionary={}
 var targets:Dictionary={}
+var processing_fraction:Dictionary={}
+var priority_targets:Dictionary={}
+var dispatch_cursor:=0
+var failed_dispatch:Dictionary={}
+var last_completed:Array=[]
 const PICKUP_LIMIT:=120
 
 func _storage_key(b:Dictionary)->String:return "%s:%.2f:%.2f"%[b.kind,float(b.x),float(b.z)]
-func remove_building(b:Dictionary)->void:storage.erase(_storage_key(b));emptying.erase(_storage_key(b))
+func remove_building(b:Dictionary)->void:
+	var key:=_storage_key(b)
+	storage.erase(key);emptying.erase(key);processing_fraction.erase(key)
+
+# Old manual IDs are array positions. They must be remapped when a road removes
+# a building, including pending pickups, fractional waste, and transfer origins.
+func remap_manual(mapping:Dictionary)->void:
+	for bucket in [garbage_waiting,death_waiting,waste_fraction,waste_since,priority_targets]:
+		var remapped:Dictionary={}
+		for id in bucket:
+			var key:String=str(id)
+			if key.begins_with("m:"):key=str(mapping.get(key,""))
+			if not key.is_empty():remapped[key]=bucket[id]
+		bucket.clear();bucket.merge(remapped)
+	for i in range(orders.size()-1,-1,-1):
+		var o:Dictionary=orders[i]
+		var id:String=str(o.home)
+		if id.begins_with("m:"):
+			if not mapping.has(id):orders.remove_at(i)
+			else:o.home=mapping[id]
+
+func mark_priority(id:String,active:bool)->void:
+	if active:priority_targets[id]=true
+	else:priority_targets.erase(id)
+
+func facility_index(key:String)->int:
+	for i in facilities:
+		if facilities[i].key==key:return int(i)
+	return -1
+
+func order_status(o:Dictionary)->String:
+	match str(o.get("phase","queued")):
+		"returning":return "已装载 · 返回设施"
+		"outbound":return "车辆正在前往"
+	return str(failed_dispatch.get(int(o.id),"等待可用车辆"))
+
+func _compare_orders(a:Dictionary,b:Dictionary)->bool:
+	var ap:=int(priority_targets.get(str(a.home),false));var bp:=int(priority_targets.get(str(b.home),false))
+	if a.kind=="death":ap+=2
+	if b.kind=="death":bp+=2
+	if ap!=bp:return ap>bp
+	if int(a.get("created",0))!=int(b.get("created",0)):return int(a.get("created",0))<int(b.get("created",0))
+	return int(a.amount)>int(b.amount)
+
 func snapshot()->Dictionary:
-	return {"storage":storage.duplicate(),"garbage":garbage_waiting.duplicate(),"death":death_waiting.duplicate(),"last_day":last_day,"garbage_processed":garbage_processed,"deaths_processed":deaths_processed,"orders":orders.duplicate(true),"order_serial":order_serial,"generation_slot":generation_slot,"waste_treated":waste_treated,"waste_fraction":waste_fraction.duplicate(),"waste_since":waste_since.duplicate(),"emptying":emptying.duplicate()}
+	return {"storage":storage.duplicate(),"garbage":garbage_waiting.duplicate(),"death":death_waiting.duplicate(),"last_day":last_day,"garbage_processed":garbage_processed,"deaths_processed":deaths_processed,"orders":orders.duplicate(true),"order_serial":order_serial,"generation_slot":generation_slot,"waste_treated":waste_treated,"waste_fraction":waste_fraction.duplicate(),"waste_since":waste_since.duplicate(),"emptying":emptying.duplicate(),"processing_fraction":processing_fraction.duplicate(),"priority_targets":priority_targets.duplicate(),"last_completed":last_completed.duplicate(true)}
 func restore(data:Dictionary,day:int)->void:
 	storage=data.get("storage",{}).duplicate();garbage_waiting=data.get("garbage",{}).duplicate();death_waiting=data.get("death",{}).duplicate()
 	orders=data.get("orders",[]).duplicate(true);dispatches.clear()
@@ -41,6 +89,7 @@ func restore(data:Dictionary,day:int)->void:
 		if not order.has("id"):order_serial+=1;order.id=order_serial
 		order.phase="queued";order.erase("fleet_id")
 	generation_slot=int(data.get("generation_slot",-1));waste_treated=int(data.get("waste_treated",0));waste_fraction=data.get("waste_fraction",{}).duplicate();waste_since=data.get("waste_since",{}).duplicate();emptying=data.get("emptying",{}).duplicate()
+	processing_fraction=data.get("processing_fraction",{}).duplicate();priority_targets=data.get("priority_targets",{}).duplicate();last_completed=data.get("last_completed",[]).duplicate(true);failed_dispatch.clear();dispatch_cursor=0
 	last_day=clampi(int(data.get("last_day",day)),1,day);garbage_processed=int(data.get("garbage_processed",0));deaths_processed=int(data.get("deaths_processed",0))
 
 func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
@@ -133,8 +182,9 @@ func rebuild(city,advance:bool=false)->void:
 		for id in demo.death_events:
 			death_waiting[id]=int(death_waiting.get(id,0))+int(demo.death_events[id])
 		demo.death_events.clear()
-	for id in garbage_waiting.keys():
-		if not targets.has(id):garbage_waiting.erase(id)
+	for bucket in [garbage_waiting,waste_fraction,waste_since,priority_targets]:
+		for id in bucket.keys():
+			if not targets.has(id):bucket.erase(id)
 	# Existing bereavement requests remain recorded if the house disappears; assign
 	# them to another occupied property if possible, rather than deleting the count.
 	if not demo.homes.is_empty():
@@ -207,6 +257,10 @@ func settle_orders(city,_slot:int)->void:
 		var valid:=false
 		for f in facilities.values():
 			if f.key==order.facility and f.active:valid=true;break
+		if order.get("transfer",false):
+			var origin:=facility_index(str(order.get("source_key","")))
+			if origin<0:valid=false
+			else:order.home="m:%d"%origin
 		if not valid or (not targets.has(order.home) and not bool(order.get("transfer",false))):
 			if not order.get("transfer",false):_return_waiting(order)
 			orders.remove_at(i);changed=true
@@ -241,17 +295,28 @@ func fleet_tick(city)->void:
 			var run:int=int(o.get("fleet_id",o.id))
 			if not seen.has(run):active[o.facility]=int(active.get(o.facility,0))+1;seen[run]=true
 	# Oldest and largest requests get the first available truck.
-	orders.sort_custom(func(a,b):return int(a.get("created",0))<int(b.get("created",0)) if int(a.get("created",0))!=int(b.get("created",0)) else int(a.amount)>int(b.amount))
+	orders.sort_custom(_compare_orders)
 	var sent:=0;var attempts:=0
+	# Reserve the first half for highest priority. Scan a rotating window with
+	# the remaining attempts, so unreachable orders cannot starve the city.
+	var queued_orders:Array=[]
 	for o in orders:
+		if o.phase=="queued":queued_orders.append(o)
+	var scan:Array=queued_orders.slice(0,8)
+	if queued_orders.size()>8:
+		for j in range(mini(24,queued_orders.size()-8)):
+			scan.append(queued_orders[8+posmod(dispatch_cursor+j,queued_orders.size()-8)])
+		dispatch_cursor+=24
+	for o in scan:
 		if sent>=2 or attempts>=16 or city.cars.size()>=54:break
-		if o.phase!="queued":continue
+		failed_dispatch[int(o.id)]="等待可用车辆"
 		for index in facilities:
 			var f:Dictionary=facilities[index]
 			if f.key!=o.facility or not f.active or int(active.get(o.facility,0))>=int(f.fleet):continue
 			attempts+=1
 			if city._dispatch_sample_trip("m:%d"%int(index),str(o.home),str(o.kind),int(o.id)):
-				o.phase="outbound";o.fleet_id=int(o.id);active[o.facility]=int(active.get(o.facility,0))+1;sent+=1
+				o.phase="outbound";o.fleet_id=int(o.id);active[o.facility]=int(active.get(o.facility,0))+1;sent+=1;failed_dispatch.erase(int(o.id))
+			else:failed_dispatch[int(o.id)]="道路不可达或装卸车位占用"
 			break
 
 func arrived(city,id:int)->void:
@@ -263,7 +328,9 @@ func arrived(city,id:int)->void:
 			var delivered:=0
 			for f in facilities.values():
 				if f.key!=o.facility or not f.active:continue
-				delivered=int(o.amount) if int(f.storage_limit)==0 else mini(int(o.amount),maxi(0,int(f.storage_limit)-int(storage.get(f.key,0))))
+				var amount:=int(o.amount)
+				if o.get("transfer",false):amount=mini(amount,int(storage.get(str(o.get("source_key","")),0)))
+				delivered=amount if int(f.storage_limit)==0 else mini(amount,maxi(0,int(f.storage_limit)-int(storage.get(f.key,0))))
 				if int(f.storage_limit)>0:storage[f.key]=int(storage.get(f.key,0))+delivered
 				break
 			if o.kind=="garbage":
@@ -272,6 +339,10 @@ func arrived(city,id:int)->void:
 					var origin:String=str(o.get("source_key",""))
 					storage[origin]=maxi(0,int(storage.get(origin,0))-delivered)
 			else:deaths_processed+=delivered
+			if delivered>0:
+				last_completed.append({"kind":o.kind,"home":str(o.home),"facility":str(o.facility),"amount":delivered,"slot":generation_slot,"transfer":bool(o.get("transfer",false))})
+				if last_completed.size()>80:last_completed.pop_front()
+			failed_dispatch.erase(id)
 			o.amount=int(o.amount)-delivered
 			if int(o.amount)>0 and not o.get("transfer",false):_return_waiting(o)
 			orders.remove_at(i)
@@ -343,7 +414,7 @@ func _transfer_requests(city)->void:
 		var amount:int=int(storage.get(source.key,0))
 		for o in orders:
 			if o.get("source_key","")==source.key:amount-=int(o.amount)
-		if amount<15:continue
+		if amount<=0 or (amount<15 and not emptying.get(source.key,false)):continue
 		var best:Dictionary={};var target_id:="m:%d"%int(source_index)
 		for i in facilities:
 			var dest:Dictionary=facilities[i]
@@ -369,7 +440,10 @@ func day_tick(city)->void:
 	_generate(city,hours)
 	for f in facilities.values():
 		if f.active and int(f.processing)>0:
-			var treated:=mini(int(storage.get(f.key,0)),ceili(float(f.processing)*hours/24.0))
+			var available:=float(processing_fraction.get(f.key,0.0))+float(f.processing)*hours/24.0
+			var whole:=floori(available+0.000001)
+			processing_fraction[f.key]=maxf(0.0,available-whole)
+			var treated:=mini(int(storage.get(f.key,0)),whole)
 			if treated>0:storage[f.key]=int(storage.get(f.key,0))-treated;waste_treated+=treated
 	rebuild(city,true)
 	_transfer_requests(city)

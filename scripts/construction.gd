@@ -207,6 +207,11 @@ var road_signature:=-1
 var through_routes_cache:Array=[]
 var through_target:=0
 var traffic_spawn_clock:=0.0
+const VEHICLE_NAMES:={"sedan":"家用轿车","suv":"越野车","van":"厢式客货车","truck":"货运卡车","bus":"公交车","taxi":"出租车","garbage":"垃圾清运车","health":"救护车","fire":"消防车","security":"警车","death":"殡葬接运车"}
+var followed_vehicle:=-1
+var route_visual:MeshInstance3D
+var route_visual_signature:=-1
+var planned_service_routes:Dictionary={}
 
 
 func _ready()->void:
@@ -922,6 +927,7 @@ func place_road_path(path:Array[Vector2],kind:String,structure:String="surface")
 # Manual building IDs are indexed in older saves. Shift only surviving IDs,
 # never accidentally transfer residents/jobs to a different building.
 func _remap_manual_ids(mapping:Dictionary)->void:
+	civic.remap_manual(mapping)
 	for id in demography.households.keys():
 		var family:Dictionary=demography.households[id]
 		var home:=str(family.home)
@@ -1384,13 +1390,15 @@ func _city_warning(id:String,kind:String,detail:String)->Dictionary:
 
 func _refresh_city_alerts()->void:
 	var next:Array=[]
+	var en_route:Dictionary={}
+	for o in civic.orders:
+		if o.phase=="outbound":en_route[str(o.home)+":"+str(o.kind)]=true
 	for id in civic.targets:
 		for kind in ["garbage","death"]:
 			var n:int=civic.waiting_at(str(id),kind)
 			if n<=0 or (kind=="garbage" and n<8):continue
 			var status:="等待设施或合法往返路线"
-			for o in civic.orders:
-				if o.home==id and o.kind==kind and o.phase=="outbound":status="服务车辆正在前往";break
+			if en_route.has(str(id)+":"+kind):status="服务车辆正在前往"
 			var capacity:int=civic.summary.get(kind,{}).get("capacity",0)
 			if capacity<=0:status="无可用设施，请建设或扩容"+("垃圾站" if kind=="garbage" else "墓地或火葬场")
 			var w:=_city_warning(str(id),kind,("垃圾积压 %d 单位"%n if kind=="garbage" else "待接运 %d 人"%n)+" · "+status)
@@ -1725,6 +1733,101 @@ func _draw_intersection(node_id:int)->void:
 			lens.visible=network.signal_state(node_id,direction,traffic_clock)==k if k==1 else network.signal_state(node_id,direction,traffic_clock)==(2 if k==2 else 0)
 		signal_heads.append({"node":node_id,"dir":direction,"road":arm.road,"pole":pole,"red":lamps[0],"amber":lamps[1],"green":lamps[2]})
 
+func vehicle_by_id(id:int)->Dictionary:
+	for car in cars:
+		if is_instance_valid(car.body) and car.body.get_instance_id()==id:return car
+	return {}
+
+func vehicle_details(car:Dictionary)->Dictionary:
+	if car.is_empty():return {}
+	var kind:String=str(car.get("vehicle_type","sedan"))
+	var description:String="过境交通" if not car.local else "城市出行"
+	if car.has("arrival"):description="家庭迁入"
+	elif car.has("commute"):description="居民通勤"
+	elif car.has("bus_id"):description="公共交通"
+	elif car.get("service_sample",false):description="公共服务"
+	elif kind=="truck":description="货物配送" if car.local else "过境货运"
+	var destination:=""
+	var key:=str(car.get("target_slot",""))
+	if parking_slots.has(key):destination=lot_name(str(parking_slots[key].lot))
+	elif car.has("bus_id"):destination="公交线路 "+str(car.bus_id)
+	elif not car.local:destination="地图外部"
+	var status:="行驶中"
+	if car.has("parked"):status="停靠装卸" if car.get("service_sample",false) else "已停车"
+	elif car.has("bus_dwell"):status="公交停站"
+	elif car.has("access"):status="进出车位"
+	elif float(car.velocity)<0.5:status="等待通行"
+	var loaded:=0;var requested:=0;var queued:=0
+	for o in civic.orders:
+		if int(o.id) in car.get("service_orders",[]):
+			requested+=int(o.amount)
+			if o.phase=="returning":loaded+=int(o.amount)
+			else:queued+=1
+	var remaining:=0.0
+	for j in range(int(car.route_pos),car.route.size()):
+		var edge_id:int=int(car.route[j])
+		if edge_id<0 or edge_id>=network.edges.size():continue
+		var edge:Dictionary=network.edges[edge_id]
+		var start:float=float(car.distance) if j==int(car.route_pos) else 0.0
+		var end:float=float(car.get("destination",edge.length)) if j==car.route.size()-1 else float(edge.length)
+		remaining+=maxf(0.0,end-start)
+	return {"name":VEHICLE_NAMES.get(kind,kind),"purpose":description,"status":status,"speed":roundi(float(car.velocity)*3.6),"destination":destination,"remaining":roundi(remaining),"loaded":loaded,"requested":requested,"queued":queued}
+
+func road_details(id:int)->Dictionary:
+	if id<0 or id>=roads.size():return {}
+	var moving:=0;var waiting:=0;var speed:=0.0
+	for car in cars:
+		if car.has("parked") or car.has("access"):continue
+		if int(car.edge)<0 or int(car.edge)>=network.edges.size() or int(network.edges[car.edge].road)!=id:continue
+		moving+=1;speed+=float(car.velocity)
+		if float(car.velocity)<3.0:waiting+=1
+	var r:Dictionary=roads[id]
+	var buildings_count:=0
+	for z in development.plots.values():
+		if int(z.road)==id:buildings_count+=1
+	for b in buildings:
+		if network.nearest(Vector2(b.x,b.z),float(b.radius)+55,true)==id:buildings_count+=1
+	return {"length":roundi(ROAD_GEOMETRY.length(ROAD_GEOMETRY.points(r))),"lanes":ROAD_TYPES[r.kind].lanes,"limit":108 if str(r.kind).begins_with("highway") else 40,"vehicles":moving,"waiting":waiting,"speed":roundi(speed*3.6/maxi(1,moving)),"buildings":buildings_count,"width":r.width}
+
+func stop_vehicle_follow()->void:
+	followed_vehicle=-1;route_visual_signature=-1
+	if is_instance_valid(route_visual):route_visual.queue_free()
+	route_visual=null
+
+# One low-cost surface mesh marks the remaining route. Updated only when the
+# vehicle changes edges or gets a new destination; never edits the road itself.
+func update_follow_route(car:Dictionary)->void:
+	var sig:=hash([car.route,car.route_pos,car.get("destination",-1),car.get("parked",-1)>=0])
+	if sig==route_visual_signature:return
+	route_visual_signature=sig
+	if is_instance_valid(route_visual):route_visual.queue_free()
+	route_visual=null
+	if car.has("parked") or car.route.is_empty():return
+	var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var count:=0
+	for j in range(int(car.route_pos),car.route.size()):
+		var id:=int(car.route[j])
+		if id<0 or id>=network.edges.size():continue
+		var e:Dictionary=network.edges[id];var r:Dictionary=roads[e.road]
+		if r.get("structure","surface")=="tunnel":continue
+		var a:Vector2=network.nodes[e.a];var b:Vector2=network.nodes[e.b]
+		var start:float=0.0
+		var finish:float=float(car.get("destination",e.length))/maxf(0.1,float(e.length)) if j==car.route.size()-1 else 1.0
+		var right:=Vector2(-(b-a).y,(b-a).x).normalized()*1.25
+		var aa:=a.lerp(b,start);var bb:=a.lerp(b,clampf(finish,0,1))
+		if aa.distance_to(bb)<0.1:continue
+		var steps:=maxi(1,ceili(aa.distance_to(bb)/12.0))
+		for k in range(steps):
+			var pa:=aa.lerp(bb,float(k)/steps);var pb:=aa.lerp(bb,float(k+1)/steps)
+			for q in [pa-right,pb-right,pb+right,pa-right,pb+right,pa+right]:
+				st.add_vertex(Vector3(q.x,_road_y(q,r.bridge,r)+0.55,q.y))
+			count+=1
+	if count==0:return
+	route_visual=MeshInstance3D.new();route_visual.mesh=st.commit()
+	var mat:=_mat(Color("#53d5c4"),true);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
+	route_visual.material_override=mat;route_visual.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(route_visual)
+
 func _new_car(edge_id:int,distance:float,route:Array,route_pos:int,local:bool)->void:
 	var body:=Node3D.new();traffic_visual.add_child(body)
 	var colors:=[Color("#d8dedc"),Color("#466c93"),Color("#ae654c"),Color("#d3ad66"),Color("#9ca7ad"),Color("#557063")]
@@ -1748,7 +1851,10 @@ func _prepare_traffic_batch()->void:
 	vehicle_batches.body=_make_vehicle_batch(VEHICLE_MODELS.body(),60)
 	vehicle_batches.cabin=_make_vehicle_batch(VEHICLE_MODELS.cabin(),60)
 	vehicle_batches.roof=_make_vehicle_batch(VEHICLE_MODELS.roof(),60)
-	vehicle_batches.commercial=_make_vehicle_batch(BoxMesh.new(),60*18)
+	vehicle_batches.commercial=_make_vehicle_batch(BoxMesh.new(),60*26)
+	vehicle_batches.lamps=_make_vehicle_batch(BoxMesh.new(),60*5)
+	var lamp_mat:StandardMaterial3D=vehicle_batches.lamps.multimesh.mesh.surface_get_material(0)
+	lamp_mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED
 	var tire:=CylinderMesh.new();tire.top_radius=0.5;tire.bottom_radius=0.5;tire.height=1.0;tire.radial_segments=12
 	vehicle_batches.wheel=_make_vehicle_batch(tire,60*4)
 	var hub:=CylinderMesh.new();hub.top_radius=0.5;hub.bottom_radius=0.5;hub.height=1.0;hub.radial_segments=10
@@ -1762,11 +1868,23 @@ func _vehicle_part(batch:MultiMeshInstance3D,index:int,basis:Basis,origin:Vector
 
 func _redraw_traffic_batch()->void:
 	if not is_instance_valid(traffic_batch):return
-	var cursor:=0;var idx:=0;var wheel:=0;var commercial:=0
+	var cursor:=0;var idx:=0;var wheel:=0;var commercial:=0;var lamps:=0
 	for car in cars:
 		if idx>=60 or wheel>=240:break
 		var body:Node3D=car.body;var b:=body.basis.scaled_local(Vector3.ONE*float(car.scale));var p:=body.position;var c:Color=car.color
 		var kind:String=car.get("vehicle_type","sedan")
+		var large:bool=kind in ["bus","truck","fire","garbage","health","death","van","suv"]
+		var half_length:=4.75 if kind=="bus" else (3.15 if kind in ["truck","fire","garbage"] else 2.50 if large else 2.11)
+		var half_width:=0.86 if large else 0.62
+		var light_y:=0.72 if large else 0.70
+		if night_amount>0.28 or (float(car.velocity)<0.5 and not car.has("parked")):
+			for side in [-1.0,1.0]:
+				if night_amount>0.28:
+					_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(side*half_width,light_y,half_length+0.025),Vector3(0.34,0.15,0.05),Color("#fff4c9"));lamps+=1
+				_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(side*half_width,light_y,-half_length-0.025),Vector3(0.30,0.15,0.05),Color("#ff5840") if float(car.velocity)<1.0 else Color("#9f392e"));lamps+=1
+		if kind in ["health","fire","security"] and car.get("service_sample",false) and not car.has("parked"):
+			var flash:=posmod(floori(traffic_clock*3.0),2)
+			_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(0,2.83 if large else 1.64,half_length*0.30 if large else 0.0),Vector3(0.82,0.14,0.28),Color("#ff4a37") if flash==0 else Color("#47acff"));lamps+=1
 		if kind in ["bus","truck","fire","garbage","health","death","van","suv"]:
 			var bus:=kind=="bus";var length:=9.5 if bus else (6.3 if kind in ["truck","fire","garbage"] else 5.0)
 			var height:=2.8 if bus else (1.9 if kind=="suv" else 2.55);var width:=2.45 if bus else (1.95 if kind=="suv" else 2.25)
@@ -1774,7 +1892,10 @@ func _redraw_traffic_batch()->void:
 				_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,0.5,0),Vector3(width,0.8,length),Color("#465257"));commercial+=1
 				_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,1.62,length*0.32),Vector3(width,2.15,length*0.34),c);commercial+=1
 				_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,1.55,-length*0.17),Vector3(width*0.96,2.0,length*0.59),Color("#87918b") if kind=="truck" else c);commercial+=1
-				if kind=="fire":
+				if kind=="truck":
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,1.45,-length*0.48),Vector3(width*0.91,1.73,0.12),Color("#aab2b2"));commercial+=1
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,1.48,-length*0.495),Vector3(0.07,1.65,0.10),Color("#646d70"));commercial+=1
+				elif kind=="fire":
 					for side in [-1.0,1.0]:
 						_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*0.38,2.83,-0.4),Vector3(0.14,0.18,4.7),Color("#bcc4c6"));commercial+=1
 					for z in range(-2,3):
@@ -1786,7 +1907,18 @@ func _redraw_traffic_batch()->void:
 			_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,height-0.05,0),Vector3(width*0.94,0.18,length*0.96),Color("#d3dad7"));commercial+=1
 			_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(0,height*0.70,length*0.5),Vector3(width*0.87,0.92,0.10),Color("#36515f"));commercial+=1
 			for side in [-1.0,1.0]:
-				_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.02),height*0.72,0.50 if bus else length*0.3),Vector3(0.07,0.78,length*0.81 if bus else 1.2),Color("#354e59"));commercial+=1
+				if bus:
+					for window in range(5):
+						_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.02),height*0.72,-3.65+1.79*window),Vector3(0.07,0.83,1.56),Color("#354e59"));commercial+=1
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.04),0.84,0),Vector3(0.08,0.22,length*0.93),Color("#e6e3cc"));commercial+=1
+				else:
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.02),height*0.72,length*0.3),Vector3(0.07,0.78,1.2),Color("#354e59"));commercial+=1
+				if kind in ["health","fire","garbage"]:
+					var stripe:=Color("#d34740") if kind=="health" else Color("#f4e08c") if kind=="fire" else Color("#d7e3c8")
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.035),1.06,-0.28),Vector3(0.06,0.20,length*0.82),stripe);commercial+=1
+				if kind=="health":
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.045),1.62,-0.6),Vector3(0.07,0.24,0.7),Color("#c93a38"));commercial+=1
+					_vehicle_part(vehicle_batches.commercial,commercial,b,p+b*Vector3(side*(width*0.5+0.045),1.62,-0.6),Vector3(0.07,0.72,0.24),Color("#c93a38"));commercial+=1
 				for z in [-length*0.31,length*0.31]:
 					var wp:=p+b*Vector3(side*width*0.46,0.46,z);var wb:=b*Basis(Vector3.FORWARD,PI*0.5)
 					_vehicle_part(vehicle_batches.wheel,wheel,wb,wp,Vector3(0.92,0.38,0.92),Color("#20262a"));_vehicle_part(vehicle_batches.hub,wheel,wb,wp+b*Vector3(side*0.20,0,0),Vector3(0.43,0.04,0.43),Color("#8b989e"));wheel+=1
@@ -1808,6 +1940,7 @@ func _redraw_traffic_batch()->void:
 			_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(float(side)*0.91,1.06,0.58),Vector3(0.23,0.12,0.22),c);cursor+=1
 		_vehicle_part(traffic_batch,cursor,b,p+b*Vector3(0,0.51,2.11),Vector3(0.67,0.16,0.06),Color("#555e60"));cursor+=1;idx+=1
 	vehicle_batches.commercial.multimesh.visible_instance_count=commercial
+	vehicle_batches.lamps.multimesh.visible_instance_count=lamps
 	traffic_batch.multimesh.visible_instance_count=cursor
 	for key in ["body","cabin","roof"]:vehicle_batches[key].multimesh.visible_instance_count=idx
 	for key in ["wheel","hub"]:vehicle_batches[key].multimesh.visible_instance_count=wheel
@@ -2206,7 +2339,9 @@ func _advance_traffic(delta:float)->void:
 				change.progress=minf(1.0,float(change.progress)+delta*0.65)
 				car.lane_blend=lerpf(float(car.lane),float(change.target),smoothstep(0.0,1.0,float(change.progress)))
 				if float(change.progress)>=1.0:car.lane=int(change.target);car.erase("lane_change");car.erase("lane_blend")
-		if wide and (int(car.lane)!=desired or car.has("lane_change")):
+		# Do not brake to a stop just because a lane change is desired early.
+		# Only enforce turn-lane alignment on the immediate junction approach.
+		if wide and (int(car.lane)!=desired or car.has("lane_change")) and next>=0 and end-float(car.distance)<22.0:
 			limit=minf(limit,maxf(float(car.distance),end-4.0))
 		if next>=0 and not junction and not _lane_clear(next,trim_out):limit=minf(limit,maxf(float(car.distance),end-1.0))
 		if next>=0 and (signalized or junction):
@@ -2308,6 +2443,10 @@ func _sync_commuters()->void:
 			car.commute=id;commute_seen[id]=true;commuters_started+=1
 
 func service_plan(source:String,target:String,free_only:bool=true,dedicated:bool=true)->Dictionary:
+	# The non-reserving feasibility queries in service allocation reuse paths
+	# until bay geometry changes. Actual dispatch still evaluates current traffic.
+	var cache_key:=source+">"+target+":"+str(dedicated)
+	if not free_only and planned_service_routes.has(cache_key):return planned_service_routes[cache_key]
 	var best:Dictionary={}
 	var origins:Array=service_slots_by_lot.get(source,[]) if dedicated else slots_by_lot.get(source,[])
 	if origins.is_empty():origins=slots_by_lot.get(source,[])
@@ -2325,6 +2464,9 @@ func service_plan(source:String,target:String,free_only:bool=true,dedicated:bool
 			if back.is_empty():continue
 			var length:float=float(plan.length)+float(back.length)
 			if best.is_empty() or length<float(best.length):best={"origin":origin,"dest":dest,"plan":plan,"length":length}
+	if not free_only:
+		if planned_service_routes.size()>=4096:planned_service_routes.clear()
+		planned_service_routes[cache_key]=best
 	return best
 
 func _dispatch_sample_trip(source:String,target:String,kind:String,order_id:int=-1,incident_id:int=-1)->bool:
@@ -2512,6 +2654,7 @@ func _access_mark(st:SurfaceTool,a:Vector2,b:Vector2,road:int)->void:
 		st.set_color(Color("#c7c8be"));st.set_normal(Vector3.UP);st.add_vertex(Vector3(q.x,_access_height(q,road)+0.065,q.y))
 
 func _rebuild_access()->void:
+	planned_service_routes.clear()
 	if not is_instance_valid(access_visual):return
 	for child in access_visual.get_children():access_visual.remove_child(child);child.queue_free()
 	var previous_slots:=parking_slots.duplicate()
@@ -2926,6 +3069,7 @@ func _rebuild()->void:
 	var parents:Array=[visual,pipe_visual,info_visual,pollution_visual,tunnel_overlay]
 	var preserve:Array=[]
 	if roads_changed:
+		stop_vehicle_follow()
 		if road_signature!=-1:
 			for car in cars:
 				if not car.local:

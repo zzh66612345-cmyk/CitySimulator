@@ -75,6 +75,8 @@ func _initialize() -> void:
 	var pf := FileAccess.open(pack_path,FileAccess.READ)
 	var size := pf.get_length()
 	pf.close()
+	if size>64*1024*1024:
+		push_error("Update exceeds compatible-client size limit");quit(8);return
 	var manifest := {"schema":1,"min_base_code":2,"version_code":code,"version":version,"pack_name":pack_name,"entry":prefix+"main.tscn","bytes":size,"sha256":FileAccess.get_sha256(pack_path)}
 	var meta := FileAccess.open(out.path_join("city-update-v%d.json"%code),FileAccess.WRITE)
 	meta.store_string(JSON.stringify(manifest,"\t"))

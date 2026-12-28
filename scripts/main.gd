@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.18"
+const VERSION := "0.19"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -66,6 +66,9 @@ var update_action: Button
 var current_dialog: Control
 var title_theme: Theme
 var tool_previews:Node
+var follow_panel:PanelContainer
+var follow_label:Label
+var follow_clock:=0.0
 
 func _ready() -> void:
 	var stored := _read_json(SETTINGS_PATH)
@@ -165,6 +168,7 @@ func _clear() -> void:
 		remove_child(interface)
 		interface.queue_free()
 	current_dialog=null
+	follow_panel=null;follow_label=null
 	camera=null
 	terrain=null
 	construction=null
@@ -557,6 +561,7 @@ func _build_measure()->void:
 	root.add_child(road_measure)
 
 func _process(_delta:float)->void:
+	_update_vehicle_follow(_delta)
 	if scene_mode=="game" and is_instance_valid(construction) and not construction.simulation_paused:
 		autosave_elapsed+=_delta
 		sky_elapsed+=_delta
@@ -585,6 +590,7 @@ func _process(_delta:float)->void:
 	road_measure.position=Vector2(clampf(wanted.x-road_measure.size.x*0.5,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-270-road_measure.size.y))
 
 func _select_category(id:String)->void:
+	if id!="browse":_stop_vehicle_follow()
 	selected_category=id
 	if is_instance_valid(camera):
 		camera.browse_mode=id=="browse";camera.cancel_gesture();camera.set_navigation(id=="building")
@@ -831,6 +837,15 @@ func _on_map_tap(screen:Vector2)->void:
 	var p=camera.map_point(screen)
 	if p is Vector2:
 		if construction.tool=="browse":
+			if construction.followed_vehicle>=0:_stop_vehicle_follow()
+			if camera.distance<=320.0:
+				var best_car:Dictionary={};var hit:=20.0
+				for car in construction.cars:
+					var point:Vector3=car.body.position+Vector3.UP*1.0
+					if camera.is_position_behind(point):continue
+					var d:=camera.unproject_position(point).distance_to(screen)
+					if d<hit:hit=d;best_car=car
+				if not best_car.is_empty():show_vehicle_detail(int(best_car.body.get_instance_id()));return
 			var nearest:Dictionary={};var best:=24.0
 			if camera.distance<=260:
 				for a in construction.people.agents.values():
@@ -850,6 +865,9 @@ func _on_map_tap(screen:Vector2)->void:
 		if construction.tool=="browse":
 			if construction.inspected_manual>=0:show_building_detail("m:%d"%construction.inspected_manual)
 			elif not construction.inspected_plot.is_empty():show_building_detail(construction.inspected_plot)
+			elif camera.distance<=500.0:
+				var road:int=construction.network.nearest(p,16.0)
+				if road>=0 and construction.ROAD_GEOMETRY.distance(p,construction.network.road_paths[road])<=float(construction.roads[road].width)*0.5:show_road_detail(road)
 		if construction.history.size()!=before or construction.tool.begins_with("district_"):
 			save_game()
 
@@ -1048,7 +1066,167 @@ func show_civic()->void:
 	col.add_child(_label("垃圾积压 %d · 已收集 %d   |   待殡葬 %d · 已处理 %d"%[service.garbage_backlog,service.garbage_processed,service.death_backlog,service.deaths_processed],17))
 	col.add_child(_label("垃圾实际处理 %d · 未完成服务任务 %d"%[service.waste_treated,service.orders.size()],17))
 	col.add_child(_label("设施需接通道路、水、污水处理和电力",17))
+	col.add_child(_button("服务调度中心",show_dispatch_center))
 	col.add_child(_button("返回",close_dialog))
+
+func _focus_lot(id:String)->void:
+	var z:Dictionary=construction.lot_info(id)
+	if z.is_empty():return
+	_stop_vehicle_follow();camera.focus=Vector3(z.x,0,z.z);camera.distance=130;camera.update_pose();close_dialog()
+
+func show_dispatch_center(page:int=0)->void:
+	var c=construction;var service=c.civic
+	var col:=_new_dialog(800,640)
+	col.add_child(_label("服务调度中心",29))
+	var active:=0;var queued:=0;var returning:=0
+	for o in service.orders:
+		match str(o.phase):
+			"queued":queued+=1
+			"returning":returning+=1
+			_:active+=1
+	col.add_child(_label("等待 %d · 在途 %d · 已装载 %d · 垃圾积压 %d"%[queued,active,returning,service.garbage_backlog],18))
+	var tabs:=HBoxContainer.new();col.add_child(tabs)
+	tabs.add_child(_button("设施车队",show_service_fleets))
+	tabs.add_child(_button("完成记录",show_service_history))
+	tabs.add_child(_button("查看车辆",show_vehicle_list))
+	var items:Array=service.orders.duplicate()
+	items.sort_custom(service._compare_orders)
+	var pages:=maxi(1,ceili(float(items.size())/8.0));page=clampi(page,0,pages-1)
+	if items.is_empty():col.add_child(_label("没有待派发的清运任务。未入队的积压仍会继续申请服务。",18))
+	for o in items.slice(page*8,page*8+8):
+		var id:String=str(o.home)
+		var idx:int=service.facility_index(str(o.facility))
+		var facility:String=c.lot_name("m:%d"%idx) if idx>=0 else "设施不可用"
+		var kind:="转运" if o.get("transfer",false) else ("垃圾" if o.kind=="garbage" else "殡葬")
+		var row:=HBoxContainer.new();col.add_child(row)
+		var label:=_label("%s · %s · %d 单位%s\n%s → %s"%[kind,c.lot_name(id),int(o.amount)," · 优先" if service.priority_targets.has(id) else "",service.order_status(o),facility],17)
+		label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(label)
+		var vehicle_id:=-1
+		for car in c.cars:
+			if int(o.id) in car.get("service_orders",[]):vehicle_id=int(car.body.get_instance_id());break
+		if vehicle_id>=0:
+			var uid:=vehicle_id;row.add_child(_button("跟随",func():_start_vehicle_follow(uid)))
+		else:row.add_child(_button("定位",func():_focus_lot(id)))
+	var pager:=HBoxContainer.new();col.add_child(pager)
+	var prev:=_button("上一页",func():show_dispatch_center(page-1));prev.disabled=page<=0;pager.add_child(prev)
+	pager.add_child(_label("%d / %d"%[page+1,pages],18))
+	var next:=_button("下一页",func():show_dispatch_center(page+1));next.disabled=page>=pages-1;pager.add_child(next)
+	col.add_child(_button("返回游戏",close_dialog))
+
+func show_service_fleets()->void:
+	var c=construction
+	var col:=_new_dialog(780,620);col.add_child(_label("设施车队",29))
+	for index in c.civic.facilities:
+		var f:Dictionary=c.civic.facilities[index]
+		if f.service not in ["garbage","death"]:continue
+		var id:="m:%d"%int(index);var count:=0;var runs:Dictionary={}
+		for o in c.civic.orders:
+			if o.facility!=f.key:continue
+			count+=1
+			if o.phase!="queued":runs[int(o.get("fleet_id",o.id))]=true
+		var row:=HBoxContainer.new();col.add_child(row)
+		var label:=_label("%s · %s\n车队 %d/%d · 任务 %d · 库存 %d/%d"%[c.lot_name(id),f.reason,runs.size(),f.fleet,count,f.stored,f.storage_limit],17)
+		label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(label)
+		row.add_child(_button("详情",func():show_building_detail(id)))
+	col.add_child(_button("返回调度中心",show_dispatch_center))
+
+func show_service_history()->void:
+	var c=construction
+	var col:=_new_dialog(760,620);col.add_child(_label("已完成清运记录",29))
+	col.add_child(_label("只有车辆实际返回并卸载，才会生成完成记录。",18))
+	if c.civic.last_completed.is_empty():col.add_child(_label("暂无已完成记录。",18))
+	for i in range(c.civic.last_completed.size()-1,maxi(-1,c.civic.last_completed.size()-31),-1):
+		var o:Dictionary=c.civic.last_completed[i]
+		var hour:=posmod(int(o.slot),24);var day:=floori(float(o.slot)/24.0)
+		var kind:="垃圾转运" if o.get("transfer",false) else ("垃圾收集" if o.kind=="garbage" else "殡葬接运")
+		col.add_child(_label("第%d天 %02d时 · %s · %d 单位"%[day,hour,kind,int(o.amount)],17))
+	col.add_child(_button("返回调度中心",show_dispatch_center))
+
+func show_vehicle_list(page:int=0)->void:
+	var c=construction
+	var col:=_new_dialog(750,620);col.add_child(_label("车辆与交通",29))
+	var items:Array=c.cars.duplicate()
+	items.sort_custom(func(a,b):return int(b.get("service_sample",false))<int(a.get("service_sample",false)))
+	var pages:=maxi(1,ceili(float(items.size())/9.0));page=clampi(page,0,pages-1)
+	col.add_child(_label("地图中可见车辆 %d · 可点击车辆查看任务和路线"%items.size(),18))
+	for car in items.slice(page*9,page*9+9):
+		var id:int=car.body.get_instance_id()
+		var d:Dictionary=c.vehicle_details(car)
+		var row:=HBoxContainer.new();col.add_child(row)
+		var label:=_label("%s · %s · %d km/h\n%s"%[d.name,d.purpose,d.speed,d.status],18)
+		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(label)
+		row.add_child(_button("详情",func():show_vehicle_detail(id)))
+		row.add_child(_button("跟随",func():_start_vehicle_follow(id)))
+	var pager:=HBoxContainer.new();col.add_child(pager)
+	var prev:=_button("上一页",func():show_vehicle_list(page-1));prev.disabled=page==0;pager.add_child(prev)
+	pager.add_child(_label("%d / %d"%[page+1,pages],18))
+	var next:=_button("下一页",func():show_vehicle_list(page+1));next.disabled=page>=pages-1;pager.add_child(next)
+	col.add_child(_button("交通流量图层",func():close_dialog();_select_category("browse");construction.urban.selected_layer="traffic"))
+	col.add_child(_button("返回游戏",close_dialog))
+
+func show_vehicle_detail(id:int)->void:
+	var car:Dictionary=construction.vehicle_by_id(id)
+	if car.is_empty():notice("车辆已离开地图");return
+	var d:Dictionary=construction.vehicle_details(car)
+	var col:=_new_dialog(620,480);col.add_child(_label(str(d.name),29))
+	col.add_child(_label("用途 · "+str(d.purpose),20))
+	col.add_child(_label("%s · 当前速度 %d km/h"%[d.status,d.speed],20))
+	if not str(d.destination).is_empty():col.add_child(_label("目的地 · "+str(d.destination),19))
+	col.add_child(_label("本段剩余路线 %d 米"%d.remaining,19))
+	if int(d.requested)>0:col.add_child(_label("已装载 %d / %d 单位 · 待停靠 %d"%[d.loaded,d.requested,d.queued],18))
+	col.add_child(_button("跟随车辆与显示路线",func():_start_vehicle_follow(id)))
+	col.add_child(_button("返回游戏",close_dialog))
+
+func _start_vehicle_follow(id:int)->void:
+	var car:Dictionary=construction.vehicle_by_id(id)
+	if car.is_empty():notice("车辆已离开地图");return
+	close_dialog();_select_category("browse");_stop_vehicle_follow()
+	construction.followed_vehicle=id
+	var p:Vector3=car.body.position;camera.focus=p;camera.distance=95;camera.update_pose()
+	follow_panel=_panel(Color(0.035,0.09,0.13,0.91));root.add_child(follow_panel)
+	follow_panel.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	follow_panel.offset_left=-290;follow_panel.offset_right=-14;follow_panel.offset_top=88;follow_panel.offset_bottom=230
+	var col:=VBoxContainer.new();follow_panel.add_child(col)
+	follow_label=_label("",17);col.add_child(follow_label)
+	var buttons:=HBoxContainer.new();col.add_child(buttons)
+	buttons.add_child(_button("详情",func():show_vehicle_detail(id)))
+	buttons.add_child(_button("停止跟随",_stop_vehicle_follow))
+	follow_clock=1.0;_update_vehicle_follow(0)
+
+func _stop_vehicle_follow()->void:
+	if is_instance_valid(construction):construction.stop_vehicle_follow()
+	if is_instance_valid(follow_panel):follow_panel.queue_free()
+	follow_panel=null;follow_label=null
+
+func _update_vehicle_follow(delta:float)->void:
+	if not is_instance_valid(follow_panel) or not is_instance_valid(construction):return
+	if construction.followed_vehicle<0:_stop_vehicle_follow();return
+	var car:Dictionary=construction.vehicle_by_id(construction.followed_vehicle)
+	if car.is_empty():_stop_vehicle_follow();return
+	if is_instance_valid(current_dialog):return
+	var position:Vector3=car.body.position
+	camera.focus.x=lerpf(camera.focus.x,position.x,clampf(delta*5.0,0,1))
+	camera.focus.z=lerpf(camera.focus.z,position.z,clampf(delta*5.0,0,1))
+	camera.update_pose()
+	follow_clock+=delta
+	if follow_clock<0.25:return
+	follow_clock=0.0
+	var d:Dictionary=construction.vehicle_details(car)
+	follow_label.text="%s\n%s · %d km/h\n剩余路线 %d 米"%[d.name,d.status,d.speed,d.remaining]
+	if int(d.requested)>0:follow_label.text+="\n载量 %d / %d"%[d.loaded,d.requested]
+	construction.update_follow_route(car)
+
+func show_road_detail(id:int)->void:
+	var c=construction;var data:Dictionary=c.road_details(id)
+	if data.is_empty():return
+	var r:Dictionary=c.roads[id]
+	var name:String={"road_one":"单行道","road_small":"双车道","road_wide":"四车道","highway_2":"双车道高速","highway_4":"四车道高速"}.get(r.kind,"道路")
+	var col:=_new_dialog(640,470);col.add_child(_label(name,29))
+	col.add_child(_label("长度 %d 米 · 宽度 %.1f 米 · %d 车道"%[data.length,data.width,data.lanes],20))
+	col.add_child(_label("限速 %d km/h · 采样平均 %d km/h"%[data.limit,data.speed],19))
+	col.add_child(_label("当前在途 %d 辆 · 缓行 %d 辆 · 沿街地块 %d"%[data.vehicles,data.waiting,data.buildings],18))
+	col.add_child(_button("查看城市车流量",func():close_dialog();c.urban.selected_layer="traffic"))
+	col.add_child(_button("返回游戏",close_dialog))
 
 func show_finance()->void:
 	var col:=_new_dialog(710,640)
@@ -1799,8 +1977,61 @@ func _test_v18_logistics(c)->void:
 	c.civic.generation_slot=c.demography.day*24+int(c.demography.hour)-2
 	c.civic.day_tick(c)
 	assert(c.civic.waste_treated>treated and int(c.civic.storage.get(rkey,0))<90)
+	_test_v19_dispatch(c,index,recovery,depot_key,rkey,home)
 	c.restore(prior_city)
 	print("CITY_V18_LOGISTICS_OK")
+
+func _test_v19_dispatch(c,depot:int,recovery:int,depot_key:String,rkey:String,home:String)->void:
+	# Emptying mode must be able to remove the final seven units, even when
+	# the regular batching threshold is fifteen.
+	for j in range(c.cars.size()-1,-1,-1):c._retire_car(j)
+	c.civic.orders.clear();c.civic.storage[depot_key]=7;c.civic.storage[rkey]=0
+	c.civic.emptying[depot_key]=true;c.civic.rebuild(c)
+	c.civic._transfer_requests(c)
+	var order:Dictionary={}
+	for o in c.civic.orders:
+		if o.get("source_key","")==depot_key:order=o;break
+	assert(not order.is_empty() and int(order.amount)==7)
+	var oid:=int(order.id)
+	var start_records:int=c.civic.last_completed.size()
+	for j in range(18000):
+		if j%12==0:c.civic.fleet_tick(c)
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		if int(c.civic.storage.get(depot_key,-1))==0:break
+	assert(int(c.civic.storage.get(depot_key,-1))==0,"Final landfill stock never transferred")
+	assert(int(c.civic.storage.get(rkey,0))==7)
+	assert(c.civic.last_completed.size()>start_records)
+	assert(c.civic.last_completed[-1].amount==7)
+	assert(not c.civic.failed_dispatch.has(oid))
+	c.civic.mark_priority(home,true)
+	assert(c.civic._compare_orders({"kind":"garbage","home":home,"created":9,"amount":3},{"kind":"garbage","home":"other","created":1,"amount":99}))
+	var snapshot:Dictionary=c.civic.snapshot()
+	var copy=c.CIVIC.new()
+	copy.restore(snapshot,c.demography.day)
+	assert(copy.priority_targets.has(home) and copy.last_completed==snapshot.last_completed)
+	# Manual building indices may shift when a road demolishes another site.
+	copy.garbage_waiting["m:1"]=4;copy.garbage_waiting["m:2"]=9
+	copy.priority_targets["m:2"]=true;copy.waste_fraction["m:2"]=0.7
+	copy.orders.append({"id":9999,"home":"m:2","kind":"garbage","phase":"queued","amount":8})
+	copy.remap_manual({"m:2":"m:1"})
+	assert(copy.garbage_waiting["m:1"]==9 and not copy.garbage_waiting.has("m:2"))
+	assert(copy.priority_targets.has("m:1") and copy.waste_fraction["m:1"]==0.7)
+	assert(copy.orders[-1].home=="m:1")
+	# Exercise the actual view and generated route geometry, not a mock dialog.
+	assert(c._dispatch_sample_trip("m:%d"%recovery,home,"garbage"))
+	var car:Dictionary=c.cars[-1]
+	var details:Dictionary=c.vehicle_details(car)
+	assert(details.name=="垃圾清运车" and details.remaining>0)
+	var vid:int=car.body.get_instance_id()
+	show_vehicle_detail(vid);close_dialog()
+	_start_vehicle_follow(vid)
+	assert(is_instance_valid(follow_panel) and c.followed_vehicle==vid and is_instance_valid(c.route_visual))
+	_stop_vehicle_follow()
+	assert(c.followed_vehicle<0)
+	show_dispatch_center();close_dialog();show_service_fleets();close_dialog();show_service_history();close_dialog()
+	show_vehicle_list();close_dialog();show_road_detail(0);close_dialog()
+	assert(c.road_details(0).length>0)
+	print("CITY_V19_SERVICE_TRAFFIC_OK")
 
 func _test_v11_growth_touch()->void:
 	var c=construction
@@ -2390,7 +2621,7 @@ func show_management()->void:
 func show_city_dashboard()->void:
 	var col:=_new_dialog(620,540)
 	col.add_child(_label("城市管理",30))
-	for pair in [["人口与家庭",show_population],["财政与电力交易",show_finance],["公共服务",show_civic],["社会与企业",show_society],["建设需求",show_demands],["城市统计",show_stats],["城市管网",show_utility_report]]:
+	for pair in [["人口与家庭",show_population],["财政与电力交易",show_finance],["公共服务",show_civic],["服务调度中心",show_dispatch_center],["车辆与交通",show_vehicle_list],["社会与企业",show_society],["建设需求",show_demands],["城市统计",show_stats],["城市管网",show_utility_report]]:
 		col.add_child(_button(pair[0],pair[1]))
 	col.add_child(_button("返回游戏",close_dialog))
 
@@ -2464,6 +2695,9 @@ func show_building_detail(id:String)->void:
 		col.add_child(_label("入住 %d / %d 人 · 家庭 %d 户 · 幸福度 %d%%"%[c.demography.resident_count.get(id,0),home.capacity,c.demography.family_count.get(id,0),c.demography.home_happiness.get(id,0)],20))
 		col.add_child(_label("垃圾积压 %d · 待殡葬接运 %d"%[c.civic.waiting_at(id,"garbage"),c.civic.waiting_at(id,"death")],19))
 	if home.is_empty() and c.civic.targets.has(id):col.add_child(_label("垃圾积压 %d"%c.civic.waiting_at(id,"garbage"),19))
+	if c.civic.targets.has(id):
+		col.add_child(_button("取消优先清运" if c.civic.priority_targets.has(id) else "设为优先清运",func():
+			c.civic.mark_priority(id,not c.civic.priority_targets.has(id));save_game(true);show_building_detail(id)))
 	var firm:Dictionary=c.society.companies.get(c.society._key(z),{})
 	if not firm.is_empty():col.add_child(_label("就业 %d · 商品 %d · 企业余额 %d"%[c.society.staff.get(id,0),firm.goods,firm.cash],19))
 	if not manual:
