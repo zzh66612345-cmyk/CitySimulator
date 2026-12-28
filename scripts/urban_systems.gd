@@ -278,13 +278,16 @@ func _property_day(city)->bool:
 		var occupancy:=float(people)/maxi(1,cap)
 		var firm:Dictionary=city.society.companies.get(city.society._key(z),{})
 		var failed_firm:=not firm.is_empty() and int(firm.get("closed_until",0))>_now(city)
-		if (not available or failed_firm) and people==0:
+		state.vacancy_days=int(state.get("vacancy_days",0))+1 if people==0 else 0
+		var demanded:int=d.zone_demand.get(z.kind,0)
+		var vacant_too_long:bool=int(state.vacancy_days)>=8 and (demanded<20 or not available or failed_firm)
+		if (not available or failed_firm or vacant_too_long) and people==0:
 			state.bad_days+=1;state.good_days=0
-		elif available and (occupancy>=0.60 or state.abandoned):
+		elif available and (occupancy>=0.60 or (state.abandoned and demanded>=20 and not failed_firm)):
 			state.good_days+=1;state.bad_days=0
 		else:state.good_days=0;state.bad_days=maxi(0,int(state.bad_days)-1)
 		if not state.abandoned and int(state.bad_days)>=5 and people==0:state.abandoned=true;changed=true
-		if state.abandoned and available and int(state.good_days)>=3:state.abandoned=false;state.good_days=0;changed=true
+		if state.abandoned and available and demanded>=20 and not failed_firm and int(state.good_days)>=3:state.abandoned=false;state.good_days=0;changed=true
 		if not state.abandoned and int(state.good_days)>=4 and int(state.value)>=64 and int(state.level)<3:
 			state.level+=1;state.good_days=0;changed=true
 		z.level=int(state.level);z.abandoned=bool(state.abandoned)

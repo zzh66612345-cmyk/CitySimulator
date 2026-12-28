@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.15'
-      GAME_VERSION_CODE: '19'
+      GAME_VERSION: '0.16'
+      GAME_VERSION_CODE: '20'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -38,9 +38,10 @@ jobs:
           mkdir -p build
           touch build/.gdignore
           godot --headless --editor --import --quit 2>&1 | tee build/import.log
-          XDG_DATA_HOME="$(mktemp -d)" timeout 180 godot --headless --path . -- --self-test 2>&1 | tee build/test.log
+          XDG_DATA_HOME="$(mktemp -d)" timeout 280 godot --headless --path . -- --self-test 2>&1 | tee build/test.log
           grep -q CITY_SELF_TEST_OK build/test.log
           grep -q CITY_V15_URBAN_OK build/test.log
+          grep -q CITY_V16_CITY_OK build/test.log
           grep -q CITY_THROUGH_TRAFFIC_OK build/test.log
           grep -q CITY_V08_FACILITIES_OK build/test.log
           grep -q CITY_V09_ECONOMY_COMMUTE_OK build/test.log
@@ -62,30 +63,30 @@ jobs:
           test_data="$(mktemp -d)"
           manifest="$PWD/build/city-update-v${GAME_VERSION_CODE}.json"
           pack="$PWD/build/city-update-v${GAME_VERSION_CODE}.pck"
-          XDG_DATA_HOME="$test_data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-test.log
+          XDG_DATA_HOME="$test_data" timeout 280 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-test.log
           grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-test.log
           grep -q CITY_SELF_TEST_OK build/update-test.log
-          XDG_DATA_HOME="$test_data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-persistence.log
+          XDG_DATA_HOME="$test_data" timeout 280 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-persistence.log
           grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-persistence.log
           installed="$(find "$test_data" -name "city-update-v${GAME_VERSION_CODE}.pck" -print -quit)"
           test -f "$installed"
           printf corrupt > "$installed"
-          XDG_DATA_HOME="$test_data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --self-test 2>&1 | tee build/update-rollback.log
+          XDG_DATA_HOME="$test_data" timeout 280 godot --headless --path "$RUNNER_TEMP/city-base" -- --self-test 2>&1 | tee build/update-rollback.log
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.14 to V0.15 upgrade and old save
+      - name: Verify V0.15 to V0.16 upgrade and old save
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v09" ca842cb72e9d90fd1a343cd0d533e66cace1b4ae
+          git worktree add --detach "$RUNNER_TEMP/city-v09" 92d4a6ce734ad9e071917e580abfbfde6c6f5660
           godot --headless --path "$RUNNER_TEMP/city-v09" --editor --import --quit 2>&1 | tee build/v09-import.log
           mkdir -p "$RUNNER_TEMP/v09-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 18 0.14 "$RUNNER_TEMP/v09-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 19 0.15 "$RUNNER_TEMP/v09-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v18.json" "$RUNNER_TEMP/v09-pack/city-update-v18.pck" 2>&1 | tee build/install-v09.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.14' build/install-v09.log
+          XDG_DATA_HOME="$data" timeout 280 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v19.json" "$RUNNER_TEMP/v09-pack/city-update-v19.pck" 2>&1 | tee build/install-v09.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.15' build/install-v09.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v19.json" "$PWD/build/city-update-v19.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 280 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v20.json" "$PWD/build/city-update-v20.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
       - name: Render preview
@@ -97,7 +98,7 @@ jobs:
           cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png /tmp/city-v10-civic.png /tmp/city-v10-education.png /tmp/city-v10-sanitation.png /tmp/city-v10-services.png /tmp/city-v13-society.png /tmp/city-v13-citizens.png /tmp/city-v14-alert-close.png /tmp/city-v14-alert-district.png /tmp/city-v14-grid.png /tmp/city-v15-transit.png /tmp/city-v15-lines.png /tmp/city-v15-management.png /tmp/city-v15-stats.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.15-Update
+          name: CitySimulator-V0.16-Update
           path: |
             build/city-update-v${{ env.GAME_VERSION_CODE }}.json
             build/city-update-v${{ env.GAME_VERSION_CODE }}.pck
@@ -120,10 +121,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.15-Update
+          name: CitySimulator-V0.16-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.15-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.15)" --notes "城市模拟基础整合：公交、地铁、铁路、出租车、行政区和政策、贷款、办公区、地价升级、环境资源、统计和地形工具。保留旧存档，游戏内更新。轨道交通与服务车辆为有限可视化样本。" release/*
+          gh release create "v0.16-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.16)" --notes "城市信息图层与事件中心、水塔、煤电、电网购售电、分区模型、人口生命周期、实际服务车辆清运任务与建筑废弃。保留旧存档，游戏内更新。仍需手机实测。" release/*

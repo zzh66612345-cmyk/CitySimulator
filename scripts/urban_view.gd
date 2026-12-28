@@ -107,13 +107,43 @@ func _draw_info()->void:
 		for k in city.urban.district_cells:
 			var id:String=city.urban.district_cells[k];var col:Color=COLORS[posmod(int(id)-1,COLORS.size())];col.a=0.26
 			_quad(st,city.urban.center(k),city.urban.CELL*0.5-2.0,col);count+=1
-	elif layer in ["land","pollution","services","education"]:
+	elif layer in ["power","water","sewage"]:
+		var k:int=["water","sewage","power"].find(layer)
+		for i in range(city.roads.size()):
+			var path:Array=city.network.road_paths[i]
+			var pressure:Array=city.utilities.road_pressure[i] if i<city.utilities.road_pressure.size() else [0,0,0]
+			var f:=clampf(float(pressure[k])/2.0,0,1)
+			var c:=Color("#ed735b").lerp(Color("#56cce1") if k==0 else Color("#bc9ee7") if k==1 else Color("#f1d568"),f)
+			c.a=0.82
+			for j in range(path.size()-1):
+				var a:Vector2=path[j];var b:Vector2=path[j+1]
+				_segment(layer_node,Vector3(a.x,_ground(a)+1.8,a.y),Vector3(b.x,_ground(b)+1.8,b.y),float(city.roads[i].width)*0.7,0.12,c)
+		for id in city.development.completed_plots():
+			var z:Dictionary=city.development.plots[id]
+			var serviced:bool=city.utilities.zone_service.get(id,[false,false,false])[k]
+			var c:=Color("#5bd0a5") if serviced else Color("#f27361");c.a=0.45
+			_quad(st,Vector2(z.x,z.z),maxf(7,float(z.width)*0.64),c);count+=1
+	elif layer=="wind":
+		var center:=Vector2(city.city_camera.focus.x,city.city_camera.focus.z)
+		var cell:Vector2=city.urban.center(city.urban.key(center))
+		var direction:Vector2=city.utilities.wind_direction
+		for i in range(-4,5):
+			for j in range(-4,5):
+				var p:Vector2=cell+Vector2(i,j)*float(city.urban.CELL)
+				var b:Vector2=p+direction*45.0*float(city.utilities.wind_factor)
+				_segment(layer_node,Vector3(p.x,_ground(p)+3.0,p.y),Vector3(b.x,_ground(b)+3.0,b.y),2.5,0.3,Color("#97edee"))
+				for side in [-1.0,1.0]:
+					var a:Vector2=b-direction*12+Vector2(-direction.y,direction.x)*side*7
+					_segment(layer_node,Vector3(a.x,_ground(a)+3.0,a.y),Vector3(b.x,_ground(b)+3.0,b.y),2.5,0.3,Color("#97edee"))
+	elif layer in ["land","pollution","services","education","garbage","happiness"]:
 		for id in city.development.completed_plots():
 			var z:Dictionary=city.development.plots[id];var p:=Vector2(z.x,z.z)
 			var f:float=float(city.urban.property.get(id,{}).get("value",40))/100.0 if layer=="land" else city.utilities.air_pollution_at(p)
 			if layer in ["services","education"]:
 				var cover:Dictionary=city.civic.home_service.get(id,{})
 				f=(float(cover.get("primary",0))+float(cover.get("secondary",0))+float(cover.get("higher",0)))/3.0 if layer=="education" else (float(cover.get("health",0))+float(cover.get("security",0)))*0.5
+			if layer=="garbage":f=1.0-clampf(float(city.civic.waiting_at(str(id),"garbage"))/maxf(1.0,float(city.demography.resident_count.get(id,0))*2.0),0,1)
+			elif layer=="happiness":f=float(city.demography.home_happiness.get(id,city.demography.satisfaction))/100.0
 			var col:=Color("#63bd90").lerp(Color("#cc7054"),f) if layer=="pollution" else Color("#d47763").lerp(Color("#52cf8c"),f);col.a=0.43
 			_quad(st,p,maxf(5.0,minf(float(z.width),float(z.depth))*0.5),col);count+=1
 	elif layer in ["ore","fertile","forest"]:
@@ -160,7 +190,7 @@ func frame(delta:float,sim_delta:float)->void:
 	layer_clock+=delta
 	if layer_clock>=0.65:
 		layer_clock=0
-		var sig:=hash([city.urban.selected_layer,city.urban.line_revision,city.urban.line_draft,city.urban.district_cells,city.urban.property,city.urban.traffic,city.civic.home_service,city.urban.key(Vector2(city.city_camera.focus.x,city.city_camera.focus.z))])
+		var sig:=hash([city.urban.selected_layer,city.urban.line_revision,city.urban.line_draft,city.urban.district_cells,city.urban.property,city.urban.traffic,city.civic.home_service,city.city_alert_revision,city.utilities.road_pressure,city.utilities.wind_direction,city.demography.home_happiness,city.urban.key(Vector2(city.city_camera.focus.x,city.city_camera.focus.z))])
 		if layer_signature!=sig:layer_signature=sig;_draw_info()
 	for id in trains:
 		var t:Dictionary=trains[id];var l:Dictionary=city.urban.lines.get(id,{})

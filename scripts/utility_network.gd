@@ -4,7 +4,7 @@ const GEO=preload("res://scripts/road_geometry.gd")
 const SOURCE_CAP:={
 	"pump":Vector3i(900,0,0),"sewage":Vector3i(0,1500,0),"power":Vector3i(0,0,1800),
 	"wind":Vector3i(0,0,450),"diesel":Vector3i(0,0,2400),"intake":Vector3i(1200,0,0),
-	"water_house":Vector3i(600,0,0),"outfall":Vector3i(0,1200,0),"recycling":Vector3i(0,2400,0)
+	"water_house":Vector3i(600,0,0),"water_tower":Vector3i(360,0,0),"coal":Vector3i(0,0,6500),"outfall":Vector3i(0,1200,0),"recycling":Vector3i(0,2400,0)
 }
 const FACILITY_LOAD:={"intake":14,"water_house":18,"outfall":6,"recycling":26}
 var capacity:=Vector3i.ZERO
@@ -37,6 +37,58 @@ var outfall_load:Dictionary={}
 var polluted_groups:Dictionary={}
 var air_pollution_sites:Array=[]
 var manual_water_group:Array[int]=[]
+var electric_parents:Array[int]=[]
+var export_power:=0
+var import_power:=0
+var external_capacity:=0
+var local_generation:=0
+var electric_external:Dictionary={}
+var local_supply:Dictionary={}
+var tank:Dictionary={}
+var tank_hour:=-1
+var tower_charge:Dictionary={}
+var tower_draw:Dictionary={}
+var wind_direction:=Vector2.RIGHT
+
+func e_root(i:int)->int:
+	if i<0 or i>=electric_parents.size():return -1
+	while electric_parents[i]!=i:
+		electric_parents[i]=electric_parents[electric_parents[i]];i=electric_parents[i]
+	return i
+func e_merge(a:int,b:int)->void:
+	var x:=e_root(a);var y:=e_root(b)
+	if x>=0 and y>=0 and x!=y:electric_parents[y]=x
+func e_key(c:int)->String:return "e%d"%e_root(c)
+func snapshot()->Dictionary:return {"tank":tank.duplicate(),"tank_hour":tank_hour}
+func restore(d:Dictionary)->void:tank=d.get("tank",{}).duplicate();tank_hour=int(d.get("tank_hour",-1))
+func _electric_grid(network,roads:Array,lines:Array)->void:
+	electric_parents.clear();electric_external.clear();local_supply.clear()
+	export_power=0;import_power=0;external_capacity=0;local_generation=0
+	var n:=roads.size()
+	for i in range(n+lines.size()):electric_parents.append(i)
+	for i in range(n):e_merge(i,network.component(i))
+	for i in range(lines.size()):
+		var path:=GEO.points(lines[i])
+		if path.size()<2:continue
+		for end in [path[0],path[-1]]:
+			for r in range(n):
+				if GEO.distance(end,network.road_paths[r])<=24:e_merge(n+i,r)
+		for j in range(i):
+			var other:=GEO.points(lines[j])
+			if _near_paths(path,other,12.0):e_merge(n+i,n+j)
+	var road_groups:Dictionary={}
+	for r in range(n):road_groups[e_key(r)]=true
+	for i in range(lines.size()):
+		var path:=GEO.points(lines[i])
+		if path.size()<2 or not road_groups.has(e_key(n+i)):continue
+		for end in [path[0],path[-1]]:
+			if maxf(absf(end.x),absf(end.y))>=2940:
+				var g:=e_key(n+i)
+				electric_external[g]=mini(8000,int(electric_external.get(g,0))+4000)
+	for g in electric_external:
+		external_capacity+=int(electric_external[g])
+		_add(g,int(electric_external[g]));capacity.z+=int(electric_external[g])
+
 
 func _root(i:int)->int:
 	while parents[i]!=i:
@@ -65,9 +117,12 @@ func _add(group:String,value:int)->void:
 	components[group]=int(components.get(group,0))+value
 	remaining[group]=int(remaining.get(group,0))+value
 
-func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true,residents:Dictionary={},workers:Dictionary={})->void:
+func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,types:Dictionary,day:int=1,hour:float=8.0,fuel_available:bool=true,residents:Dictionary={},workers:Dictionary={},power_lines:Array=[])->void:
 	capacity=Vector3i.ZERO;used=Vector3i.ZERO;requested=Vector3i.ZERO;shortage=Vector3i.ZERO;recycled_water=0;wastewater_collected=0;wastewater_treated=0;manual_demand.clear();zone_demand.clear();shortage_causes.clear();road_pressure.clear();components.clear();remaining.clear();road_service.clear();manual_service.clear();zone_service.clear();pipe_power.clear();parents.clear();road_water_group.clear();pipe_groups.clear()
 	facility_state.clear();pollution_sites.clear();water_reserve.clear();sewage_treatment.clear();outfall_load.clear();polluted_groups.clear();manual_water_group.clear();air_pollution_sites.clear()
+	wind_direction=Vector2.from_angle(float(day)*0.31+hour*0.087)
+	tower_charge.clear();tower_draw.clear()
+	_electric_grid(network,roads,power_lines)
 	wind_factor=clampf(0.74+0.18*sin((float(day)*24+hour)*0.27)+0.08*sin(hour*0.93),0.48,1.0)
 	var count:=roads.size()
 	var pipe_paths:Array=[]
@@ -101,14 +156,15 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 	# Build electricity sources first, before utility engines and buildings reserve load.
 	for i in facility_indices:
 		var s:Dictionary=facility_state[i];var kind:String=s.kind
-		if kind not in ["wind","diesel","power"]:continue
+		if kind not in ["wind","diesel","power","coal"]:continue
 		var cap:int=SOURCE_CAP[kind].z
 		if kind=="wind":cap=roundi(float(cap)*wind_factor)
-		if kind=="diesel" and not fuel_available:s.reason="燃料预算不足";continue
+		if kind in ["diesel","coal"] and not fuel_available:s.reason="燃料预算不足";continue
 		if int(s.component)<0:continue
-		capacity.z+=cap
-		_add("e%d"%s.component,cap);s.active=true;s.output=cap;s.reason="运行中"
-		if kind=="diesel":air_pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z})
+		capacity.z+=cap;local_generation+=cap
+		var eg:=e_key(int(s.component));local_supply[eg]=int(local_supply.get(eg,0))+cap
+		_add(eg,cap);s.active=true;s.output=cap;s.reason="运行中"
+		if kind in ["diesel","coal"]:air_pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z,"strength":2.2 if kind=="coal" else 1.0})
 	# Pressure stations unlock finite reserve from the same connected intake.
 	# Capacities are balancing units per simulation cycle, not real-world flow units.
 	for phase in [0,1]:
@@ -133,7 +189,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 				if extra<=0:s.reason="无可加压的取水水源";continue
 			var load:int=FACILITY_LOAD[kind]
 			requested.z+=load
-			if not _consume("e%d"%c,load):s.reason="缺电";shortage.z+=load;continue
+			if not _consume(e_key(c),load):s.reason="缺电";shortage.z+=load;continue
 			used.z+=load;s.load=load;s.active=true;s.reason="运行中"
 			if kind=="intake":
 				_add("w%d"%w,cap.x);capacity.x+=cap.x;s.output=cap.x
@@ -144,6 +200,21 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			else:
 				_add("s%d"%c,cap.y);capacity.y+=cap.y;s.output=cap.y
 				if kind=="recycling":sewage_treatment[c]=int(sewage_treatment.get(c,0))+cap.y
+	var original_water:Dictionary={}
+	var towers:Array=[]
+	for i in facility_indices:
+		var s:Dictionary=facility_state[i]
+		if s.kind!="water_tower" or int(s.water_group)<0:continue
+		var w:int=s.water_group;var group:="w%d"%w
+		var key:="%.2f:%.2f"%[float(buildings[i].x),float(buildings[i].z)]
+		var stock:=clampi(int(tank.get(key,0)),0,1800)
+		var release:=mini(360,stock)
+		if not original_water.has(group):original_water[group]=int(components.get(group,0))
+		_add(group,release);capacity.x+=release
+		s.active=stock>0 or int(original_water[group])>0
+		s.reason="储水与重力供水" if s.active else "等待水源"
+		s.output=release;s.stored=stock;s.storage=1800
+		towers.append({"i":i,"key":key,"group":group,"stock":stock,"release":release})
 	for i in range(pipes.size()):pipe_power.append(int(components.get("w%d"%pipe_groups[i],0))>0)
 	var requests:Array=[]
 	for i in range(buildings.size()):
@@ -201,7 +272,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var c:int=s.component;var w:int=s.water_group
 		var treated:=mini(int(s.output),int(base_flow.get(c,0)))
 		base_flow[c]=int(base_flow.get(c,0))-treated
-		var recovered:=floori(float(treated)*0.72) if s.kind=="recycling" and w>=0 and int(components.get("e%d"%c,0))>0 else 0
+		var recovered:=floori(float(treated)*0.72) if s.kind=="recycling" and w>=0 and int(components.get(e_key(c),0))>0 else 0
 		s.reclaimed=recovered
 		if recovered>0:
 			_add("w%d"%w,recovered);capacity.x+=recovered;recycled_water+=recovered
@@ -214,7 +285,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 			if request.supplied[1]:flow[request.component]=int(flow.get(request.component,0))+mini(need.x,need.y)
 		var supplied:Array=request.supplied
 		var causes:Array=[]
-		var groups:=["w%d"%request.water,"s%d"%request.component,"e%d"%request.component]
+		var groups:=["w%d"%request.water,"s%d"%request.component,e_key(int(request.component))]
 		for k in range(3):
 			if supplied[k]:causes.append("")
 			else:
@@ -242,11 +313,35 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 		var actual:=mini(int(s.output),int(flow.get(c,0)))
 		flow[c]=int(flow.get(c,0))-actual;outfall_load[c]=int(outfall_load.get(c,0))+actual;s.discharge=actual
 		if actual>0:pollution_sites.append({"x":buildings[i].x,"z":buildings[i].z,"amount":actual,"index":i})
+	var clock:=day*24+int(hour)
+	var withdrawn:Dictionary={}
+	var charged:Dictionary={}
+	for t in towers:
+		var s:Dictionary=facility_state[t.i];var group:String=t.group
+		var total_release:=0
+		for other in towers:
+			if other.group==group:total_release+=int(other.release)
+		var base:int=maxi(0,int(components.get(group,0))-total_release)
+		var total_draw:int=int(components.get(group,0))-int(remaining.get(group,0))
+		var available_release:=maxi(0,total_draw-base-int(withdrawn.get(group,0)))
+		var give:=mini(int(t.release),available_release)
+		withdrawn[group]=int(withdrawn.get(group,0))+give
+		var charge:=mini(360,mini(maxi(0,1800-int(t.stock)),maxi(0,base-total_draw-int(charged.get(group,0)))))
+		if give>0:charge=0
+		charged[group]=int(charged.get(group,0))+charge
+		if clock>tank_hour:tank[t.key]=clampi(int(t.stock)+charge-give,0,1800)
+		s.stored=int(tank.get(t.key,t.stock));s.output=give;s.charge=charge;s.active=s.stored>0 or base>0
+	if clock>tank_hour:tank_hour=clock
+	for g in electric_external:
+		var consumed:=int(components.get(g,0))-int(remaining.get(g,0))
+		var local:=int(local_supply.get(g,0))
+		import_power+=mini(int(electric_external[g]),maxi(0,consumed-local))
+		export_power+=mini(int(electric_external[g]),maxi(0,local-consumed))
 	# Road overlays distinguish connection from exhausted service; individual
 	# building flags remain authoritative when a shared component is saturated.
 	for i in range(count):
 		var c:int=network.component(i)
-		var groups:=["w%d"%road_water_group[i],"s%d"%c,"e%d"%c]
+		var groups:=["w%d"%road_water_group[i],"s%d"%c,e_key(c)]
 		var connected:Array=[];var pressure:Array=[]
 		for g in groups:
 			connected.append(int(components.get(g,0))>0)
@@ -255,7 +350,7 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 	for i in range(pipes.size()):pipe_power[i]=int(components.get("w%d"%pipe_groups[i],0))>0
 	for i in facility_indices:
 		var s:Dictionary=facility_state[i];var c:int=s.component;var w:int=s.water_group
-		manual_service[i]=[w>=0 and int(components.get("w%d"%w,0))>0,c>=0 and int(components.get("s%d"%c,0))>0,c>=0 and int(components.get("e%d"%c,0))>0]
+		manual_service[i]=[w>=0 and int(components.get("w%d"%w,0))>0,c>=0 and int(components.get("s%d"%c,0))>0,c>=0 and int(components.get(e_key(c),0))>0]
 	# A downstream intake within the visible contamination reach taints its own water network.
 	for i in facility_indices:
 		var s:Dictionary=facility_state[i]
@@ -269,7 +364,9 @@ func rebuild(network,roads:Array,pipes:Array,buildings:Array,zones:Dictionary,ty
 func air_pollution_at(p:Vector2)->float:
 	var exposure:=0.0
 	for source in air_pollution_sites:
-		exposure+=clampf(1.0-p.distance_to(Vector2(source.x,source.z))/200.0,0,1)
+		var offset:=p-Vector2(source.x,source.z)
+		var range_multiplier:=1.0+maxf(0.0,offset.normalized().dot(wind_direction))*0.8
+		exposure+=clampf(1.0-offset.length()/(200.0*range_multiplier),0,1)*float(source.get("strength",1.0))
 	return clampf(exposure,0,1)
 
 func polluted_road(road:int)->bool:
@@ -294,7 +391,7 @@ func _house_load(people:int)->Vector3i:
 func _allocate(water:int,component:int,demand:Vector3i)->Array:
 	var w:=water>=0 and _consume("w%d"%water,demand.x)
 	var s:=component>=0 and _consume("s%d"%component,demand.y)
-	var e:=component>=0 and _consume("e%d"%component,demand.z)
+	var e:=component>=0 and _consume(e_key(component),demand.z)
 	if w:used.x+=demand.x
 	if s:used.y+=demand.y
 	if e:used.z+=demand.z

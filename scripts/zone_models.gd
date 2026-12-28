@@ -83,6 +83,7 @@ func _block(z:Dictionary,deck:float,center:Vector2,w:float,d:float,h:float,wall:
 
 func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:float=0.0,residential:bool=true)->void:
 	var floors:=clampi(floori(h/3.15),1,15)
+	var glass:=Color("#544b40") if bool(z.get("abandoned",false)) else GLASS
 	var nx:=clampi(floori(w/3.0),1,7)
 	var nz:=clampi(floori(d/3.3),1,6)
 	for f in range(floors):
@@ -90,7 +91,7 @@ func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:flo
 		for side in [-1.0,1.0]:
 			for i in range(nx):
 				var x:=c.x-w*0.5+w*(float(i)+0.5)/nx
-				_part(z,deck,Vector3(x,y,c.y+side*(d*0.5+0.035)),Vector3(minf(1.65,w/nx*0.67),1.25 if residential else 1.8,0.10),GLASS,"detail")
+				_part(z,deck,Vector3(x,y,c.y+side*(d*0.5+0.035)),Vector3(minf(1.65,w/nx*0.67),1.25 if residential else 1.8,0.10),glass,"detail")
 				if residential and (i+int(z.variant))%2==0:
 					_part(z,deck,Vector3(x,y-0.73,c.y+side*(d*0.5+0.13)),Vector3(minf(1.90,w/nx*0.76),0.16,0.30),Color("#c4c6bb"),"detail")
 				if residential and side>0 and f>0 and (i+f+int(z.variant))%3==0:
@@ -98,7 +99,7 @@ func _windows(z:Dictionary,deck:float,c:Vector2,w:float,d:float,h:float,base:flo
 					_part(z,deck,Vector3(x,y-0.33,c.y+d*0.5+1.02),Vector3(minf(2.3,w/nx*0.82),0.72,0.1),Color("#889da4"),"detail")
 			for i in range(nz):
 				var zz:=c.y-d*0.5+d*(float(i)+0.5)/nz
-				_part(z,deck,Vector3(c.x+side*(w*0.5+0.035),y,zz),Vector3(0.10,1.20 if residential else 1.8,minf(1.6,d/nz*0.7)),GLASS,"detail")
+				_part(z,deck,Vector3(c.x+side*(w*0.5+0.035),y,zz),Vector3(0.10,1.20 if residential else 1.8,minf(1.6,d/nz*0.7)),glass,"detail")
 
 func _entry(z:Dictionary,deck:float,w:float,d:float,center:Vector2=Vector2.ZERO)->void:
 	var front:float= center.y+d*0.5
@@ -266,6 +267,12 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 				"res_high":_tower(z,deck,true)
 				"com_high","office":_tower(z,deck,false)
 				"ind_low":_industry(z,deck)
+			if bool(z.get("abandoned",false)):
+				var w:float=float(z.width);var d:float=float(z.depth)
+				# Boarded entrance, weeds and visibly disused frontage.
+				_part(z,deck,Vector3(0,1.05,d*0.31),Vector3(2.6,2.1,0.23),Color("#8a7458"))
+				for side in [-1.0,1.0]:
+					for i in range(3):_shrub(z,deck,side*(w*0.33+0.25),d*(float(i)*0.24-0.25),0.75)
 	for f in footings.values():
 		var node:=MeshInstance3D.new();node.mesh=f.st.commit();node.position=f.chunk
 		var mat:=StandardMaterial3D.new();mat.albedo_color=Color("#85877b");mat.roughness=0.95;mat.cull_mode=BaseMaterial3D.CULL_DISABLED

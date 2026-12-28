@@ -177,6 +177,7 @@ func draw_frame(delta:float,camera,city,network,terrain,_elapsed:float,traffic_c
 		if walking:
 			agent.distance=minf(length,float(agent.distance)+dt*speed);agent.stride=float(agent.stride)+dt*7.0
 		var pos:=a.lerp(b,clampf(float(agent.distance)/maxf(length,0.001),0,1))
+		agent.position=pos
 		var dir:=(b-a).normalized()
 		if walking and float(agent.distance)>=length-0.001:
 			agent.crossing=false;agent.distance=0.0

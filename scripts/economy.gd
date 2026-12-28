@@ -2,7 +2,7 @@ extends RefCounted
 ## Hourly city budget. New and migrated cities start billing at the next hour.
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const RATE_KEYS:=["res","com","ind"]
-const MAINTENANCE:={"pump":5,"sewage":8,"power":10,"wind":5,"diesel":12,"intake":5,"water_house":7,"outfall":4,"recycling":14}
+const MAINTENANCE:={"pump":5,"sewage":8,"power":10,"wind":5,"diesel":12,"intake":5,"water_house":7,"outfall":4,"recycling":14,"water_tower":5,"coal":28}
 var rates:Dictionary={"res":10,"com":10,"ind":10}
 var last_slot:=-1
 var last:Dictionary={}
@@ -32,12 +32,13 @@ func budget(city)->Dictionary:
 		road_cost+=city.network.route_length(city.network.road_paths[i])*(0.014 if str(road.kind).begins_with("highway") else 0.008)*float(road.width)/12.0
 	for pipe in city.pipes:
 		road_cost+=Vector2(float(pipe.a[0]),float(pipe.a[1])).distance_to(Vector2(float(pipe.b[0]),float(pipe.b[1])))*0.004
+	for wire in city.power_lines:road_cost+=float(wire.get("length",0))*0.006
 	var service:=0;var fuel:=0
 	for i in range(city.buildings.size()):
 		var kind:String=city.buildings[i].kind
 		service+=int(MAINTENANCE.get(kind,0))
 		if CIVIC_DATA.has(kind):service+=int(CIVIC_DATA.TYPES[kind].maintenance)
-		if kind=="diesel" and int(city.utilities.facility_state.get(i,{}).get("road",-1))>=0:fuel+=35
+		if kind in ["diesel","coal"] and int(city.utilities.facility_state.get(i,{}).get("road",-1))>=0:fuel+=100 if kind=="coal" else 35
 	var b:Dictionary={"res":roundi(float(d.total)*0.9*float(rates.res)/10.0),"com":roundi(float(commercial)*3.5*float(rates.com)/10.0),"ind":roundi(float(industrial)*4.0*float(rates.ind)/10.0),"roads":ceili(road_cost),"services":service,"fuel":fuel}
 	if not city.society.last.is_empty():
 		b.com=roundi(float(city.society.last.get("commercial_sales",0))*float(rates.com)/100.0)
@@ -54,8 +55,9 @@ func budget(city)->Dictionary:
 		var pol:Dictionary=city.urban.districts[id].policies
 		if pol.get("green",false):b.policy_cost+=3
 		if pol.get("education",false):b.policy_cost+=4
-	b.income=int(b.res)+int(b.com)+int(b.ind)+int(b.transit)
-	b.expenses=int(b.roads)+int(b.services)+fuel+int(b.transit_cost)+int(b.policy_cost)
+	b.power_export=roundi(float(city.utilities.export_power)*0.035);b.power_import=roundi(float(city.utilities.import_power)*0.065)
+	b.income=int(b.res)+int(b.com)+int(b.ind)+int(b.transit)+int(b.power_export)
+	b.expenses=int(b.roads)+int(b.services)+fuel+int(b.transit_cost)+int(b.policy_cost)+int(b.power_import)
 	b.net=int(b.income)-int(b.expenses)
 	return b
 
@@ -71,7 +73,7 @@ func settle(city)->bool:
 		var available:int=city.funds+int(b.income)
 		city.fuel_enabled=available>=int(b.fuel)
 		var fuel_paid:int=int(b.fuel) if city.fuel_enabled else 0
-		var upkeep:int=int(b.roads)+int(b.services)+int(b.transit_cost)+int(b.policy_cost)
+		var upkeep:int=int(b.roads)+int(b.services)+int(b.transit_cost)+int(b.policy_cost)+int(b.power_import)
 		var upkeep_paid:=mini(upkeep,maxi(0,available-fuel_paid))
 		var paid:=fuel_paid+upkeep_paid
 		var missed:int=int(b.expenses)-paid

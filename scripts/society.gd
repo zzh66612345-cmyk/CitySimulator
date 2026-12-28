@@ -9,6 +9,7 @@ var live:Dictionary={}
 var staff:Dictionary={}
 var shipments:Array=[]
 var incidents:Array=[]
+var incident_serial:=0
 var last_hour:=-1
 var last_day:=-1
 var serial:=0
@@ -222,7 +223,12 @@ func _facility(city,home:Dictionary,kind:String,remaining:Dictionary)->String:
 		var id:="m:%d"%int(i)
 		if f.service!=kind or not f.active or int(remaining.get(id,0))<=0 or int(f.component)!=int(home.component):continue
 		var distance:=_point(home).distance_to(f.point)
-		if distance>float(f.reach) or distance>=best:continue
+		if distance>float(f.reach):continue
+		if kind in ["health","security","fire"]:
+			var route:Dictionary=city.service_plan(id,str(home.id),false)
+			if route.is_empty():continue
+			distance=float(route.length)
+		if distance>=best:continue
 		var job:Dictionary=city.demography.workplaces.get(id,{})
 		if job.is_empty() or int(job.commute)<0 or int(job.commute)!=int(home.commute):continue
 		chosen=id;best=distance
@@ -255,7 +261,9 @@ func _daily(city,slot:int)->void:
 					p.school=id;seats[id]-=1;school_counts[stage]=int(school_counts.get(stage,0))+1
 					p.school_days=int(p.school_days)+1
 					if int(p.school_days)>=(24 if city.urban.policy(_point(home),"education") else 30):
-						p.education=maxi(int(p.education),{"primary":1,"secondary":2,"higher":3}[stage]);p.school_days=0
+						var degree:int={"primary":1,"secondary":2,"higher":3}[stage]
+						if degree>int(p.education):d.lifecycle.graduates+=1;d._life_event("毕业",p)
+						p.education=maxi(int(p.education),degree);p.school_days=0
 			if incidents.size()<MAX_INCIDENTS and int(p.sick)==0 and rng.randf()<0.006+maxf(0.0,85.0-float(p.health))*0.0005:
 				p.sick=1;incidents.append({"kind":"health","person":int(p.id),"household":str(h.get("id","")),"point":[home.x,home.z],"due":slot+24,"arrival":-1,"facility":""})
 		if incidents.size()<MAX_INCIDENTS and rng.randf()<0.008:
@@ -269,7 +277,7 @@ func _incidents(city,slot:int)->void:
 		for p in h.members:persons[int(p.id)]={"p":p,"home":str(h.home)}
 	var capacity:=_capacity(city,false)
 	for t in incidents:
-		if int(t.arrival)>slot and not str(t.facility).is_empty():
+		if bool(t.get("dispatched",false)) and not str(t.facility).is_empty():
 			capacity[t.facility]=maxi(0,int(capacity.get(t.facility,0))-1)
 	for i in range(incidents.size()-1,-1,-1):
 		var t:Dictionary=incidents[i]
@@ -277,12 +285,8 @@ func _incidents(city,slot:int)->void:
 		var id:String=str(member.get("home",homes.get(t.get("home_key",""),"")))
 		if not d.homes.has(id):incidents.remove_at(i);continue
 		var home:Dictionary=d.homes[id]
-		if int(t.arrival)>=0 and int(t.arrival)<=slot:
-			var f:Dictionary=city.civic.facilities.get(int(str(t.facility).substr(2)),{})
-			if not f.is_empty() and f.active and f.service==t.kind and str(t.get("facility_key",""))==str(f.key) and int(f.component)==int(home.component):
-				if not member.is_empty():member.p.sick=0;member.p.health=mini(100,int(member.p.health)+12)
-				event_counts[t.kind]=int(event_counts.get(t.kind,0))+1;incidents.remove_at(i);continue
-			t.arrival=-1;t.facility=""
+		if not t.has("id"):incident_serial+=1;t.id=incident_serial;t.dispatched=false
+		t.home=id
 		if int(t.due)<=slot:
 			if not member.is_empty():member.p.sick=0;member.p.health=maxi(15,int(member.p.health)-12);member.p.happy=maxi(0,int(member.p.happy)-10)
 			else:
@@ -290,15 +294,30 @@ func _incidents(city,slot:int)->void:
 					if h.home==id:
 						for p in h.members:p.happy=maxi(0,int(p.happy)-10)
 			event_counts.failed+=1;incidents.remove_at(i);continue
-		if int(t.arrival)>=0:continue
+		if bool(t.get("dispatched",false)):continue
 		var facility:=_facility(city,home,t.kind,capacity)
 		if facility.is_empty():continue
-		var work:Dictionary=d.workplaces[facility]
-		var plan:Dictionary=city.network.commute_route(int(work.road),_point(work),int(home.road),_point(home))
-		if plan.is_empty() or city.network.commute_route(int(home.road),_point(home),int(work.road),_point(work)).is_empty():continue
-		t.facility=facility;t.facility_key=city.civic.facilities[int(facility.substr(2))].key;t.arrival=slot+maxi(1,ceili(float(plan.length)/700.0));capacity[facility]-=1
-		if not member.is_empty():member.p.activity="就医";member.p.destination=facility
-		if delivered_trips.size()<6:delivered_trips.append({"mode":"service","source_id":facility,"target_id":id,"service":t.kind})
+		if city._dispatch_sample_trip(facility,id,str(t.kind),-1,int(t.id)):
+			t.facility=facility;t.dispatched=true;capacity[facility]-=1
+			if not member.is_empty():member.p.activity="等待救援";member.p.destination=facility
+
+func vehicle_arrived(city,id:int)->void:
+	for i in range(incidents.size()):
+		var t:Dictionary=incidents[i]
+		if int(t.get("id",-1))!=id:continue
+		for h in city.demography.households.values():
+			for p in h.members:
+				if int(p.id)==int(t.get("person",-1)):p.sick=0;p.health=mini(100,int(p.health)+12);p.activity="在家"
+		event_counts[t.kind]=int(event_counts.get(t.kind,0))+1;incidents.remove_at(i)
+		return
+
+func vehicle_lost(id:int)->void:
+	for t in incidents:
+		if int(t.get("id",-1))==id:t.dispatched=false
+
+func reset_fleet()->void:
+	for t in incidents:t.dispatched=false;t.arrival=-1
+
 func tick(city)->void:
 	var now:=_now(city)
 	if last_hour<0:reconcile(city)
@@ -317,9 +336,9 @@ func tick(city)->void:
 	reconcile(city)
 
 func snapshot()->Dictionary:
-	return {"companies":companies.duplicate(true),"shipments":shipments.duplicate(true),"incidents":incidents.duplicate(true),"last_hour":last_hour,"last_day":last_day,"last":last.duplicate(),"totals":totals.duplicate(),"school_counts":school_counts.duplicate(),"school_waiting":school_waiting,"event_counts":event_counts.duplicate(),"serial":serial,"rng":str(rng.state)}
+	return {"companies":companies.duplicate(true),"shipments":shipments.duplicate(true),"incidents":incidents.duplicate(true),"incident_serial":incident_serial,"last_hour":last_hour,"last_day":last_day,"last":last.duplicate(),"totals":totals.duplicate(),"school_counts":school_counts.duplicate(),"school_waiting":school_waiting,"event_counts":event_counts.duplicate(),"serial":serial,"rng":str(rng.state)}
 func restore(data:Dictionary)->void:
-	companies=data.get("companies",{}).duplicate(true);shipments=data.get("shipments",[]).duplicate(true);incidents=data.get("incidents",[]).duplicate(true)
+	companies=data.get("companies",{}).duplicate(true);shipments=data.get("shipments",[]).duplicate(true);incidents=data.get("incidents",[]).duplicate(true);incident_serial=int(data.get("incident_serial",0));reset_fleet()
 	last_hour=int(data.get("last_hour",-1));last_day=int(data.get("last_day",-1));last=data.get("last",{}).duplicate();totals=data.get("totals",{}).duplicate()
 	school_counts=data.get("school_counts",{}).duplicate();school_waiting=int(data.get("school_waiting",0));event_counts=data.get("event_counts",{"health":0,"security":0,"fire":0,"failed":0}).duplicate();serial=int(data.get("serial",0))
 	rng.seed=491425

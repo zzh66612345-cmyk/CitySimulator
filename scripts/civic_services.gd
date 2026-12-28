@@ -17,14 +17,22 @@ var security_risk:=0
 var fire_risk:=0
 var orders:Array=[]
 var dispatches:Array=[]
+var order_serial:=0
+var waiting_totals:Dictionary={}
+var fleet_clock:=0
+var retry_index:=0
 
 func _storage_key(b:Dictionary)->String:return "%s:%.2f:%.2f"%[b.kind,float(b.x),float(b.z)]
 func remove_building(b:Dictionary)->void:storage.erase(_storage_key(b))
 func snapshot()->Dictionary:
-	return {"storage":storage.duplicate(),"garbage":garbage_waiting.duplicate(),"death":death_waiting.duplicate(),"last_day":last_day,"garbage_processed":garbage_processed,"deaths_processed":deaths_processed,"orders":orders.duplicate(true)}
+	return {"storage":storage.duplicate(),"garbage":garbage_waiting.duplicate(),"death":death_waiting.duplicate(),"last_day":last_day,"garbage_processed":garbage_processed,"deaths_processed":deaths_processed,"orders":orders.duplicate(true),"order_serial":order_serial}
 func restore(data:Dictionary,day:int)->void:
 	storage=data.get("storage",{}).duplicate();garbage_waiting=data.get("garbage",{}).duplicate();death_waiting=data.get("death",{}).duplicate()
 	orders=data.get("orders",[]).duplicate(true);dispatches.clear()
+	order_serial=int(data.get("order_serial",0))
+	for order in orders:
+		if not order.has("id"):order_serial+=1;order.id=order_serial
+		order.phase="queued"
 	last_day=clampi(int(data.get("last_day",day)),1,day);garbage_processed=int(data.get("garbage_processed",0));deaths_processed=int(data.get("deaths_processed",0))
 
 func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
@@ -36,20 +44,20 @@ func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
 		var f:Dictionary=facilities[id]
 		if not f.active or int(f.remaining)<=0 or int(f.component)!=int(home.component):continue
 		var dist:=position.distance_to(f.point)
-		if dist<=float(f.reach):candidates.append({"id":id,"distance":dist})
+		if dist<=float(f.reach):
+			if advance and f.service in ["garbage","death"]:
+				var plan:Dictionary=city.service_plan("m:%d"%int(id),str(home.id),false)
+				if plan.is_empty():continue
+				dist=float(plan.length)
+			candidates.append({"id":id,"distance":dist})
 	candidates.sort_custom(func(a,b):return float(a.distance)<float(b.distance))
 	for item in candidates:
 		var f:Dictionary=facilities[item.id]
 		var n:=mini(remaining,int(f.remaining))
 		if advance and f.service in ["garbage","death"]:
-			var route:Dictionary=city.network.commute_route(int(f.road),f.point,int(home.road),position)
-			var back:Dictionary=city.network.commute_route(int(home.road),position,int(f.road),f.point)
-			if route.is_empty() or back.is_empty():continue
 			if orders.size()>=6000:break
-			var slot:int=city.demography.day*24+int(city.demography.hour)
-			var duration:=maxi(1,ceili((float(route.get("length",0))+float(back.get("length",0)))/14000.0))
-			orders.append({"home":str(home.id),"facility":str(f.key),"kind":f.service,"amount":n,"due":slot+duration})
-			if dispatches.size()<24:dispatches.append({"source":"m:%d"%int(item.id),"target":str(home.id),"kind":f.service})
+			order_serial+=1
+			orders.append({"id":order_serial,"home":str(home.id),"facility":str(f.key),"kind":f.service,"amount":n,"phase":"queued"})
 		f.remaining=int(f.remaining)-n;f.used=int(f.used)+n;remaining-=n
 		if advance and int(f.storage_limit)>0 and not f.service in ["garbage","death"]:
 			storage[f.key]=int(storage.get(f.key,0))+n
@@ -139,34 +147,100 @@ func rebuild(city,advance:bool=false)->void:
 	garbage_backlog=0;death_backlog=0
 	for n in garbage_waiting.values():garbage_backlog+=int(n)
 	for n in death_waiting.values():death_backlog+=int(n)
+	waiting_totals.clear()
+	for id in garbage_waiting:waiting_totals["garbage:"+str(id)]=int(garbage_waiting[id])
+	for id in death_waiting:waiting_totals["death:"+str(id)]=int(death_waiting[id])
 	for order in orders:
+		if str(order.get("phase","queued"))=="returning":continue
+		var key:String=str(order.kind)+":"+str(order.home)
+		waiting_totals[key]=int(waiting_totals.get(key,0))+int(order.amount)
 		if order.kind=="garbage":garbage_backlog+=int(order.amount)
 		else:death_backlog+=int(order.amount)
 	security_risk=roundi(100.0*(0.85*(1.0-ratio("security"))+0.15*(1.0-ratio("detention")))) if demo.total>0 else 0
 	fire_risk=roundi(100.0*(1.0-ratio("fire"))) if demo.total>0 else 0
 
-func settle_orders(city,slot:int)->void:
+func _return_waiting(order:Dictionary)->void:
+	var waiting:Dictionary=garbage_waiting if order.kind=="garbage" else death_waiting
+	waiting[order.home]=int(waiting.get(order.home,0))+int(order.amount)
+
+func settle_orders(city,_slot:int)->void:
+	# Requeue invalid destinations, never complete a task by elapsed time.
 	var changed:=false
 	for i in range(orders.size()-1,-1,-1):
 		var order:Dictionary=orders[i]
-		if int(order.due)>slot:continue
-		var f:Dictionary={}
-		for state in facilities.values():
-			if state.key==order.facility:f=state;break
-		var n:=int(order.amount);var delivered:=0
-		if not f.is_empty() and f.active and city.demography.homes.has(order.home):
-			var home:Dictionary=city.demography.homes[order.home]
-			if int(home.component)==int(f.component) and not city.network.commute_route(int(home.road),Vector2(home.x,home.z),int(f.road),f.point).is_empty():
-				delivered=n if int(f.storage_limit)==0 else mini(n,maxi(0,int(f.storage_limit)-int(storage.get(f.key,0))))
-				if int(f.storage_limit)>0:storage[f.key]=int(storage.get(f.key,0))+delivered
-		if order.kind=="garbage":
-			garbage_processed+=delivered
-			if n>delivered:garbage_waiting[order.home]=int(garbage_waiting.get(order.home,0))+n-delivered
-		else:
-			deaths_processed+=delivered
-			if n>delivered:death_waiting[order.home]=int(death_waiting.get(order.home,0))+n-delivered
-		orders.remove_at(i);changed=true
+		var valid:=false
+		for f in facilities.values():
+			if f.key==order.facility and f.active:valid=true;break
+		if not valid or not city.demography.homes.has(order.home):
+			_return_waiting(order);orders.remove_at(i);changed=true
 	if changed:rebuild(city,false)
+
+func fleet_tick(city)->void:
+	fleet_clock+=1
+	# A newly connected road or newly built facility may serve yesterday's backlog.
+	# Retry a bounded number of waiting lots without generating new daily rubbish.
+	if fleet_clock%12==0 and (not garbage_waiting.is_empty() or not death_waiting.is_empty()):
+		var candidates:Array=[]
+		for id in garbage_waiting:candidates.append(["garbage",id])
+		for id in death_waiting:candidates.append(["death",id])
+		for j in range(mini(5,candidates.size())):
+			var item:Array=candidates[(retry_index+j)%candidates.size()]
+			var waiting:Dictionary=garbage_waiting if item[0]=="garbage" else death_waiting
+			var home:Dictionary=city.demography.homes.get(item[1],{})
+			if home.is_empty():continue
+			var ids:Array=[]
+			for i in facilities:
+				if facilities[i].service==item[0] and facilities[i].active:ids.append(i)
+			var amount:int=waiting.get(item[1],0)
+			var handled:=_select(city,home,ids,amount,true)
+			if handled>0:
+				if handled>=amount:waiting.erase(item[1])
+				else:waiting[item[1]]=amount-handled
+		retry_index+=5
+		rebuild(city,false)
+	var active:Dictionary={}
+	for o in orders:
+		if o.phase!="queued":active[o.facility]=int(active.get(o.facility,0))+1
+	var sent:=0
+	for o in orders:
+		if sent>=2 or city.cars.size()>=58:break
+		if o.phase!="queued" or int(active.get(o.facility,0))>=2:continue
+		for index in facilities:
+			var f:Dictionary=facilities[index]
+			if f.key!=o.facility or not f.active:continue
+			if city._dispatch_sample_trip("m:%d"%int(index),str(o.home),str(o.kind),int(o.id)):
+				o.phase="outbound";active[o.facility]=int(active.get(o.facility,0))+1;sent+=1
+			break
+
+func arrived(city,id:int)->void:
+	for i in range(orders.size()):
+		var o:Dictionary=orders[i]
+		if int(o.id)!=id:continue
+		if o.phase=="outbound":o.phase="returning"
+		elif o.phase=="returning":
+			var delivered:=0
+			for f in facilities.values():
+				if f.key!=o.facility or not f.active:continue
+				delivered=int(o.amount) if int(f.storage_limit)==0 else mini(int(o.amount),maxi(0,int(f.storage_limit)-int(storage.get(f.key,0))))
+				if int(f.storage_limit)>0:storage[f.key]=int(storage.get(f.key,0))+delivered
+				break
+			if o.kind=="garbage":garbage_processed+=delivered
+			else:deaths_processed+=delivered
+			o.amount=int(o.amount)-delivered
+			if int(o.amount)>0:_return_waiting(o)
+			orders.remove_at(i)
+		rebuild(city,false)
+		return
+
+func lost_vehicle(id:int)->void:
+	for o in orders:
+		if int(o.id)==id:o.phase="queued";return
+
+func reset_fleet()->void:
+	for o in orders:o.phase="queued"
+
+func waiting_at(id:String,kind:String)->int:
+	return int(waiting_totals.get(kind+":"+id,0))
 
 func day_tick(city)->void:
 	settle_orders(city,city.demography.day*24+int(city.demography.hour))

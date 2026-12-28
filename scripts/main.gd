@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.15"
+const VERSION := "0.16"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -44,6 +44,12 @@ var utility_report_button:Button
 var date_status:Label
 var speed_button:Button
 var demand_bars:Array=[]
+var day_progress:ProgressBar
+var pause_button:Button
+var news_button:Button
+var layer_label:Label
+var last_speed:=1
+const LAYERS:=[["none","关闭图层"],["power","电力"],["water","供水"],["sewage","排污"],["garbage","垃圾"],["education","学校"],["happiness","居民幸福度"],["wind","风力与风向"],["traffic","车流量"],["land","地价"],["ore","矿产资源"],["fertile","土地肥力"],["forest","林木资源"],["pollution","污染"],["services","医疗与治安"],["district","行政区"],["transit","公共交通"]]
 var sky_material:ShaderMaterial
 var game_env:Environment
 var game_sun:DirectionalLight3D
@@ -79,6 +85,10 @@ func _ready() -> void:
 		return
 	if "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
+	elif "--v10-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v10_test")
+	elif "--v16-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v16_test")
 	elif "--v15-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v15_test")
 	elif "--v14-test" in OS.get_cmdline_user_args():
@@ -396,24 +406,13 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	top.offset_top=18
 	top.offset_bottom=72
 	root.add_child(top)
-	top.add_child(_button("菜单",pause_menu))
-	var population_button:=_button("人口",show_population)
-	top.add_child(population_button)
-	top.add_child(_button("财政",show_finance))
-	top.add_child(_button("服务",show_civic))
-	top.add_child(_button("社会",show_society))
-	var date_panel:=_panel(Color(0.05,0.13,0.16,0.78))
-	date_status=_label("",17);date_panel.add_child(date_status);top.add_child(date_panel)
-	speed_button=_button("1×",func():construction.cycle_speed();save_game(true))
-	speed_button.custom_minimum_size.x=68;top.add_child(speed_button)
-	var space := Control.new()
-	space.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-	space.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	top.add_child(space)
-	var label := _label("河谷平原  |  6 × 6 公里",20)
-	var p := _panel(Color(0.035,0.09,0.13,0.85))
-	p.add_child(label)
-	top.add_child(p)
+	top.add_child(_button("城市数据",show_layers))
+	top.add_child(_button("城市管理",show_city_dashboard))
+	var stretch:=Control.new();stretch.size_flags_horizontal=Control.SIZE_EXPAND_FILL;stretch.mouse_filter=Control.MOUSE_FILTER_IGNORE;top.add_child(stretch)
+	news_button=_button("城市消息 · 暂无异常",show_news)
+	news_button.custom_minimum_size.x=310;news_button.add_theme_font_size_override("font_size",17)
+	top.add_child(news_button)
+	var right_space:=Control.new();right_space.size_flags_horizontal=Control.SIZE_EXPAND_FILL;right_space.mouse_filter=Control.MOUSE_FILTER_IGNORE;top.add_child(right_space)
 	view_button=_button(_view_text(),func():
 		camera.cycle_view()
 		view_button.text=_view_text()
@@ -425,7 +424,9 @@ func start_game(snapshot: Dictionary, city_data: Dictionary={},new_map:bool=fals
 	camera.view_changed.connect(func():view_button.text=_view_text())
 	var gesture_button:=_button("手势",show_gestures)
 	gesture_button.custom_minimum_size.x=66;top.add_child(gesture_button)
+	top.add_child(_button("设置",pause_menu))
 	_build_toolbar()
+	_build_time_bar()
 	_build_measure()
 	construction.changed.connect(_refresh_construction)
 	_refresh_construction()
@@ -443,7 +444,7 @@ func _icon_button(id:String,title:String,callback:Callable)->Button:
 	b.icon_alignment=HORIZONTAL_ALIGNMENT_CENTER
 	b.expand_icon=true
 	b.add_theme_constant_override("icon_max_width",38)
-	b.custom_minimum_size=Vector2(88,53)
+	b.custom_minimum_size=Vector2(66,53)
 	b.tooltip_text=title
 	return b
 
@@ -452,14 +453,14 @@ func _build_toolbar() -> void:
 	# No full-width dark panel: only the separate buttons and small status pills.
 	toolbar_panel=VBoxContainer.new()
 	toolbar_panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	toolbar_panel.offset_left=12;toolbar_panel.offset_right=-12
+	toolbar_panel.offset_left=248;toolbar_panel.offset_right=-12
 	toolbar_panel.offset_top=-121;toolbar_panel.offset_bottom=-10
 	toolbar_panel.alignment=BoxContainer.ALIGNMENT_END
 	toolbar_panel.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	toolbar_panel.add_theme_constant_override("separation",6)
 	root.add_child(toolbar_panel)
 	city_hud=_panel(Color(0.05,0.13,0.16,0.82))
-	city_hud.position=Vector2(20,103)
+	city_hud.position=Vector2(20,78)
 	var hs:=city_hud.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
 	hs.content_margin_left=9;hs.content_margin_right=9;hs.content_margin_top=5;hs.content_margin_bottom=5
 	city_hud.add_theme_stylebox_override("panel",hs);city_hud.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -474,6 +475,8 @@ func _build_toolbar() -> void:
 		var back:=StyleBoxFlat.new();back.bg_color=Color("#2c3d43");bar.add_theme_stylebox_override("fill",fill);bar.add_theme_stylebox_override("background",back)
 		demand_row.add_child(bar);demand_bars.append(bar)
 	hud_col.add_child(demand_row)
+	var demands:=_button("六类建设需求",show_demands);demands.custom_minimum_size.y=32;demands.add_theme_font_size_override("font_size",15);hud_col.add_child(demands)
+	layer_label=_label("",14);hud_col.add_child(layer_label)
 	utility_report_button=_button("管网状态",show_utility_report);utility_report_button.custom_minimum_size.y=34;utility_report_button.add_theme_font_size_override("font_size",15)
 	hud_col.add_child(utility_report_button);city_hud.add_child(hud_col);root.add_child(city_hud)
 	var status_row:=HBoxContainer.new();status_row.alignment=BoxContainer.ALIGNMENT_CENTER;status_row.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -493,7 +496,7 @@ func _build_toolbar() -> void:
 	var categories:=HBoxContainer.new()
 	categories.alignment=BoxContainer.ALIGNMENT_CENTER
 	categories.mouse_filter=Control.MOUSE_FILTER_IGNORE
-	categories.add_theme_constant_override("separation",8)
+	categories.add_theme_constant_override("separation",5)
 	for pair in [["browse","浏览"],["road","道路"],["water","水系统"],["energy","电力"],["building","分区"],["civic","公共服务"],["education","教育"],["sanitation","垃圾与殡葬"],["transit","公共交通"],["planning","城市管理"],["terrain","地形"]]:
 		var id:String=pair[0]
 		var b:=_icon_button(id,pair[1],func(): _select_category(id))
@@ -504,6 +507,28 @@ func _build_toolbar() -> void:
 		if construction.history.size()!=before:save_game())
 	categories.add_child(undo);toolbar_panel.add_child(categories)
 	_select_category("browse")
+
+func _build_time_bar()->void:
+	var panel:=_panel(Color(0.04,0.10,0.13,0.89))
+	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
+	panel.offset_left=12;panel.offset_right=240;panel.offset_top=-111;panel.offset_bottom=-10
+	root.add_child(panel)
+	var col:=VBoxContainer.new();col.add_theme_constant_override("separation",4);panel.add_child(col)
+	date_status=_label("",16);col.add_child(date_status)
+	day_progress=ProgressBar.new();day_progress.max_value=24;day_progress.show_percentage=false;day_progress.custom_minimum_size=Vector2(185,9)
+	var base:=StyleBoxFlat.new();base.bg_color=Color("#31465a");base.set_corner_radius_all(4)
+	var fill:=StyleBoxFlat.new();fill.bg_color=Color("#e2b96d");fill.set_corner_radius_all(4)
+	day_progress.add_theme_stylebox_override("background",base);day_progress.add_theme_stylebox_override("fill",fill);col.add_child(day_progress)
+	var row:=HBoxContainer.new();col.add_child(row)
+	speed_button=_button("1×",func():
+		last_speed=1+(last_speed%3);construction.time_speed=last_speed;_refresh_construction();save_game(true))
+	speed_button.custom_minimum_size=Vector2(84,33);row.add_child(speed_button)
+	pause_button=_button("暂停",func():
+		if construction.time_speed>0:last_speed=construction.time_speed;construction.time_speed=0
+		else:construction.time_speed=last_speed
+		_refresh_construction();save_game(true))
+	pause_button.custom_minimum_size=Vector2(86,33);row.add_child(pause_button)
+	last_speed=maxi(1,construction.time_speed)
 
 func _build_measure()->void:
 	road_measure=_panel(Color(0.035,0.14,0.16,0.93))
@@ -530,15 +555,21 @@ func _process(_delta:float)->void:
 	var visible:bool=construction.is_road_tool() and construction.draft_path.size()>1 and not is_instance_valid(current_dialog)
 	road_measure.visible=visible
 	if not visible:return
-	var endpoint:Vector2=construction.draft_end
+	var path:Array=construction.draft_path
+	var half:float=float(construction.draft_result.get("length",0))*0.5
+	var endpoint:Vector2=path[0]
+	for i in range(path.size()-1):
+		var a:Vector2=path[i];var b:Vector2=path[i+1];var seg:=a.distance_to(b)
+		if half<=seg:endpoint=a.lerp(b,half/maxf(0.001,seg));break
+		half-=seg;endpoint=b
 	var point:=Vector3(endpoint.x,terrain.surface_height_at(endpoint.x,endpoint.y)+3.0,endpoint.y)
 	if camera.is_position_behind(point):
 		road_measure.hide();return
-	var wanted:=camera.unproject_position(point)+Vector2(16,-58)
+	var wanted:=camera.unproject_position(point)+Vector2(0,-38)
 	measure_label.text="%d 米 · %s %d° · 费用 %d"%[roundi(float(construction.draft_result.get("length",0))),construction.draft_angle_name,construction.draft_angle,int(construction.draft_result.get("cost",0))]
 	road_measure.reset_size()
 	var rect:=get_viewport().get_visible_rect().size
-	road_measure.position=Vector2(clampf(wanted.x,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-270-road_measure.size.y))
+	road_measure.position=Vector2(clampf(wanted.x-road_measure.size.x*0.5,12,rect.x-road_measure.size.x-12),clampf(wanted.y,90,rect.y-270-road_measure.size.y))
 
 func _select_category(id:String)->void:
 	selected_category=id
@@ -548,7 +579,7 @@ func _select_category(id:String)->void:
 	for child in action_row.get_children():action_row.remove_child(child);child.queue_free()
 	action_buttons.clear();action_row.hide()
 	tool_row.visible=id!="browse"
-	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation"] else (-150 if id!="browse" else -88)
+	toolbar_panel.offset_top=-214 if id in ["road","water","energy","civic","education","sanitation","building"] else (-150 if id!="browse" else -88)
 	status_pill.visible=id!="browse"
 	for key in category_buttons:
 		category_buttons[key].set_pressed_no_signal(key==id)
@@ -557,8 +588,8 @@ func _select_category(id:String)->void:
 	var choices:Array=[]
 	match id:
 		"road":choices=[["road_one","单行道"],["road_small","双车道"],["road_wide","四车道"],["highway_2","双道高速"],["highway_4","四道高速"]]
-		"water":choices=[["utility_view","管网"],["intake","取水泵 3500"],["water_house","取水房 4400"],["outfall","排污口 3200"],["recycling","污水回收站 9200"]]
-		"energy":choices=[["utility_view","管网"],["wind","风力发电 4200"],["diesel","柴油发电 7800"]]
+		"water":choices=[["utility_view","管网"],["intake","取水泵 3500"],["water_house","取水房 4400"],["outfall","排污口 3200"],["recycling","污水回收站 9200"],["water_tower","水塔 5200"]]
+		"energy":choices=[["utility_view","管网"],["wind","风力发电 4200"],["diesel","柴油发电 7800"],["coal","燃煤发电 16500"],["power_line","架空电网 7/米"]]
 		"building":choices=[["res_low","低密住宅"],["res_high","高密住宅"],["com_low","低密商业"],["com_high","高密商业"],["ind_low","工业区"],["office","办公区"],["zone_erase","清除"]]
 		"transit":choices=[["transit_bus","公交站点"],["transit_metro","地铁站点"],["transit_rail","铁路站点"]]
 		"planning":choices=[["district_paint","划分行政区"],["district_erase","擦除行政区"]]
@@ -572,17 +603,17 @@ func _select_category(id:String)->void:
 		b.add_theme_font_size_override("font_size",16)
 		b.toggle_mode=true;b.set_meta("tool_id",tool_id)
 		b.tooltip_text=choice[1]
-		if id in ["road","water","energy","civic","education","sanitation"]:
+		if id in ["road","water","energy","civic","education","sanitation","building"]:
 			b.icon=tool_previews.texture_for(tool_id)
 			b.icon_alignment=HORIZONTAL_ALIGNMENT_CENTER
 			b.vertical_icon_alignment=VERTICAL_ALIGNMENT_TOP
 			b.expand_icon=true;b.add_theme_constant_override("icon_max_width",110)
-			b.custom_minimum_size=Vector2(108,99)
+			b.custom_minimum_size=Vector2(92,88) if id=="building" else Vector2(102,91)
 			b.text_overrun_behavior=TextServer.OVERRUN_NO_TRIMMING
 		var small:=b.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
 		small.content_margin_left=9;small.content_margin_right=9
 		small.content_margin_top=7;small.content_margin_bottom=7
-		if id in ["road","water","energy","civic","education","sanitation"]:small.bg_color=Color("#1d3544");small.content_margin_left=7;small.content_margin_right=7
+		if id in ["road","water","energy","civic","education","sanitation","building"]:small.bg_color=Color("#1d3544");small.content_margin_left=7;small.content_margin_right=7
 		if construction.ZONE_TYPES.has(tool_id):
 			small.bg_color=construction.ZONE_TYPES[tool_id].darkened(0.47)
 			small.border_color=construction.ZONE_TYPES[tool_id]
@@ -679,7 +710,7 @@ func _refresh_actions()->void:
 		action_buttons.cancel.disabled=construction.placement_point==null
 		action_buttons.pan.set_pressed_no_signal(camera.navigation)
 	else:
-		toolbar_panel.offset_top=-214 if selected_category in ["road","water","energy","civic","education","sanitation"] else (-150 if selected_category!="browse" else -88)
+		toolbar_panel.offset_top=-214 if selected_category in ["road","water","energy","civic","education","sanitation","building"] else (-150 if selected_category!="browse" else -88)
 
 func style_action(confirm:bool)->StyleBoxFlat:
 	var s:=StyleBoxFlat.new()
@@ -699,7 +730,30 @@ func _refresh_construction()->void:
 	var residents=construction.demography
 	city_status.text="资金 %d · 人口 %d/%d\n就业 %d/%d · 迁入 %d 户\n水 %d/%d  污水 %d/%d  电 %d/%d\n施工 %d · 待建 %d · 完工 %d"%[construction.funds,residents.total,construction.population,residents.employed,residents.working,residents.pending.size(),construction.water_used,construction.water_capacity,construction.sewage_used,construction.sewage_capacity,construction.electricity_used,construction.electricity_capacity,construction.development.active,construction.development.queued,construction.development.finished]
 	if is_instance_valid(date_status):date_status.text="第 %d 天  %02d:%02d"%[residents.day,int(residents.hour),int(fposmod(residents.hour,1.0)*60)]
-	if is_instance_valid(speed_button):speed_button.text="暂停" if construction.time_speed==0 else "%d×"%construction.time_speed
+	if is_instance_valid(speed_button):speed_button.text="%d×"%last_speed if construction.time_speed==0 else "%d×"%construction.time_speed
+	if is_instance_valid(pause_button):pause_button.text="继续" if construction.time_speed==0 else "暂停"
+	if is_instance_valid(day_progress):
+		day_progress.value=residents.hour
+		var fill:=day_progress.get_theme_stylebox("fill") as StyleBoxFlat
+		fill.bg_color=Color("#e2b96d") if residents.hour>=6 and residents.hour<18 else Color("#638ab6")
+	if is_instance_valid(news_button):
+		var n:int=construction.city_alerts.size()+construction.utility_alert_records.size()
+		news_button.text="城市消息 · 暂无异常"
+		if not construction.city_alerts.is_empty():
+			var warning:Dictionary=construction.city_alerts[0]
+			var tag:String={"garbage":"垃圾积压","death":"殡葬待处理","fire":"火情","health":"居民患病","security":"治安事件","abandoned":"房屋废弃"}.get(warning.kind,"服务异常")
+			news_button.text="%s · %s (%d)"%[warning.title,tag,n]
+			news_button.tooltip_text=str(warning.detail)
+		elif n>0:
+			var count:Vector3i=construction.utility_alert_counts
+			news_button.text="管网异常 · %s (%d)"%["缺水" if count.x>0 else "排污不足" if count.y>0 else "缺电",n]
+		news_button.modulate=Color("#ffd7a2") if n>0 else Color.WHITE
+	if is_instance_valid(layer_label):
+		layer_label.text=""
+		for pair in LAYERS:
+			if pair[0]==construction.urban.selected_layer and pair[0]!="none":layer_label.text="图层："+str(pair[1]);break
+		if construction.urban.selected_layer=="wind":layer_label.text+=" · 风力 %d%%"%roundi(construction.utilities.wind_factor*100.0)
+		layer_label.visible=not layer_label.text.is_empty()
 	for i in range(demand_bars.size()):demand_bars[i].value=residents.demand[i]
 
 	if is_instance_valid(utility_report_button):
@@ -710,7 +764,7 @@ func _refresh_construction()->void:
 	status_pill.visible=selected_category!="browse" or not construction.status.begins_with("单指")
 	tool_status.text=construction.status
 	if construction.is_road_tool() and construction.draft_path.size()>1:
-		tool_status.text=construction.status
+		tool_status.text="确认或取消铺设" if construction.draft_result.get("ok",false) else construction.status
 	var zoning:bool=construction.is_zone_tool()
 	if camera.zone_edit!=zoning:
 		camera.cancel_gesture();camera.zone_edit=zoning;camera.set_navigation(zoning)
@@ -763,8 +817,26 @@ func _on_map_tap(screen:Vector2)->void:
 		return
 	var p=camera.map_point(screen)
 	if p is Vector2:
+		if construction.tool=="browse":
+			var nearest:Dictionary={};var best:=24.0
+			if camera.distance<=260:
+				for a in construction.people.agents.values():
+					if not a.has("position"):continue
+					var q:Vector2=a.position
+					var world_point:=Vector3(q.x,terrain.surface_height_at(q.x,q.y)+1.0,q.y)
+					if camera.is_position_behind(world_point):continue
+					var dist:=camera.unproject_position(world_point).distance_to(screen)
+					if dist<best:best=dist;nearest=a
+			if not nearest.is_empty():
+				for h_id in construction.demography.households:
+					var fam:Dictionary=construction.demography.households[h_id]
+					for person in fam.members:
+						if int(person.id)==int(nearest.person.id):show_citizen_detail({"person":person,"home":fam.home,"household":h_id},0);return
 		var before:int=construction.history.size()
 		construction.tap(p)
+		if construction.tool=="browse":
+			if construction.inspected_manual>=0:show_building_detail("m:%d"%construction.inspected_manual)
+			elif not construction.inspected_plot.is_empty():show_building_detail(construction.inspected_plot)
 		if construction.history.size()!=before or construction.tool.begins_with("district_"):
 			save_game()
 
@@ -798,6 +870,7 @@ func show_utility_report()->void:
 				if int(alert.mask)&(1<<k):
 					camera.focus=Vector3(alert.point.x,0,alert.point.z);camera.distance=135;camera.update_pose();close_dialog();return)
 		locate.custom_minimum_size=Vector2(90,38);locate.disabled=c.utility_alert_counts[k]==0;row.add_child(locate)
+	col.add_child(_label("本地电力 %d · 外网容量 %d · 进口 %d · 出口 %d"%[u.local_generation,u.external_capacity,u.import_power,u.export_power],19))
 	col.add_child(_label("实际收集污水 %d · 处理 %d · 再生供水 +%d"%[u.wastewater_collected,u.wastewater_treated,u.recycled_water],20))
 	col.add_child(_label("放大：楼顶独立警示   缩小：按区域汇总缺失建筑数量",18))
 	col.add_child(_label("未连接与容量不足均会显示，点击建筑查看原因。",17))
@@ -821,6 +894,7 @@ func show_population()->void:
 	col.add_child(_label("就业 %d/%d · 岗位 %d · 健康 %d%% · 幸福度 %d%%"%[d.employed,d.working,d.jobs,d.average_health,d.satisfaction],18))
 	col.add_child(_label("迁入 %d · 迁出 %d · 出生 %d · 死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],18))
 	col.add_child(_label("外部入口 %d · 等待出发 %d 户 · 行驶途中 %d 户"%[d.gateway_count,d.queued_arrivals,d.traveling_arrivals],18))
+	col.add_child(_label("结婚 %d · 独立成家 %d · 退休 %d · 毕业 %d"%[d.lifecycle.marriages,d.lifecycle.independent,d.lifecycle.retirements,d.lifecycle.graduates],18))
 	col.add_child(_label("住宅需求 %d%% · 商业 %d%% · 工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
 	col.add_child(_label("点击已完工住宅可查看入住人数、户数和缺少的服务。",16))
 	col.add_child(_button("返回",close_dialog))
@@ -886,6 +960,7 @@ func show_citizen_detail(entry:Dictionary,page:int)->void:
 	var col:=_new_dialog(770,590)
 	col.add_child(_label("%s  ·  市民编号 %d"%[p.name,p.id],30))
 	col.add_child(_label("年龄 %d 岁   性别 %s   学历 %s"%[int(p.age),"男" if int(p.sex)==0 else "女",["未入学","小学","中学","大学"][clampi(int(p.education),0,3)]],21))
+	col.add_child(_label("人生阶段 %s · 婚姻 %s · 居住 %d 天"%[p.get("life_stage",""),p.get("marital",""),p.get("days_in_city",0)],18))
 	col.add_child(_label("健康 %d%%   幸福度 %d%%   当前活动 %s"%[p.health,p.happy,p.activity],20))
 	col.add_child(_label("个人余额 %d   小时收入 %d   %s"%[p.wallet,p.income,"等待医疗" if int(p.sick)>0 else "健康状态稳定"],20))
 	var job:Dictionary=d.workplaces.get(str(p.job),{})
@@ -974,7 +1049,7 @@ func show_finance()->void:
 	var update_budget:=func():
 		var b:Dictionary=e.budget(construction)
 		summary.text="住宅税 +%d   商业税 +%d   工业税 +%d"%[b.res,b.com,b.ind]
-		costs.text="道路维护 %d   公共设施 %d   柴油燃料 %d"%[b.roads,b.services,b.fuel]
+		costs.text="道路维护 %d   设施 %d   燃料 %d · 购电 %d / 售电 +%d"%[b.roads,b.services,b.fuel,b.get("power_import",0),b.get("power_export",0)]
 		net.text="收入 %d  ·  支出 %d  ·  净额 %+d / 小时"%[b.income,b.expenses,b.net]
 		net.modulate=Color("#96e3af") if int(b.net)>=0 else Color("#f3b17d")
 	update_budget.call()
@@ -1367,6 +1442,7 @@ func _self_test() -> void:
 	_test_v13_society()
 	_test_v14_utilities()
 	_test_v15_urban()
+	_test_v16_city()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -1568,9 +1644,9 @@ func _test_v08_facilities()->void:
 		assert(actual.kind==saved.kind and int(actual.cost)==int(saved.cost))
 		assert(Vector2(actual.x,actual.z).distance_to(Vector2(saved.x,saved.z))<0.001)
 		assert(absf(float(actual.rotation)-float(saved.rotation))<0.00001)
-	_select_category("energy");assert(category_buttons.has("energy") and tool_row.get_child_count()==3)
+	_select_category("energy");assert(category_buttons.has("energy") and tool_row.get_child_count()==5)
 	for b in tool_row.get_children():assert(b.icon!=null)
-	_select_category("water");assert(tool_row.get_child_count()==5)
+	_select_category("water");assert(tool_row.get_child_count()==6)
 	for b in tool_row.get_children():assert(b.icon!=null)
 	_select_category("road")
 	for i in range(5):assert(tool_row.get_child(i).icon!=null)
@@ -1603,12 +1679,24 @@ func _test_v10_civic()->void:
 		assert(c.slots_by_lot.has("m:%d"%index))
 	assert(c.civic.summary.health.capacity>0 and c.civic.summary.health.served>0)
 	assert(c.economy.budget(c).services>=15)
+	# The initial access road meets a limited-access highway; turning around
+	# onto the same road at that junction is illegal. Add a local turnaround street.
+	assert(c.place_road(Vector2(1220,160),Vector2(1220,-180),"road_small"))
 	var home_id:String=str(c.demography.homes.keys()[0])
 	c.demography.death_events[home_id]=2
 	c.civic.last_day=c.demography.day-1;c.civic.day_tick(c)
+
 	assert(not c.civic.orders.is_empty())
+	# Elapsed time alone must not collect the garbage.
+	var processed:int=c.civic.garbage_processed
 	c.civic.settle_orders(c,c.demography.day*24+int(c.demography.hour)+24)
-	assert(c.civic.garbage_processed>0 and c.civic.deaths_processed==2)
+	assert(c.civic.garbage_processed==processed and c.civic.deaths_processed==0)
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	for step in range(14000):
+		if step%10==0:c.civic.fleet_tick(c)
+		c.traffic_clock+=0.1;c._advance_traffic(0.1)
+		if c.civic.garbage_processed>processed and c.civic.deaths_processed==2:break
+	assert(c.civic.garbage_processed>processed and c.civic.deaths_processed==2,"Service cars did not complete route")
 	assert(c.civic.storage.size()==2)
 	var history:Dictionary=c.civic.snapshot()
 	var copy=c.CIVIC.new()
@@ -1846,8 +1934,14 @@ func _test_v13_society()->void:
 	members[0].sick=1
 	s.incidents.append({"kind":"health","person":int(members[0].id),"due":s._now(c)+24,"arrival":-1,"facility":""})
 	var handled:int=s.event_counts.health
-	s._incidents(c,s._now(c));s._incidents(c,s._now(c)+5)
-	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0)
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	s._incidents(c,s._now(c))
+	assert(int(s.event_counts.health)==handled)
+	for step in range(10000):
+		if step%40==0:s._incidents(c,s._now(c))
+		c.traffic_clock+=0.1;c._advance_traffic(0.1)
+		if int(s.event_counts.health)>handled:break
+	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach resident")
 	var saved:Dictionary=c.snapshot()
 	c.restore(saved)
 	assert(c.demography.total==people and c.society.last_hour==int(saved.society.last_hour))
@@ -2047,13 +2141,13 @@ func _preview() -> void:
 	_select_category("energy")
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-energy.png")
-	_verify_tool_images(["utility_view","wind","diesel"])
+	_verify_tool_images(["utility_view","wind","diesel","coal","power_line"])
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-energy-tools.png")
 	_select_category("water")
 	var loc:Dictionary=construction.buildings[0];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=80;camera.yaw=-1.65;camera.update_pose()
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v08-intake.png")
-	_verify_tool_images(["intake","water_house","outfall","recycling"])
+	_verify_tool_images(["intake","water_house","outfall","recycling","water_tower"])
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v091-water-tools.png")
 	loc=construction.buildings[4];camera.focus=Vector3(loc.x,0,loc.z);camera.distance=85;camera.update_pose()
 	await get_tree().create_timer(2).timeout
@@ -2182,13 +2276,86 @@ func show_management()->void:
 	col.add_child(_button("划分行政区",func():close_dialog();_select_category("planning")))
 	col.add_child(_button("完成",func():save_game(true);close_dialog()))
 
+func show_city_dashboard()->void:
+	var col:=_new_dialog(620,540)
+	col.add_child(_label("城市管理",30))
+	for pair in [["人口与家庭",show_population],["财政与电力交易",show_finance],["公共服务",show_civic],["社会与企业",show_society],["建设需求",show_demands],["城市统计",show_stats],["城市管网",show_utility_report]]:
+		col.add_child(_button(pair[0],pair[1]))
+	col.add_child(_button("返回游戏",close_dialog))
+
 func show_layers()->void:
-	var col:=_new_dialog(600,590)
-	col.add_child(_label("城市信息图层",29))
-	for pair in [["none","关闭图层"],["traffic","交通拥堵 · 绿畅通 红拥堵"],["transit","公交与轨道路线"],["district","行政区"],["land","土地价值"],["pollution","空气污染"],["services","医疗与治安"],["education","教育覆盖"],["ore","矿产储量"],["fertile","土地肥力"],["forest","林木资源"]]:
+	var col:=_new_dialog(740,610)
+	col.add_child(_label("城市数据可视化",29))
+	var list:=_social_scroll(col)
+	var grid:=GridContainer.new();grid.columns=3;grid.add_theme_constant_override("h_separation",7);grid.add_theme_constant_override("v_separation",7);list.add_child(grid)
+	for pair in LAYERS:
 		var id:String=pair[0]
-		var b:=_button(pair[1],func():close_dialog();_select_category("browse");construction.urban.selected_layer=id;construction._set_status("信息图层 · "+str(pair[1])))
-		b.custom_minimum_size.y=35;col.add_child(b)
+		var b:=_button(pair[1],func():
+			close_dialog();_select_category("browse");construction.urban.selected_layer=id;construction._set_status("信息图层 · "+str(pair[1])))
+		b.custom_minimum_size=Vector2(208,47);b.toggle_mode=true;b.set_pressed_no_signal(construction.urban.selected_layer==id);grid.add_child(b)
+	col.add_child(_label("红色：缺口、积压或拥堵 · 绿色：正常 / 高覆盖",17))
+	col.add_child(_button("关闭",close_dialog))
+
+func show_demands()->void:
+	var d=construction.demography
+	var col:=_new_dialog(650,520)
+	col.add_child(_label("城市建设需求",30))
+	for i in range(6):
+		var key:String=["res_low","res_high","com_low","com_high","ind_low","office"][i]
+		var row:=HBoxContainer.new();col.add_child(row)
+		var name_label:=_label(["低密住宅","高密住宅","低密商业","高密商业","工业","办公"][i],20);name_label.custom_minimum_size.x=120;row.add_child(name_label)
+		var bar:=ProgressBar.new();bar.max_value=100;bar.value=d.zone_demand[key];bar.custom_minimum_size=Vector2(300,26);bar.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		var fill:=StyleBoxFlat.new();fill.bg_color=construction.ZONE_TYPES[key];bar.add_theme_stylebox_override("fill",fill);row.add_child(bar)
+	var info:=_label("住宅由空置、人口和城市规模驱动；商业由消费和供给驱动；工业、办公由就业和教育驱动。",17);info.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;col.add_child(info)
+	col.add_child(_button("关闭",close_dialog))
+
+func show_news()->void:
+	var c=construction
+	var col:=_new_dialog(780,610)
+	col.add_child(_label("城市信息中心",29))
+	if c.city_alerts.is_empty() and c.utility_alert_records.is_empty():col.add_child(_label("目前未发现待处理事件。",20))
+	var list:=_social_scroll(col)
+	for r in c.city_alerts:
+		var item:Dictionary=r
+		var row:=HBoxContainer.new();list.add_child(row)
+		var body:=_label(str(r.title)+"  "+str(r.detail),17);body.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;body.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(body)
+		row.add_child(_button("定位",func():_focus_alert(item)))
+	for k in range(3):
+		var count:int=c.utility_alert_counts[k]
+		if count==0:continue
+		var idx:=k
+		list.add_child(_button("%s：%d 栋受影响 · 查看位置"%[["缺水","排污困难","缺电"][k],count],func():
+			for r in c.utility_alert_records:
+				if int(r.mask)&(1<<idx):_focus_alert(r);return))
+	col.add_child(_button("返回游戏",close_dialog))
+
+func _focus_alert(item:Dictionary)->void:
+	camera.focus=Vector3(item.point.x,0,item.point.z);camera.distance=150;camera.update_pose();close_dialog()
+
+func show_building_detail(id:String)->void:
+	var c=construction;var z:Dictionary=c.lot_info(id)
+	if z.is_empty():return
+	var col:=_new_dialog(700,535)
+	col.add_child(_label(c.lot_name(id),30))
+	var manual:=id.begins_with("m:")
+	var idx:=int(id.substr(2)) if manual else -1
+	var service:Array=c.utilities.manual_service[idx] if manual else c.utilities.zone_service.get(id,[false,false,false])
+	col.add_child(_label("供水 %s · 排污 %s · 电力 %s"%["正常" if service[0] else "缺水","正常" if service[1] else "不足","正常" if service[2] else "缺电"],20))
+	if manual and c.UTILITIES.SOURCE_CAP.has(z.kind):col.add_child(_label(c._facility_status(idx),18))
+	elif manual and c.CIVIC_DATA.has(z.kind):col.add_child(_label(c.civic.description(idx),18))
+	var home:Dictionary=c.demography.homes.get(id,{})
+	if not home.is_empty():
+		col.add_child(_label("入住 %d / %d 人 · 家庭 %d 户 · 幸福度 %d%%"%[c.demography.resident_count.get(id,0),home.capacity,c.demography.family_count.get(id,0),c.demography.home_happiness.get(id,0)],20))
+		col.add_child(_label("垃圾积压 %d · 待殡葬接运 %d"%[c.civic.waiting_at(id,"garbage"),c.civic.waiting_at(id,"death")],19))
+	var firm:Dictionary=c.society.companies.get(c.society._key(z),{})
+	if not firm.is_empty():col.add_child(_label("就业 %d · 商品 %d · 企业余额 %d"%[c.society.staff.get(id,0),firm.goods,firm.cash],19))
+	if not manual:
+		var state:Dictionary=c.urban.property.get(id,{})
+		col.add_child(_label("建设进度 %d%% · 等级 %d · 地价 %d · %s"%[roundi(float(z.progress)*100),state.get("level",1),state.get("value",40),"已废弃" if state.get("abandoned",false) else "正常"],19))
+	var list:=_social_scroll(col)
+	for r in c.city_alerts:
+		if r.id==id:list.add_child(_label(str(r.detail),17))
+	col.add_child(_button("完成",close_dialog))
 
 func show_stats()->void:
 	var u=construction.urban;u.collect_stats(construction)
@@ -2266,3 +2433,60 @@ func _test_v15_urban()->void:
 	_select_category("terrain");_select_category("browse")
 	c.restore(old)
 	print("CITY_V15_URBAN_OK")
+
+func _focused_v16_test()->void:
+	start_game({}, {}, true)
+	_test_v16_city()
+	get_tree().quit()
+
+func _test_v16_city()->void:
+	var c=construction;var old:Dictionary=c.snapshot()
+	for type in ["water_tower","coal"]:
+		var model:Node3D=c.FACILITIES.instance_for(type)
+		assert(model!=null and model.get_child_count()>8);model.free()
+	for id in ["water","energy","building"]:
+		_select_category(id)
+		for b in tool_row.get_children():
+			if b.has_meta("tool_id"):assert(b.icon!=null,"Missing model "+str(b.get_meta("tool_id")))
+	_select_category("browse")
+	show_layers();close_dialog();show_demands();close_dialog();show_news();close_dialog()
+	assert(is_instance_valid(day_progress) and is_instance_valid(pause_button) and is_instance_valid(news_button))
+	# A water tower stores charged water only once per simulation hour, then
+	# supplies from finite stock if intake is removed. A boundary link pays for imported electricity.
+	var test_net=c.NETWORK.new();var test_u=c.UTILITIES.new()
+	var test_roads:Array=[{"a":[1000,100],"b":[2955,100],"kind":"road_small","width":12.0,"bridge":false}]
+	test_net.rebuild(test_roads,[])
+	var wire:Array=[{"a":[2900,100],"b":[2955,100]}]
+	var sources:Array=[{"kind":"intake","x":1100,"z":130,"radius":16},{"kind":"water_tower","x":1200,"z":130,"radius":16},{"kind":"house","x":1300,"z":130,"radius":11}]
+	test_u.rebuild(test_net,test_roads,[],sources,{},c.BUILD_TYPES,1,8.0,true,{"m:2":6},{},wire)
+	assert(test_u.import_power>0 and test_u.export_power==0 and int(test_u.facility_state[1].stored)>0)
+	var stored:int=test_u.facility_state[1].stored
+	test_u.rebuild(test_net,test_roads,[],sources,{},c.BUILD_TYPES,1,8.0,true,{"m:2":6},{},wire)
+	assert(int(test_u.facility_state[1].stored)==stored)
+	sources.remove_at(0)
+	test_u.rebuild(test_net,test_roads,[],sources,{},c.BUILD_TYPES,1,9.0,true,{"m:1":6},{},wire)
+	assert(test_u.manual_service[1][0] and int(test_u.facility_state[0].stored)<stored)
+	# Test separate electric groups, external connector, imports and exports.
+	var net=c.network
+	c.restore({});c.seed_external_roads();c.funds=500000
+	assert(c.place_road(Vector2(1000,160),Vector2(1000,400),"road_small"))
+	assert(c.place_road(Vector2(1600,400),Vector2(1600,650),"road_small"))
+	var a:int=c.roads.size()-2;var b:int=c.roads.size()-1
+	assert(c.utilities.e_key(a)!=c.utilities.e_key(b))
+	assert(c.place_power_line(Vector2(1000,400),Vector2(1600,400)))
+	assert(c.utilities.e_key(a)==c.utilities.e_key(b))
+	assert(c.network.component(a)!=c.network.component(b))
+	assert(c.place_power_line(Vector2(1600,400),Vector2(2950,400)))
+	assert(c.utilities.external_capacity>=4000)
+	assert(c.place_building(c._snap_build_lot(Vector2(1060,310),"coal"),"coal"))
+	assert(c.utilities.local_generation>=6500 and c.utilities.export_power>0 and c.utilities.import_power==0)
+	assert(c.economy.budget(c).power_export>0)
+	var snap:Dictionary=c.snapshot()
+	c.restore(snap);assert(c.power_lines.size()==2 and c.utilities.export_power>0)
+	c.restore(old)
+	print("CITY_V16_CITY_OK")
+
+func _focused_v10_test()->void:
+	_test_v08_facilities()
+	_test_v10_civic()
+	get_tree().quit()

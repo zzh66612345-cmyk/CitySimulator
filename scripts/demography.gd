@@ -29,6 +29,10 @@ var capacity:int=0
 var accessible_capacity:=0
 var ages:=Vector4i.ZERO
 var demand:=Vector3i(90,30,25)
+var zone_demand:Dictionary={"res_low":90,"res_high":30,"com_low":30,"com_high":15,"ind_low":25,"office":8}
+var home_happiness:Dictionary={}
+var lifecycle:Dictionary={"marriages":0,"independent":0,"retirements":0,"graduates":0,"widowed":0}
+var life_events:Array=[]
 var satisfaction:=75
 var gateway_count:=0
 var vacancy:Dictionary={}
@@ -71,6 +75,25 @@ func ensure_person(p:Dictionary)->void:
 		p.name=surnames[posmod(id, surnames.size())]+given[posmod(id*7+int(p.get("sex",0))*10,given.size())]+given[posmod(id*13+5,given.size())]
 	for key in {"school":"","school_days":0,"sick":0,"activity":"在家","destination":"","income":0,"wallet":90,"partner":0,"parents":[]}:
 		if not p.has(key):p[key]={"school":"","school_days":0,"sick":0,"activity":"在家","destination":"","income":0,"wallet":90,"partner":0,"parents":[]}[key]
+	if not p.has("born_day"):p.born_day=day-roundi(float(p.age)*50.0)
+	if not p.has("marital"):p.marital="已婚" if int(p.partner)>0 else "未婚"
+	p.life_stage=_stage(float(p.age))
+
+func _stage(age:float)->String:
+	return "幼儿" if age<6 else "儿童" if age<12 else "青少年" if age<18 else "成年" if age<65 else "退休"
+
+func _life_event(kind:String,p:Dictionary)->void:
+	life_events.append({"day":day,"kind":kind,"name":p.name,"id":p.id})
+	if life_events.size()>100:life_events.pop_front()
+
+func _repair_relations()->void:
+	var people:Dictionary={}
+	for h in households.values():
+		for p in h.members:people[int(p.id)]=p
+	for p in people.values():
+		var partner:int=int(p.partner)
+		if partner>0 and (not people.has(partner) or int(people[partner].partner)!=int(p.id)):
+			p.partner=0;p.marital="独居";lifecycle.widowed+=1;_life_event("伴侣离开",p)
 
 func _family(max_people:int)->Array:
 	var n:=mini(max_people,rng.randi_range(1,4))
@@ -80,6 +103,7 @@ func _family(max_people:int)->Array:
 	for i in range(2,n):members.append(_person(rng.randf_range(2,17),rng.randi_range(0,1)))
 	if n>=2:
 		members[0].partner=members[1].id;members[1].partner=members[0].id
+		members[0].marital="已婚";members[1].marital="已婚"
 		for i in range(2,n):members[i].parents=[members[0].id,members[1].id]
 	return members
 
@@ -185,7 +209,7 @@ func _assign_jobs()->void:
 
 func _stats(active_plots:Dictionary)->void:
 	total=0;working=0;employed=0;capacity=0;accessible_capacity=0;jobs=0;ages=Vector4i.ZERO
-	resident_count.clear();vacancy.clear()
+	resident_count.clear();vacancy.clear();home_happiness.clear()
 	family_count.clear();reserved_families.clear();reserved_people.clear();housing.clear()
 	queued_arrivals=0;traveling_arrivals=0;pending_people=0;sexes=Vector2i.ZERO;planned_capacity=0
 	var health:=0.0
@@ -212,6 +236,7 @@ func _stats(active_plots:Dictionary)->void:
 			if group==2:
 				working+=1
 				if not str(p.job).is_empty():employed+=1
+			home_happiness[h.home]=float(home_happiness.get(h.home,0))+float(p.happy)
 			happiness+=float(p.happy);health+=float(p.health);sexes[clampi(int(p.sex),0,1)]+=1
 	for t in pending:
 		if vacancy.has(t.home):
@@ -244,6 +269,14 @@ func _stats(active_plots:Dictionary)->void:
 	var i:=clampi(roundi(28.0+float(working)*0.8-float(industry_jobs+future_ind)*2.0),0,100)
 	if total>=MAX_RESIDENTS:r=0
 	demand=Vector3i(r,c,i)
+	for id in home_happiness:home_happiness[id]=roundi(float(home_happiness[id])/maxi(1,int(resident_count[id])))
+	var urbanization:=clampf(float(total)/1500.0,0,1)
+	var educated:=0
+	for h in households.values():
+		for p in h.members:
+			if int(p.education)>=2 and float(p.age)>=18 and float(p.age)<65:educated+=1
+	var skill:=float(educated)/maxi(1,working)
+	zone_demand={"res_low":clampi(r+10-roundi(urbanization*24),0,100),"res_high":clampi(r-8+roundi(urbanization*25),0,100),"com_low":c,"com_high":clampi(c-10+roundi(urbanization*20),0,100),"ind_low":i,"office":clampi(i-8+roundi(skill*22),0,100)}
 	satisfaction=roundi(happiness/total) if total>0 else 75
 	average_health=roundi(health/total) if total>0 else 100
 
@@ -297,9 +330,7 @@ func _entry_people(id:String,budget:Dictionary)->int:
 	return 0
 
 func can_start(kind:String)->bool:
-	if kind.begins_with("res"):return demand.x>15
-	if kind.begins_with("com"):return demand.y>12
-	if kind in ["ind_low","office"]:return demand.z>12
+	if zone_demand.has(kind):return int(zone_demand[kind])>12
 	return true
 
 func _day_tick()->void:
@@ -326,27 +357,40 @@ func _day_tick()->void:
 		if housing_paid<rent:happy_target-=8
 		for idx in range(h.members.size()-1,-1,-1):
 			var p:Dictionary=h.members[idx]
+			var old_stage:=_stage(float(p.age))
 			p.age=float(p.age)+0.02 # 50 simulated days per year.
+			p.life_stage=_stage(float(p.age))
+			if p.life_stage!=old_stage:
+				_life_event(str(p.life_stage),p)
+				if p.life_stage=="退休":p.job="";p.activity="退休";lifecycle.retirements+=1
 			p.happy=clampi(roundi(lerpf(float(p.happy),happy_target-(12 if float(p.age)>=18 and float(p.age)<65 and str(p.job).is_empty() else 0),0.2)),0,100)
 			p.health=clampi(int(p.health)+(-2 if polluted else (-1 if air>0.6 else (1 if service[0] and service[1] else -1))),15,100)
 			if float(access.get("health",0.0))>0.4:p.health=mini(100,int(p.health)+1)
 			if int(p.get("sick",0))>0:p.health=maxi(15,int(p.health)-1)
-			if float(p.age)>75 and rng.randf()<0.0015+maxf(0.0,float(p.age)-80)*0.001:
+			if (float(p.age)>75 and rng.randf()<0.0015+maxf(0.0,float(p.age)-80)*0.001) or (int(p.health)<25 and rng.randf()<0.004):
+				_life_event("死亡",p)
+				for partner in h.members:
+					if int(partner.id)==int(p.partner):partner.partner=0;partner.marital="丧偶";lifecycle.widowed+=1
 				h.members.remove_at(idx);deaths+=1;death_events[h.home]=int(death_events.get(h.home,0))+1
 			elif float(p.age)>=20 and float(p.age)<45:adults+=1
 		if h.members.is_empty():households.erase(id);continue
-		if adults>=2 and h.members.size()<5 and int(vacancy.get(h.home,0))>0 and total<MAX_RESIDENTS and rng.randf()<0.004:
-			var child:=_person(0.0,rng.randi_range(0,1))
-			for parent in h.members:
-				if float(parent.age)>=20 and float(parent.age)<45:child.parents.append(parent.id)
-				if child.parents.size()==2:break
-			h.members.append(child);births+=1
+		var parents:Array=[]
+		for a in h.members:
+			if float(a.age)<20 or float(a.age)>=45 or int(a.partner)<=0:continue
+			for b in h.members:
+				if int(b.id)==int(a.partner) and int(b.partner)==int(a.id) and a.sex!=b.sex and float(b.age)>=20 and float(b.age)<45:
+					parents=[a.id,b.id];break
+			if not parents.is_empty():break
+		if not parents.is_empty() and h.members.size()<5 and int(vacancy.get(h.home,0))>0 and total<MAX_RESIDENTS and rng.randf()<0.004:
+			var child:=_person(0.0,rng.randi_range(0,1));child.parents=parents
+			h.members.append(child);births+=1;_life_event("出生",child)
 			vacancy[h.home]=int(vacancy[h.home])-1;total+=1
 		var unhappy:=0
 		for p in h.members:
 			if int(p.happy)<40:unhappy+=1
 		if unhappy==h.members.size() and rng.randf()<0.08:
 			moved_out+=h.members.size();households.erase(id)
+	_repair_relations()
 	_form_households()
 	_assign_jobs()
 
@@ -375,7 +419,7 @@ func _form_households()->void:
 			family.members.remove_at(i);serial+=1;households[str(serial)]={"home":target,"members":[p]}
 			vacancy[target]=int(vacancy.get(target,0))-1
 			vacancy[family.home]=int(vacancy.get(family.home,0))+1
-			family_count[target]=int(family_count.get(target,0))+1;moved+=1
+			family_count[target]=int(family_count.get(target,0))+1;moved+=1;lifecycle.independent+=1;_life_event("独立成家",p)
 			break
 	# Singles in the same connected district occasionally form a household.
 	var singles:Dictionary={}
@@ -391,7 +435,7 @@ func _form_households()->void:
 		if not households.has(other):continue
 		var target:Dictionary=households[other];var q:Dictionary=target.members[0]
 		if p.sex==q.sex or int(vacancy.get(target.home,0))<1 or rng.randf()>0.015:continue
-		p.partner=q.id;q.partner=p.id;target.members.append(p);households.erase(id)
+		p.partner=q.id;q.partner=p.id;p.marital="已婚";q.marital="已婚";lifecycle.marriages+=1;_life_event("结婚",p);target.members.append(p);households.erase(id)
 		vacancy[target.home]=int(vacancy.get(target.home,0))-1
 		vacancy[family.home]=int(vacancy.get(family.home,0))+1
 		singles.erase(group)
@@ -447,7 +491,7 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 func snapshot()->Dictionary:
 	var trips:Array=[]
 	for t in pending:trips.append({"home":t.home,"members":t.members.duplicate(true),"duration":t.duration,"progress":t.progress})
-	return {"households":households.duplicate(true),"pending":trips,"serial":serial,"person_serial":person_serial,"day":day,"hour":hour,"moved_in":moved_in,"moved_out":moved_out,"births":births,"deaths":deaths,"death_events":death_events.duplicate(),"rng_state":str(rng.state)}
+	return {"households":households.duplicate(true),"pending":trips,"serial":serial,"person_serial":person_serial,"day":day,"hour":hour,"moved_in":moved_in,"moved_out":moved_out,"births":births,"deaths":deaths,"death_events":death_events.duplicate(),"lifecycle":lifecycle.duplicate(),"life_events":life_events.duplicate(true),"rng_state":str(rng.state)}
 
 func restore(data:Dictionary)->void:
 	households=data.get("households",{}) if data.get("households",{}) is Dictionary else {}
@@ -464,4 +508,5 @@ func restore(data:Dictionary)->void:
 	day=int(data.get("day",1));hour=float(data.get("hour",8.0))
 	moved_in=int(data.get("moved_in",0));moved_out=int(data.get("moved_out",0));births=int(data.get("births",0));deaths=int(data.get("deaths",0))
 	death_events=data.get("death_events",{}).duplicate()
+	lifecycle.merge(data.get("lifecycle",{}),true);life_events=data.get("life_events",[]).duplicate(true)
 	if data.has("rng_state"):rng.state=int(str(data.rng_state))
