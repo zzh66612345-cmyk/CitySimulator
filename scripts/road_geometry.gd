@@ -19,7 +19,7 @@ static func distance(p:Vector2,path:Array[Vector2])->float:
 
 static func quadratic(a:Vector2,control:Vector2,b:Vector2)->Array[Vector2]:
 	var result:Array[Vector2]=[]
-	var count:=clampi(ceili((a.distance_to(control)+control.distance_to(b))/12.0),8,160)
+	var count:=clampi(ceili((a.distance_to(control)+control.distance_to(b))/5.0),12,320)
 	for i in range(count+1):
 		var t:=float(i)/count
 		var p:=a.lerp(control,t).lerp(control.lerp(b,t),t)

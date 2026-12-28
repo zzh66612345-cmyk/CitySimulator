@@ -40,7 +40,7 @@ func begin(reset_occupancy:bool=true)->void:
 	if reset_occupancy:occupied.clear();next_cell=0
 	lot_vertices.clear();lot_uv.clear();lot_indices.clear();lot_colors.clear();cells.clear();cell_count=0
 
-func _stations(path:Array[Vector2],cell_size:float)->Array[Vector2]:
+static func _stations(path:Array[Vector2],cell_size:float)->Array[Vector2]:
 	# Arc-length stations make consistent 10m frontage even on curved roads.
 	var result:Array[Vector2]=[path[0]]
 	var target:=cell_size;var travelled:=0.0
@@ -54,7 +54,7 @@ func _stations(path:Array[Vector2],cell_size:float)->Array[Vector2]:
 	if result[-1].distance_to(path[-1])>cell_size*0.55:result.append(path[-1])
 	return result
 
-func _normal(path:Array[Vector2],i:int)->Vector2:
+static func _normal(path:Array[Vector2],i:int)->Vector2:
 	var a:Vector2=(path[i]-path[i-1]).normalized() if i>0 else (path[1]-path[0]).normalized()
 	var b:Vector2=(path[i+1]-path[i]).normalized() if i<path.size()-1 else a
 	var normal:=Vector2(-a.y-b.y,a.x+b.x).normalized()

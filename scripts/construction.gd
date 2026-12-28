@@ -3,6 +3,8 @@ extends Node3D
 signal changed
 const ROAD_GEOMETRY=preload("res://scripts/road_geometry.gd")
 const GRID_SIZE:=10.0
+const CITY_SURFACE=preload("res://scripts/city_surface.gdshader")
+var road_materials:Dictionary={}
 const ACCESS=preload("res://scripts/lot_access.gd")
 const LOTS=preload("res://scripts/road_lots.gd")
 const NETWORK=preload("res://scripts/city_network.gd")
@@ -472,7 +474,7 @@ func _zone_at(p:Vector2)->Dictionary:
 	for cell in candidates:
 		var center:Vector2=cell.center
 		var d:=p.distance_to(center)
-		if d<distance and d<float(cell.size)*0.83 and Geometry2D.is_point_in_polygon(p,PackedVector2Array(cell.corners)):
+		if d<distance and Geometry2D.is_point_in_polygon(p,PackedVector2Array(cell.corners)):
 			best=cell;distance=d
 	return best
 
@@ -840,9 +842,22 @@ func _validate_road(path:Array[Vector2],kind:String,structure:String="surface")-
 		var polygon:=_footprint(_point(building),_building_size(str(building.kind)),float(building.get("rotation",0.0)))
 		if _corridor_hits(polygon,conflict_path,width_margin+0.25,structure!="surface"):
 			result.affected_buildings.append(i);result.conflict_shapes.append({"polygon":polygon,"radius":width_margin+0.25})
+	var station_cache:Dictionary={}
 	for id in zones:
 		var z:Dictionary=zones[id];var point:=Vector2(z.x,z.z)
 		var polygon:=_footprint(point,Vector2.ONE*float(z.size),float(z.rotation))
+		var parts:=str(id).split(":")
+		var road_id:=int(z.get("road",-1))
+		if parts.size()==4 and road_id>=0 and road_id<roads.size():
+			var r:Dictionary=roads[road_id]
+			if not station_cache.has(road_id):station_cache[road_id]=LOTS._stations(ROAD_GEOMETRY.points(r),float(z.size))
+			var stations:Array[Vector2]=station_cache[road_id]
+			var station:=int(parts[2]);var row:=int(parts[3]);var side:=float(parts[1])
+			if station>=0 and station+1<stations.size():
+				var n1:=LOTS._normal(stations,station)*side;var n2:=LOTS._normal(stations,station+1)*side
+				var inner:=float(r.width)*0.5+0.65+float(z.size)*row
+				var outer:=inner+float(z.size)
+				polygon=[stations[station]+n1*inner,stations[station+1]+n2*inner,stations[station+1]+n2*outer,stations[station]+n1*outer]
 		if _corridor_hits(polygon,conflict_path,width_margin,structure!="surface"):
 			result.affected_zones.append(id);result.conflict_shapes.append({"polygon":polygon,"radius":width_margin})
 	var affected:Dictionary={}
@@ -1504,7 +1519,12 @@ func _mesh_surface(parent:Node3D,verts:PackedVector3Array,indices:PackedInt32Arr
 	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr)
 	var node:=MeshInstance3D.new();node.mesh=mesh
 	var mat:=_mat(color,unshaded);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
-	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
+	if color in [Color("#444a4d"),Color("#505658"),Color("#bbb9ae"),Color("#b5b4ac"),Color("#9d9e96")] and not unshaded:
+		if not road_materials.has(color):
+			var texture:=ShaderMaterial.new();texture.shader=CITY_SURFACE;texture.set_shader_parameter("tint",color);texture.set_shader_parameter("grain_strength",0.16);texture.set_shader_parameter("grain_scale",5.0);road_materials[color]=texture
+		node.material_override=road_materials[color]
+	else:node.material_override=mat
+	node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;parent.add_child(node)
 
 func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset:float,elevation:float,bridge:bool,marking:bool=false,unshaded:bool=false,dashed:bool=false,profile:Dictionary={})->void:
 	if path.size()<2:return
@@ -1559,8 +1579,8 @@ func _road_draw(d:Dictionary)->void:
 	if structure=="tunnel":
 		_draw_tunnel(d,path)
 		return
-	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#bbb9ae"),0,0,bridge,false,false,false,d)
-	_path_band(visual,path,width-2.0*shoulder,Color("#353c43") if highway else Color("#3c4449"),0,0.13,bridge,false,false,false,d)
+	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#b5b4ac"),0,0,bridge,false,false,false,d)
+	_path_band(visual,path,width-2.0*shoulder,Color("#444a4d") if highway else Color("#505658"),0,0.13,bridge,false,false,false,d)
 	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
 		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false,false,d)
@@ -2469,15 +2489,15 @@ func _rebuild_access()->void:
 		if not chunks.has(key):
 			var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES);chunks[key]=st
 		var st:SurfaceTool=chunks[key]
-		var width:float=minf(float(layout.width)*0.92,22.0) if layout.parking else 5.6
+		var width:float=minf(float(layout.width)*0.82,22.0) if layout.parking else (2.1 if plot.kind=="res_low" else 4.0)
 		var back:Vector2=layout.back
 		var front:Vector2=layout.front
-		var paved:=Color("#555d60") if layout.parking else Color("#a19f91")
+		var paved:=Color("#60676a") if layout.parking else Color("#b8b5a4")
 		var apron_end:=front+face*minf(0.45,maxf(0.0,(edge-front).dot(face)))
 		# Parking / pedestrian approach ends at the actual lot boundary. Any older
 		# long setback is crossed by a narrow, terrain-following driveway only.
 		_access_strip(st,back,apron_end,width,road,paved)
-		_access_strip(st,apron_end,edge,minf(width,4.0),road,Color("#697072") if layout.parking else Color("#a19f91"))
+		_access_strip(st,apron_end,edge,minf(width,4.0),road,Color("#697072") if layout.parking else Color("#b8b5a4"))
 		# Connect the building doorway to the apron with an actual smooth ramp.
 		if not layout.manual:
 			var deck:float=plot_decks.get(id,terrain.surface_height_at(back.x,back.y))

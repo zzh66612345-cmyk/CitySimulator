@@ -290,6 +290,7 @@ func _build_vegetation() -> void:
 		group["far"]=_mesh_batch(far_meshes[key.z],group.transforms,group.colors)
 		group["near"]=_mesh_batch(near_meshes[key.z],group.transforms,group.colors)
 		group.near.visible=false
+		group.near.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		group["detail"]=false
 		tree_groups.append(group)
 

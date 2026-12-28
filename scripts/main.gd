@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.16"
+const VERSION := "0.17"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -87,6 +87,8 @@ func _ready() -> void:
 		call_deferred("_self_test")
 	elif "--v10-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v10_test")
+	elif "--v17-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v17_test")
 	elif "--v16-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v16_test")
 	elif "--v15-test" in OS.get_cmdline_user_args():
@@ -237,6 +239,10 @@ func _update_sky(refresh_state:bool=true)->void:
 	sky_material.set_shader_parameter("zenith",top.lerp(Color("#697e8b"),weather*day_factor))
 	sky_material.set_shader_parameter("horizon",horizon.lerp(Color("#a3b3b9"),weather*day_factor))
 	game_sun.light_energy=lerpf(0.13,0.87,day_factor)*(1.0-weather*0.45)
+	# Real near-city sun shadows are a high-quality option, not a cost on every phone.
+	game_sun.shadow_enabled=int(preferences.get("quality",1))==2 and direction.y>0.06 and camera.distance<850
+	game_sun.directional_shadow_max_distance=760.0
+	game_sun.directional_shadow_mode=DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	game_sun.light_color=Color("#9cb4df").lerp(Color("#fff2d9"),day_factor).lerp(Color("#ffc998"),sunset*0.44)
 	game_env.ambient_light_color=Color("#9bafce").lerp(Color("#b5c3ce"),day_factor)
 	game_env.ambient_light_energy=lerpf(0.27,0.38,day_factor)
@@ -1443,6 +1449,7 @@ func _self_test() -> void:
 	_test_v14_utilities()
 	_test_v15_urban()
 	_test_v16_city()
+	_test_v17_neighbourhood()
 	pause_menu()
 	show_settings()
 	show_logs()
@@ -2006,6 +2013,30 @@ func _verify_tool_images(ids:Array)->void:
 func _preview() -> void:
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-menu.png")
+	start_game({}, {}, true)
+	construction.funds=500000
+	var curve:Array[Vector2]=construction.ROAD_GEOMETRY.quadratic(Vector2(1000,500),Vector2(1350,500),Vector2(1350,850))
+	construction.place_road_path(curve,"road_small")
+	var curve_road:int=construction.roads.size()-1
+	_select_category("building");construction.select_tool("res_low");construction.set_zone_mode("fill")
+	for side in [-1,1]:
+		for cell in construction.zone_cells:
+			if cell.road==curve_road and cell.side==side and cell.row==0:
+				construction.zone_pointer_down(cell.center);construction.zone_pointer_up(cell.center);break
+	for i in range(80):
+		if construction.development.queued+construction.development.active==0:break
+		construction.advance_development(60.0)
+	_select_category("browse")
+	preferences.quality=2;_apply_quality()
+	construction.demography.hour=13.0;_update_sky()
+	camera.focus=Vector3(1255,0,625);camera.distance=490;camera.view_mode="manual";camera.pitch=deg_to_rad(67);camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v17-curved-neighbourhood.png")
+	camera.focus=Vector3(1290,0,646);camera.distance=125;camera.pitch=deg_to_rad(43);camera.update_pose()
+	await get_tree().create_timer(2).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v17-residential-close.png")
+	preferences.quality=1;_apply_quality()
+
 	start_game({})
 	await get_tree().create_timer(2).timeout
 	get_viewport().get_texture().get_image().save_png("/tmp/city-map.png")
@@ -2490,3 +2521,53 @@ func _focused_v10_test()->void:
 	_test_v08_facilities()
 	_test_v10_civic()
 	get_tree().quit()
+
+func _focused_v17_test()->void:
+	start_game({}, {}, true)
+	_test_v17_neighbourhood()
+	get_tree().quit()
+
+func _test_v17_neighbourhood()->void:
+	var c=construction
+	var previous:Dictionary=c.snapshot()
+	c.restore({});c.seed_external_roads();c.funds=500000
+	var path:Array[Vector2]=c.ROAD_GEOMETRY.quadratic(Vector2(1000,500),Vector2(1350,500),Vector2(1350,850))
+	assert(c.place_road_path(path,"road_small"))
+	var road:int=c.roads.size()-1
+	_select_category("building");c.select_tool("res_low");c.set_zone_mode("fill")
+	for side in [-1,1]:
+		for cell in c.zone_cells:
+			if cell.road==road and cell.side==side and cell.row==0:
+				c.zone_pointer_down(cell.center);c.zone_pointer_up(cell.center);break
+	assert(c.development.plots.size()>6)
+	var curved:=0;var angles:Dictionary={}
+	for id in c.development.plots:
+		var p:Dictionary=c.development.plots[id]
+		var poly:PackedVector2Array=c.ACCESS.polygon(p)
+		assert(poly.size()>=4 and Geometry2D.triangulate_polygon(poly).size()>0)
+		var visual:Dictionary=c.ACCESS.geometry(p)
+		var env:Dictionary=c.ACCESS.envelope(visual)
+		var center:=Vector2(visual.x,visual.z)
+		angles[roundi(rad_to_deg(float(visual.rotation))/10)]=true
+		if poly.size()>4:curved+=1
+		for x in [-0.5,0.5]:
+			for y in [-0.5,0.5]:
+				var q:Vector2=center+(Vector2(env.center)+Vector2(x,y)*Vector2(env.size)).rotated(-float(visual.rotation))
+				assert(Geometry2D.is_point_in_polygon(q,poly),"Building extends beyond curved parcel")
+	assert(curved>0 and angles.size()>3)
+	for i in range(80):
+		if c.development.queued+c.development.active==0:break
+		c.advance_development(60.0)
+	assert(c.development.finished==c.development.plots.size())
+	assert(c.zone_models.garden_count>0 and c.zone_models.fence_count>0 and c.building_access_count>5)
+	# Simulate a V0.16 save without derived parcel geometry. Preserve all
+	# persistent plots, zoning, finances, and construction completion.
+	var old:Dictionary=c.snapshot()
+	for plot in old.development.plots.values():
+		plot.erase("shape");plot.erase("fit");plot.erase("front_count")
+	c.restore(old)
+	assert(c.development.plots.size()==old.development.plots.size() and c.funds==old.funds)
+	for id in old.development.plots:
+		assert(c.development.plots[id].has("shape") and c.development.plots[id].progress==old.development.plots[id].progress)
+	c.restore(previous);_select_category("browse")
+	print("CITY_V17_NEIGHBOURHOOD_OK")

@@ -1,9 +1,20 @@
 extends RefCounted
 ## One frontage convention for geometry, parking bays and traffic access.
+static func geometry(plot:Dictionary)->Dictionary:
+	if not plot.has("fit"):return plot
+	var result:=plot.duplicate();result.original_x=plot.x;result.original_z=plot.z
+	for k in plot.fit:result[k]=plot.fit[k]
+	return result
+
+static func polygon(plot:Dictionary)->PackedVector2Array:
+	var result:=PackedVector2Array()
+	for p in plot.get("shape",[]):result.append(Vector2(p[0],p[1]))
+	return result
+
 static func has_parking(plot:Dictionary)->bool:
 	var kind:=str(plot.get("kind",""))
 	if kind in ["hospital","government","university","national_library","police","factory","shop"]:return true
-	var n:=posmod(hash(Vector2(float(plot.x),float(plot.z))),6)
+	var n:=posmod(hash(Vector2(float(plot.get("original_x",plot.x)),float(plot.get("original_z",plot.z)))),6)
 	if kind in ["com_high","res_high","office"]:return n<4
 	if kind=="ind_low":return n<3
 	if kind in ["res_low","com_low","house"]:return n<2
@@ -30,7 +41,8 @@ static func envelope(plot:Dictionary)->Dictionary:
 		_:w=pw*0.80;d=building_depth(plot,pd*0.62)
 	return {"size":Vector2(w,d),"center":Vector2(0,building_center(plot,d))}
 
-static func layout(plot:Dictionary)->Dictionary:
+static func layout(source:Dictionary)->Dictionary:
+	var plot:=geometry(source)
 	var center:=Vector2(float(plot.x),float(plot.z))
 	var ang:=float(plot.get("rotation",0.0));var face:=Vector2(sin(ang),cos(ang));var along:=Vector2(cos(ang),-sin(ang))
 	var w:=float(plot.get("width",22.0));var d:=float(plot.get("depth",22.0))

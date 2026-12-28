@@ -12,6 +12,11 @@ var window_states:Dictionary={}
 var lit_window_count:=0
 var decks:Dictionary={}
 var footings:Dictionary={}
+var gardens:Dictionary={}
+var garden_count:=0
+var fence_count:=0
+const CITY_SURFACE=preload("res://scripts/city_surface.gdshader")
+const GROUND=preload("res://scripts/planning_grid.gdshader")
 const ACCESS=preload("res://scripts/lot_access.gd")
 const NIGHT=preload("res://scripts/night_lights.gdshader")
 const WALLS:=[Color("#d9cbb0"),Color("#d4d6d1"),Color("#bd9e84"),Color("#b1b9b7"),Color("#e1d6c4"),Color("#b7afa1")]
@@ -137,10 +142,11 @@ func _house(z:Dictionary,deck:float)->void:
 		_part(z,deck,Vector3(0,2.57,entrance_z+0.65),Vector3(minf(3.2,w*0.40),0.22,1.7),ROOFS[v])
 		for side in [-1.0,1.0]:
 			_part(z,deck,Vector3(side*minf(1.33,w*0.16),1.25,entrance_z+1.22),Vector3(0.18,2.5,0.18),Color("#d5d3c7"),"detail")
-	for side in [-1.0,1.0]:
-		_shrub(z,deck,side*pw*0.38,-pd*0.38,0.95)
-	# Low hedge marks the rear boundary without blocking the road-facing driveway.
-	_part(z,deck,Vector3(0,0.43,-pd*0.43),Vector3(pw*0.83,0.86,0.7),Color("#597e48"))
+	# Roof trim and contrasting door canopy make the silhouette readable.
+	_part(z,deck,Vector3(0,2.45,entrance_z+0.35),Vector3(minf(2.6,w*0.35),0.18,0.85),ROOFS[v].darkened(0.12))
+	if v in [0,1,2,4]:
+		var rh:=minf(3.3,w*0.28+0.5)
+		_part(z,deck,Vector3(0,h+rh-0.04,center.y),Vector3(0.25,0.22,d+1.04),ROOFS[v].darkened(0.18),"detail")
 
 func _low_shop(z:Dictionary,deck:float)->void:
 	var v:int=z.variant
@@ -246,19 +252,105 @@ func _site(z:Dictionary,deck:float,stage:int)->void:
 		_part(z,deck,Vector3(w*0.31,2.25,d*0.29),Vector3(2.55,0.19,3.75),Color("#687d84"))
 		_part(z,deck,Vector3(w*0.31,1.37,d*0.29+1.83),Vector3(1.3,0.83,0.08),GLASS,"detail")
 
+
+func _ground_triangle(st:SurfaceTool,chunk:Vector3,a:Vector2,b:Vector2,c:Vector2,color:Color,lift:float,depth:int=0)->void:
+	# Split long triangles so sloping ground never cuts through a flat yard.
+	if depth<6 and maxf(a.distance_to(b),maxf(b.distance_to(c),c.distance_to(a)))>7.0:
+		var ab:Vector2=(a+b)*0.5;var bc:Vector2=(b+c)*0.5;var ca:Vector2=(c+a)*0.5
+		_ground_triangle(st,chunk,a,ab,ca,color,lift,depth+1)
+		_ground_triangle(st,chunk,ab,b,bc,color,lift,depth+1)
+		_ground_triangle(st,chunk,ca,bc,c,color,lift,depth+1)
+		_ground_triangle(st,chunk,ab,bc,ca,color,lift,depth+1)
+		return
+	for p in [a,b,c]:
+		st.set_normal(Vector3.UP);st.set_color(color)
+		st.add_vertex(Vector3(p.x,terrain.surface_height_at(p.x,p.y)+lift,p.y)-chunk)
+
+func _garden_surface(st:SurfaceTool,chunk:Vector3,polygon:PackedVector2Array,color:Color,lift:float)->void:
+	var triangles:=Geometry2D.triangulate_polygon(polygon)
+	for i in range(0,triangles.size(),3):
+		_ground_triangle(st,chunk,polygon[triangles[i]],polygon[triangles[i+1]],polygon[triangles[i+2]],color,lift)
+
+func _fence_rail(a:Vector2,b:Vector2,height:float,color:Color)->void:
+	var n:int=maxi(1,ceili(a.distance_to(b)/3.0))
+	for i in range(n):
+		var q:=a.lerp(b,float(i)/n);var r:=a.lerp(b,float(i+1)/n)
+		var mid:Vector2=(q+r)*0.5;var dir:Vector2=(r-q).normalized()
+		var y0:float=terrain.surface_height_at(q.x,q.y);var y1:float=terrain.surface_height_at(r.x,r.y)
+		_add("detail",color,Vector3(q.x,y0+height*0.5,q.y),Vector3(0.14,height,0.14),0.0)
+		# Short terrain-following rail sections avoid floating retaining walls.
+		_add("detail",color,Vector3(mid.x,(y0+y1)*0.5+height*0.66,mid.y),Vector3(0.14,0.22+absf(y1-y0)*0.7,q.distance_to(r)+0.06),atan2(dir.x,dir.y))
+		fence_count+=1
+
+func _garden_tree(p:Vector2,scale:float,variant:int)->void:
+	var y:float=terrain.surface_height_at(p.x,p.y)
+	_add("detail",Color("#77674e"),Vector3(p.x,y+scale*0.72,p.y),Vector3(0.25*scale,1.5*scale,0.25*scale),0)
+	var palette:=[Color("#42693c"),Color("#537849"),Color("#67874e")]
+	for i in range(3):
+		var angle:=float(i)*TAU/3.0+variant
+		var q:=p+Vector2(cos(angle),sin(angle))*scale*0.36
+		_add("sphere",palette[(variant+i)%3],Vector3(q.x,y+scale*(1.50+0.15*i),q.y),Vector3(scale*1.35,scale*1.55,scale*1.35),angle)
+
+func _landscape(source:Dictionary,z:Dictionary,deck:float,stage:int)->void:
+	var polygon:=ACCESS.polygon(source)
+	if polygon.size()<4:return
+	var origin:=Vector2(z.x,z.z)
+	var chunk:=Vector3(floorf(origin.x/500.0)*500+250,0,floorf(origin.y/500.0)*500+250)
+	var key:=Vector2i(int(chunk.x),int(chunk.z))
+	if not gardens.has(key):
+		var tool:=SurfaceTool.new();tool.begin(Mesh.PRIMITIVE_TRIANGLES);gardens[key]={"st":tool,"chunk":chunk}
+	var st:SurfaceTool=gardens[key].st
+	var variant:=int(z.variant)
+	var lawn:=Color("#78945a").lerp(Color("#809b60"),float(variant)/5.0)
+	if stage<4:lawn=Color("#aa9a79") if stage>0 else Color("#8c986b")
+	if bool(z.get("abandoned",false)):lawn=Color("#89906a")
+	_garden_surface(st,chunk,polygon,lawn,0.035)
+	garden_count+=1
+	var env:=ACCESS.envelope(z);var bc:Vector2=env.center;var half:Vector2=env.size*0.5
+	# Low-cost contact shadow hugs the actual terrain, while the lawn remains lit.
+	var shade:=PackedVector2Array()
+	for v in [Vector2(-1,-1),Vector2(1,-1),Vector2(1,1),Vector2(-1,1)]:
+		var q:Vector2=origin+(bc+v*(half+Vector2(0.45,0.48))).rotated(-float(z.rotation))
+		if not Geometry2D.is_point_in_polygon(q,polygon):shade.clear();break
+		shade.append(q)
+	if shade.size()==4:_garden_surface(st,chunk,shade,lawn.darkened(0.25),0.07)
+	if stage!=4 or z.kind!="res_low":return
+	# Private property boundaries follow the exact road-relative polygon.
+	# Leave the whole street-facing edge open for entrances and parking.
+	var front_count:=int(source.get("front_count",2))
+	var border:=Color("#938a72") if variant%2==0 else Color("#596e4a")
+	for i in range(front_count-1,polygon.size()):
+		var a:=polygon[i].lerp(origin,0.018);var b:=polygon[(i+1)%polygon.size()].lerp(origin,0.018)
+		_fence_rail(a,b,0.88 if variant%2==0 else 0.67,border)
+	# Select actual open space in the garden; never place trees inside the house,
+	# on the street, or in the entrance apron.
+	for side in [-1.0,1.0]:
+		var q:=origin+Vector2(side*float(z.width)*0.39,-float(z.depth)*0.36).rotated(-float(z.rotation))
+		var local:Vector2=(q-origin).rotated(float(z.rotation))-bc
+		if Geometry2D.is_point_in_polygon(q,polygon) and (absf(local.x)>half.x+1.25 or absf(local.y)>half.y+1.25):
+			_garden_tree(q,1.55+0.17*variant,variant)
+	# Small clipped shrubs flank the front entrance without obscuring the door.
+	for side in [-1.0,1.0]:
+		var q:=origin+Vector2(side*minf(half.x*0.78,3.7),bc.y+half.y+0.52).rotated(-float(z.rotation))
+		if Geometry2D.is_point_in_polygon(q,polygon) and not ACCESS.has_parking(z):
+			var y:float=terrain.surface_height_at(q.x,q.y)
+			_add("sphere",Color("#587d46"),Vector3(q.x,y+0.48,q.y),Vector3(0.95,0.9,0.95),0)
+
 func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
-	batches.clear();footings.clear();decks.clear();track_windows=finished
+	batches.clear();footings.clear();gardens.clear();decks.clear();garden_count=0;fence_count=0;track_windows=finished
 	if finished:
 		window_batches.clear();window_states.clear();finished_kinds.clear();lit_window_count=0
 		if window_material.shader==null:
 			window_material.shader=NIGHT;window_material.set_shader_parameter("off_color",GLASS)
 	for id in plots:
-		var z:Dictionary=plots[id]
+		var source:Dictionary=plots[id]
+		var z:=ACCESS.geometry(source)
 		current_home=str(id) if finished else ""
 		if finished:finished_kinds[str(id)]=str(z.kind)
 		var deck:=_deck(z)
 		decks[id]=deck
 		var stage:int=development.stage(z)
+		_landscape(source,z,deck,stage)
 		if stage<4:_site(z,deck,stage)
 		else:
 			match str(z.kind):
@@ -273,6 +365,11 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 				_part(z,deck,Vector3(0,1.05,d*0.31),Vector3(2.6,2.1,0.23),Color("#8a7458"))
 				for side in [-1.0,1.0]:
 					for i in range(3):_shrub(z,deck,side*(w*0.33+0.25),d*(float(i)*0.24-0.25),0.75)
+	for garden in gardens.values():
+		var node:=MeshInstance3D.new();node.mesh=garden.st.commit();node.position=garden.chunk
+		var mat:=ShaderMaterial.new();mat.shader=GROUND
+		node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		parent.add_child(node)
 	for f in footings.values():
 		var node:=MeshInstance3D.new();node.mesh=f.st.commit();node.position=f.chunk
 		var mat:=StandardMaterial3D.new();mat.albedo_color=Color("#85877b");mat.roughness=0.95;mat.cull_mode=BaseMaterial3D.CULL_DISABLED
@@ -289,13 +386,22 @@ func draw(parent:Node3D,plots:Dictionary,development,finished:bool=false)->void:
 			var box:=BoxMesh.new();box.size=Vector3.ONE;mesh=box
 		var material:=StandardMaterial3D.new();material.albedo_color=b.color;material.roughness=0.91
 		var windows:bool=id.begins_with("window")
-		mesh.surface_set_material(0,window_material if windows else (site_light_material if id.begins_with("site_lamp") else material))
+		var selected:Material=window_material if windows else (site_light_material if id.begins_with("site_lamp") else material)
+		if id.begins_with("roof") or (id.begins_with("box") and b.color in WALLS):
+			var textured:=ShaderMaterial.new();textured.shader=CITY_SURFACE
+			textured.set_shader_parameter("tint",b.color)
+			textured.set_shader_parameter("grain_strength",0.14 if id.begins_with("roof") else 0.07)
+			textured.set_shader_parameter("grain_scale",2.8 if id.begins_with("roof") else 5.0)
+			selected=textured
+		mesh.surface_set_material(0,selected)
 		var mm:=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_custom_data=windows;mm.mesh=mesh;mm.instance_count=b.transforms.size()
 		for i in range(b.transforms.size()):
 			mm.set_instance_transform(i,b.transforms[i])
 			if windows:mm.set_instance_custom_data(i,Color(0,0,0,1))
 		var instance:=MultiMeshInstance3D.new();instance.multimesh=mm;instance.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		instance.position=b.chunk
+		if finished and (id.begins_with("roof") or id.begins_with("sphere") or (id.begins_with("box") and b.color in WALLS)):
+			instance.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		if id.begins_with("detail") or id.begins_with("sphere") or windows:
 			instance.visibility_range_end=1550.0
 			instance.visibility_range_end_margin=100.0
