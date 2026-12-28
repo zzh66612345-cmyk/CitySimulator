@@ -2027,8 +2027,8 @@ func _test_v13_society()->void:
 	for step in range(10000):
 		if step%40==0:s._incidents(c,s._now(c))
 		c.traffic_clock+=0.1;c._advance_traffic(0.1)
-		if int(s.event_counts.health)>handled:break
-	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach resident")
+		if int(s.event_counts.health)>handled and int(members[0].sick)==0:break
+	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach designated resident")
 	var saved:Dictionary=c.snapshot()
 	c.restore(saved)
 	assert(c.demography.total==people and c.society.last_hour==int(saved.society.last_hour))
