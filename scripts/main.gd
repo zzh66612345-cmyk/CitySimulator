@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.20"
+const VERSION := "0.20.1"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -1261,6 +1261,7 @@ func show_dispatch_center(page:int=0)->void:
 func show_service_fleets()->void:
 	var c=construction
 	var col:=_new_dialog(780,620);col.add_child(_label("设施车队",29))
+	var waste_budget:Dictionary=c.civic.waste_dispatch_budget(c)
 	for index in c.civic.facilities:
 		var f:Dictionary=c.civic.facilities[index]
 		if f.service not in ["garbage","death"]:continue
@@ -1271,6 +1272,7 @@ func show_service_fleets()->void:
 			if o.phase!="queued":runs[int(o.get("fleet_id",o.id))]=true
 		var row:=HBoxContainer.new();col.add_child(row)
 		var label:=_label("%s · %s\n车队 %d/%d · 任务 %d · 库存 %d/%d"%[c.lot_name(id),f.reason,runs.size(),f.fleet,count,f.stored,f.storage_limit],17)
+		if f.service=="garbage":label.text+="\n按垃圾量预计追加 %d 辆（受车队及路况限制）"%int(waste_budget.get(f.key,0))
 		label.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;label.size_flags_horizontal=Control.SIZE_EXPAND_FILL;row.add_child(label)
 		row.add_child(_button("详情",func():show_building_detail(id)))
 	col.add_child(_button("返回调度中心",show_dispatch_center))
@@ -2090,16 +2092,32 @@ func _test_v18_logistics(c)->void:
 	c.civic.orders=[{"id":first,"home":home,"facility":depot.key,"kind":"garbage","amount":12,"phase":"outbound","fleet_id":first},{"id":first+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":15,"phase":"queued"}]
 	assert(c._dispatch_sample_trip(base,home,"garbage",first))
 	var collected_two:=false
+	var stopped:Dictionary={};var verified_dwell:=0
+	assert(is_equal_approx(c.WASTE_STOP_SECONDS,2.5))
+	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,-1))==0,"An existing truck can carry both small piles")
 	for i in range(18000):
 		c.traffic_clock+=0.12;c._advance_traffic(0.12)
 		for car in c.cars:
 			if car.get("service_orders",[]).size()==2:collected_two=true
+			if car.get("collecting",false) and car.has("parked"):
+				stopped[int(car.service_order)]=float(car.parked)
+		for order in c.civic.orders:
+			var oid:=int(order.id)
+			if order.phase=="returning" and stopped.has(oid):
+				assert(float(stopped[oid])>=2.5-0.13 and float(stopped[oid])<=3.0,"Garbage was loaded before the curbside dwell")
+				stopped.erase(oid);verified_dwell+=1
 		if c.civic.garbage_processed==before+27:break
-	assert(collected_two and c.civic.garbage_processed==before+27,"Multi-stop waste truck did not deliver both pickups")
+	assert(collected_two and verified_dwell>=2 and c.civic.garbage_processed==before+27,"Multi-stop waste truck did not deliver both pickups")
 	assert(c.civic.orders.is_empty())
 	for j in range(c.cars.size()-1,-1,-1):c._retire_car(j)
 	c.civic.garbage_waiting.clear();c.civic.orders.clear();c.civic.rebuild(c)
 	var capacity:int=c.civic.facilities[index].truck_capacity
+	# One vehicle for small total waste, multiple vehicles for multiple loads.
+	c.civic.orders=[{"id":900000,"home":home,"facility":depot.key,"kind":"garbage","amount":capacity-1,"phase":"queued"}]
+	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,-1))==1)
+	c.civic.orders.append({"id":900001,"home":stop,"facility":depot.key,"kind":"garbage","amount":capacity+2,"phase":"queued"})
+	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,-1))==3)
+	c.civic.orders.clear()
 	var run:int=c.civic.order_serial+1;c.civic.order_serial+=2
 	var baseline:int=c.civic.garbage_processed
 	c.civic.orders=[{"id":run,"home":home,"facility":depot.key,"kind":"garbage","amount":capacity-20,"phase":"outbound","fleet_id":run},{"id":run+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":70,"phase":"queued"}]
@@ -2113,12 +2131,14 @@ func _test_v18_logistics(c)->void:
 			var load:Dictionary=c.civic.truck_load(car)
 			assert(int(load.loaded)<=capacity)
 			if car.get("collecting",false) and int(car.service_order)==run:
-				seen_pickup=true;assert(int(load.loaded)==0)
+				seen_pickup=true;assert(int(load.loaded)<=20)
 			if int(load.loaded)==capacity:seen_partial=true
 		if c.civic.garbage_processed>=baseline+capacity:break
 	assert(seen_pickup and seen_partial and c.civic.garbage_processed==baseline+capacity)
 	assert(c.civic.waiting_at(stop,"garbage")==50)
 	print("CITY_V20_WASTE_OK")
+	_test_v201_route_pickup(c,depot,index)
+	print("CITY_V201_WASTE_OK")
 	c.civic.restore(previous,c.demography.day);c.civic.rebuild(c)
 	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
 	# Real transfer facility and recycler must accept and process material on a
@@ -2155,6 +2175,60 @@ func _test_v18_logistics(c)->void:
 	_test_v19_dispatch(c,index,recovery,depot_key,rkey,home)
 	c.restore(prior_city)
 	print("CITY_V18_LOGISTICS_OK")
+
+func _test_v201_route_pickup(c,depot:Dictionary,index:int)->void:
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	c.civic.orders.clear();c.civic.garbage_waiting.clear();c.civic.rebuild(c)
+	var base:="m:%d"%index
+	var lots:Array=[]
+	for id in c.service_slots_by_lot:
+		if str(id)!=base and not c.service_slots_by_lot[id].is_empty():lots.append(str(id))
+	var found:Dictionary={}
+	# Build a road-route fixture from actual bays. Choose a stop on a forward
+	# edge and another legal bay as the final assigned destination.
+	for via_id in lots:
+		if not found.is_empty():break
+		var via_plan:Dictionary=c.service_plan(base,str(via_id),false)
+		if via_plan.is_empty():continue
+		for target_id in lots:
+			if target_id==via_id:continue
+			var target_plan:Dictionary=c.service_plan(str(via_id),str(target_id),false)
+			if target_plan.is_empty():continue
+			var via:Dictionary=c.parking_slots[via_plan.dest];var target:Dictionary=c.parking_slots[target_plan.dest]
+			var onward:Dictionary=c.network.parking_commute(int(via.road),via.point,int(target.road),target.point)
+			if onward.is_empty() or int(via_plan.plan.route[-1])!=int(onward.route[0]):continue
+			var route:Array=via_plan.plan.route.duplicate()
+			route.append_array(onward.route.slice(1))
+			if route.size()==via_plan.plan.route.size() and float(onward.end)<=float(via_plan.plan.end)+1.0:continue
+			var order:int=c.civic.order_serial+1;c.civic.order_serial+=2
+			c.civic.orders=[{"id":order,"home":target_id,"facility":depot.key,"kind":"garbage","amount":25,"phase":"outbound","fleet_id":order},{"id":order+1,"home":via_id,"facility":depot.key,"kind":"garbage","amount":15,"phase":"queued"}]
+			var leg:int=via_plan.plan.route.size()-1
+			var position:=maxi(0,leg-1)
+			var fake:Dictionary={"service_orders":[order],"target_slot":target_plan.dest,"route":route,"route_pos":position,"distance":float(via_plan.plan.start) if position==0 else 0.0,"destination":float(onward.end),"velocity":0.0}
+			var picked:Dictionary=c.civic.route_pickup(c,fake)
+			if not picked.is_empty() and int(picked.id)==order+1:
+				found={"id":order,"via":via_id,"target":target_id,"via_plan":via_plan,"target_slot":target_plan.dest,"route":route,"end":onward.end}
+				break
+	assert(not found.is_empty(),"No legal on-route waste fixture found")
+	# Launch the normal vehicle towards the intermediate bay, then set the
+	# route to continue to the final bay, just as an outbound collection route.
+	assert(c._dispatch_sample_trip(base,str(found.via),"garbage",int(found.id)))
+	var car:Dictionary=c.cars[-1]
+	assert(str(car.target_slot)==str(found.via_plan.dest))
+	c._release_slot(str(car.target_slot),car);car.target_slot=found.target_slot;c._claim_slot(str(found.target_slot),car)
+	car.trip_target=found.target;car.route=found.route;car.destination=found.end
+	var initial:int=c.civic.garbage_processed;var diverted:=false;var resumed:=false
+	var primary:=int(found.id);var via:=primary+1
+	for i in range(18000):
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		for truck in c.cars:
+			if primary not in truck.get("service_orders",[]):continue
+			if truck.has("waste_resume"):diverted=true;assert(int(truck.service_order)==via)
+			elif diverted and int(truck.service_order)==primary:resumed=true
+			assert(int(c.civic.truck_load(truck).requested)<=int(c.civic.truck_load(truck).capacity))
+		if c.civic.garbage_processed==initial+40:break
+	assert(diverted and resumed and c.civic.garbage_processed==initial+40,"Truck must collect the roadside pile and then resume its original order")
+	assert(c.civic.orders.is_empty())
 
 func _test_v19_dispatch(c,depot:int,recovery:int,depot_key:String,rkey:String,home:String)->void:
 	# Emptying mode must be able to remove the final seven units, even when

@@ -95,8 +95,8 @@ func restore(data:Dictionary,day:int)->void:
 
 func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
 	if amount<=0:return 0
-	# Avoid sending a whole truck for an hour of a single household's litter.
-	if advance and not ids.is_empty() and facilities[ids[0]].service=="garbage" and amount<4 and generation_slot-int(waste_since.get(str(home.id),generation_slot))<24:return 0
+	# Queue even a small quantity so trucks already passing the property can collect it.
+	# Dispatch is batched by total facility backlog, not by number of buildings.
 	var position:=Vector2(float(home.x),float(home.z))
 	var remaining:=amount
 	var candidates:Array=[]
@@ -116,13 +116,24 @@ func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
 		var n:=mini(remaining,int(f.remaining))
 		if advance and f.service in ["garbage","death"]:
 			if orders.size()>=6000:break
-			n=mini(n,int(f.truck_capacity) if f.service=="garbage" else 4)
-			var merged:=false
 			if f.service=="garbage":
+				# A large pile may need several trucks, but fill existing unassigned
+				# orders first. Never reserve more than the receiving facility can hold.
+				var cap:=maxi(1,int(f.truck_capacity))
+				var allocated:=0
 				for o in orders:
-					if o.phase=="queued" and o.home==str(home.id) and o.facility==f.key and not o.get("transfer",false) and int(o.amount)+n<=int(f.truck_capacity):
-						o.amount=int(o.amount)+n;merged=true;break
-			if not merged:
+					if o.phase!="queued" or o.kind!="garbage" or o.home!=str(home.id) or o.facility!=f.key or o.get("transfer",false):continue
+					var add:=mini(n-allocated,maxi(0,cap-int(o.amount)))
+					o.amount=int(o.amount)+add;allocated+=add
+					if allocated>=n:break
+				while allocated<n and orders.size()<6000:
+					var batch:=mini(cap,n-allocated)
+					order_serial+=1
+					orders.append({"id":order_serial,"home":str(home.id),"facility":str(f.key),"kind":f.service,"amount":batch,"phase":"queued","created":generation_slot})
+					allocated+=batch
+				n=allocated
+			else:
+				n=mini(n,4)
 				order_serial+=1
 				orders.append({"id":order_serial,"home":str(home.id),"facility":str(f.key),"kind":f.service,"amount":n,"phase":"queued","created":generation_slot})
 		f.remaining=int(f.remaining)-n;f.used=int(f.used)+n;remaining-=n
@@ -267,6 +278,26 @@ func settle_orders(city,_slot:int)->void:
 			orders.remove_at(i);changed=true
 	if changed:rebuild(city,false)
 
+# Demand is measured in waste units, not requests: several little buildings
+# normally share one truck. Already assigned loads and transfer trucks are excluded.
+func waste_dispatch_budget(city)->Dictionary:
+	var demand:Dictionary={}
+	var spare:Dictionary={}
+	for o in orders:
+		if o.kind=="garbage" and o.phase=="queued" and not o.get("transfer",false):
+			demand[o.facility]=int(demand.get(o.facility,0))+int(o.amount)
+	for car in city.cars:
+		if str(car.get("vehicle_type",""))!="garbage" or not car.has("return_lot") or car.get("finish_run",false):continue
+		var load:=truck_load(car)
+		if load.transfer or str(load.depot).is_empty():continue
+		spare[load.depot]=int(spare.get(load.depot,0))+maxi(0,int(load.capacity)-int(load.requested))
+	var budget:Dictionary={}
+	for f in facilities.values():
+		if f.service!="garbage":continue
+		var units:=maxi(0,int(demand.get(f.key,0))-int(spare.get(f.key,0)))
+		budget[f.key]=ceili(float(units)/maxi(1,int(f.truck_capacity)))
+	return budget
+
 func fleet_tick(city)->void:
 	fleet_clock+=1
 	# A newly connected road or newly built facility may serve yesterday's backlog.
@@ -298,6 +329,7 @@ func fleet_tick(city)->void:
 	# Oldest and largest requests get the first available truck.
 	orders.sort_custom(_compare_orders)
 	var sent:=0;var attempts:=0
+	var waste_budget:=waste_dispatch_budget(city)
 	# Reserve the first half for highest priority. Scan a rotating window with
 	# the remaining attempts, so unreachable orders cannot starve the city.
 	var queued_orders:Array=[]
@@ -311,12 +343,17 @@ func fleet_tick(city)->void:
 	for o in scan:
 		if sent>=2 or attempts>=16 or city.cars.size()>=54:break
 		failed_dispatch[int(o.id)]="等待可用车辆"
+		var local_waste:bool=o.kind=="garbage" and not o.get("transfer",false)
+		if local_waste and int(waste_budget.get(o.facility,0))<=0:
+			failed_dispatch[int(o.id)]="等待沿途清运车辆"
+			continue
 		for index in facilities:
 			var f:Dictionary=facilities[index]
 			if f.key!=o.facility or not f.active or int(active.get(o.facility,0))>=int(f.fleet):continue
 			attempts+=1
 			if city._dispatch_sample_trip("m:%d"%int(index),str(o.home),str(o.kind),int(o.id)):
 				o.phase="outbound";o.fleet_id=int(o.id);active[o.facility]=int(active.get(o.facility,0))+1;sent+=1;failed_dispatch.erase(int(o.id))
+				if local_waste:waste_budget[o.facility]=maxi(0,int(waste_budget.get(o.facility,0))-1)
 			else:failed_dispatch[int(o.id)]="道路不可达或装卸车位占用"
 			break
 
@@ -374,9 +411,68 @@ func truck_load(car:Dictionary)->Dictionary:
 		if f.key==depot:limit=int(f.truck_capacity);break
 	return {"loaded":loaded,"requested":requested,"capacity":limit,"depot":depot,"stops":stops,"transfer":transfer}
 
+# Look ahead on the existing directed route, never across the opposite lane.
+# Only use spare capacity beyond the original destination's reserved quantity.
+func route_pickup(city,car:Dictionary)->Dictionary:
+	var load:=truck_load(car)
+	var space:=int(load.capacity)-int(load.requested)
+	if space<=0 or load.depot=="" or load.transfer:return {}
+	var primary:=str(car.get("target_slot",""))
+	if not city.parking_slots.has(primary):return {}
+	var primary_lot:String=str(city.parking_slots[primary].lot)
+	var route:Array=car.route
+	var start:=int(car.route_pos)
+	if start<0 or start>=route.size():return {}
+	var legs:Dictionary={}
+	# One current and two upcoming legs cap per-scan work on mobile.
+	for j in range(start,mini(route.size(),start+3)):
+		var edge_id:=int(route[j])
+		if not legs.has(edge_id):legs[edge_id]=j
+	var best:Dictionary={}
+	for o in orders:
+		if o.phase!="queued" or o.kind!="garbage" or o.facility!=load.depot or o.get("transfer",false) or int(o.amount)<=0 or str(o.home)==primary_lot:continue
+		var bays:Array=city.service_slots_by_lot.get(str(o.home),[])
+		if bays.is_empty():bays=city.slots_by_lot.get(str(o.home),[])
+		for bay in bays:
+			if not city._slot_available(bay) or not bool(city.parking_slots[bay].legal):continue
+			var slot:Dictionary=city.parking_slots[bay]
+			for st in city.network.parking_frontage(int(slot.road),slot.point,false):
+				if not legs.has(int(st.edge)):continue
+				var j:=int(legs[int(st.edge)]);var at:=float(st.distance)
+				# Allow room to move into the roadside bay without overshooting or
+				# reversing a moving truck. On subsequent legs the existing turn handles entry.
+				if j==start and at-float(car.distance)<maxf(8.0,float(car.velocity)*float(car.velocity)/12.0+4.0):continue
+				if j==route.size()-1 and at>=float(car.destination)-1.0:continue
+				if not best.is_empty() and (j>int(best.leg) or (j==int(best.leg) and at>=float(best.at))):continue
+				var target:Dictionary=city.parking_slots[primary]
+				var onward:Dictionary=city.network.parking_commute(int(slot.road),slot.point,int(target.road),target.point)
+				if onward.is_empty():continue
+				best={"id":int(o.id),"amount":mini(space,int(o.amount)),"bay":str(bay),"leg":j,"at":at}
+	return best
+
+# Combine all already queued piles at the same address during one loading stop.
+func collect_same_lot(city,car:Dictionary)->void:
+	var load:=truck_load(car)
+	var space:=int(load.capacity)-int(load.requested)
+	var source:Dictionary=city.parking_slots.get(str(car.get("current_slot","")),{})
+	if space<=0 or load.transfer or source.is_empty():return
+	var run:=int(car.service_orders[0])
+	var ids:Array=[]
+	for o in orders:
+		if o.phase=="queued" and o.kind=="garbage" and o.facility==load.depot and not o.get("transfer",false) and str(o.home)==str(source.lot):ids.append(int(o.id))
+	for id in ids:
+		if space<=0:break
+		var amount:=0
+		for o in orders:
+			if int(o.id)==id:amount=mini(space,int(o.amount));break
+		if amount<=0:continue
+		var oid:=assign_pickup(int(id),run,amount)
+		if oid<0:continue
+		car.service_orders.append(oid);arrived(city,oid);space-=amount
+
 func next_pickup(city,car:Dictionary)->Dictionary:
 	var load:=truck_load(car)
-	var space:=int(load.capacity)-int(load.loaded)
+	var space:=int(load.capacity)-int(load.requested)
 	if space<=0 or load.depot=="" or load.transfer:return {}
 	var source:Dictionary=city.parking_slots.get(str(car.current_slot),{})
 	if source.is_empty():return {}

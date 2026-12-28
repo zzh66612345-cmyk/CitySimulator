@@ -19,6 +19,7 @@ const EFFLUENT=preload("res://scripts/effluent.gdshader")
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const CIVIC=preload("res://scripts/civic_services.gd")
+const WASTE_STOP_SECONDS:=2.5
 const FACILITIES=preload("res://scripts/facility_models.gd")
 const ZONE_MODELS=preload("res://scripts/zone_models.gd")
 const ZONE_TYPES:={"res_low":Color("#46bd6b"),"res_high":Color("#377ad8"),"com_low":Color("#80d34b"),"com_high":Color("#44b4eb"),"ind_low":Color("#d5ab46"),"office":Color("#b994d6"),"zone_erase":Color("#d8c8aa")}
@@ -1892,6 +1893,9 @@ func vehicle_details(car:Dictionary)->Dictionary:
 	elif car.has("bus_dwell"):status="公交停站"
 	elif car.has("access"):status="进出车位"
 	elif float(car.velocity)<0.5:status="等待通行"
+	if kind=="garbage" and car.get("collecting",false) and car.has("parked"):
+		status="路边收集垃圾 · 剩余 %.1f 秒"%maxf(0.0,WASTE_STOP_SECONDS-float(car.parked))
+	elif kind=="garbage" and car.get("retire_at_bay",false) and not car.has("parked"):status="返回设施卸货" if float(car.velocity)>=0.5 else "返场途中 · 等待通行"
 	var loaded:=0;var requested:=0;var queued:=0
 	for o in civic.orders:
 		if int(o.id) in car.get("service_orders",[]):
@@ -2318,6 +2322,40 @@ func _begin_departure(car:Dictionary,plan:Dictionary,target:String="")->bool:
 	car.access=path;car.erase("parked")
 	return true
 
+# Insert an on-route stop without dropping the primary assignment. Both bays
+# are claimed by this truck until the primary journey resumes.
+func _try_waste_route_pickup(car:Dictionary)->void:
+	if str(car.get("vehicle_type",""))!="garbage" or not car.has("service_order") or not car.has("return_lot") or car.get("finish_run",false) or car.has("waste_resume") or int(car.reserved)>=0:return
+	if traffic_clock<float(car.get("waste_scan_at",0.0)):return
+	car.waste_scan_at=traffic_clock+0.8
+	var stop:Dictionary=civic.route_pickup(self,car)
+	if stop.is_empty():return
+	var oid:int=civic.assign_pickup(int(stop.id),int(car.service_orders[0]),int(stop.amount))
+	if oid<0:return
+	car.waste_resume={"order":int(car.service_order),"slot":str(car.target_slot)}
+	car.service_order=oid;car.service_orders.append(oid)
+	car.target_slot=stop.bay;_claim_slot(str(stop.bay),car)
+	car.trip_target=str(parking_slots[stop.bay].lot)
+	car.route=car.route.slice(int(car.route_pos),int(stop.leg)+1);car.route_pos=0;car.destination=float(stop.at)
+
+func _resume_waste_primary(car:Dictionary,source:String)->bool:
+	if not car.has("waste_resume"):return false
+	var resume:Dictionary=car.waste_resume
+	var target:=str(resume.slot)
+	if parking_slots.has(source) and parking_slots.has(target) and parking_owner.get(target,-1)==car.body.get_instance_id():
+		var a:Dictionary=parking_slots[source];var b:Dictionary=parking_slots[target]
+		var plan:Dictionary=network.parking_commute(int(a.road),a.point,int(b.road),b.point)
+		if _begin_departure(car,plan,target):
+			car.service_order=int(resume.order);car.trip_origin=str(a.lot);car.trip_target=str(b.lot)
+			car.erase("waste_resume");return true
+		# Brief traffic congestion should not cause the original order to disappear.
+		if not plan.is_empty() and float(car.parked)<18.0:return true
+	# The original bay disappeared or could not be reached: requeue the
+	# uncollected assignment and retain all actually loaded garbage.
+	_release_slot(target,car);civic.lost_vehicle(int(resume.order))
+	car.service_orders.erase(int(resume.order));car.erase("waste_resume")
+	return false
+
 func _complete_parking(car:Dictionary,key:String)->void:
 	if car.has("arrival"):
 		car.trip.progress=1.0
@@ -2349,7 +2387,7 @@ func _retire_car(i:int)->void:
 	if car.has("incident_id"):society.vehicle_lost(int(car.incident_id))
 	if car.has("trip"):
 		car.trip.dispatched=false;car.trip.progress=0.0;car.trip.wait=0.0
-	for key in [str(car.get("current_slot","")),str(car.get("target_slot",""))]:_release_slot(key,car)
+	for key in [str(car.get("current_slot","")),str(car.get("target_slot","")),str(car.get("waste_resume",{}).get("slot",""))]:_release_slot(key,car)
 	if car.has("resident"):parked_registry.erase(int(car.resident))
 	car.body.queue_free();cars.remove_at(i)
 
@@ -2374,12 +2412,15 @@ func _advance_traffic(delta:float)->void:
 		if car.has("parked"):
 			if car.has("return_lot"):
 				car.parked=float(car.parked)+delta
-				if float(car.parked)>=4.0:
+				var dwell:=WASTE_STOP_SECONDS if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order") else 4.0
+				if float(car.parked)>=dwell:
 					if car.get("collecting",false):
 						civic.arrived(self,int(car.service_order));car.erase("collecting")
+						if str(car.get("vehicle_type",""))=="garbage":civic.collect_same_lot(self,car)
 					if car.get("responding",false):
 						society.vehicle_arrived(self,int(car.incident_id));car.erase("incident_id");car.erase("responding");_refresh_city_alerts()
 					var source:=str(car.current_slot)
+					if car.has("waste_resume") and _resume_waste_primary(car,source):continue
 					if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order") and not car.get("finish_run",false):
 						var stop:Dictionary=civic.next_pickup(self,car)
 						if not stop.is_empty():
@@ -2447,6 +2488,7 @@ func _advance_traffic(delta:float)->void:
 			if float(turn.progress)>=float(turn.length):
 				car.edge=turn.next;car.distance=turn.entry;car.lane=int(turn.entry_lane);car.erase("lane_blend");car.erase("lane_change");car.route_pos=int(car.route_pos)+1;car.turn={};_release_junction(car);_travel_progress(car)
 			continue
+		_try_waste_route_pickup(car)
 		var route:Array=car.route
 		var last_leg:bool=not route.is_empty() and int(car.route_pos)>=route.size()-1
 		var destination:float=float(car.get("destination",edge.length)) if last_leg else float(edge.length)
