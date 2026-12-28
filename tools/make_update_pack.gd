@@ -1,5 +1,5 @@
 extends SceneTree
-## Build a self-contained small gameplay PCK. Bootstrap and native APK are excluded.
+## Build a self-contained gameplay PCK, including the extended updater.
 func _initialize() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.size()<3:
@@ -24,7 +24,7 @@ func _initialize() -> void:
 	if pack.pck_start(pack_path)!=OK:
 		quit(2)
 		return
-	var files := ["main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","city_surface.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader","facility_models.gd","economy.gd","city_lights.gd","night_lights.gdshader","effluent.gdshader","tool_previews.gd","street_pool.gdshader","vehicle_models.gd","lot_access.gd","civic_catalog.gd","civic_models.gd","civic_services.gd","society.gd","utility_alerts.gd","urban_systems.gd","urban_view.gd"]
+	var files := ["update_manager.gd","main.gd","terrain.gd","camera.gd","city.gd","water.gdshader","facade.gdshader","city_surface.gdshader","trees.gd","construction.gd","road_geometry.gd","planning_grid.gdshader","lot_grid.gdshader","road_lots.gd","toolbar_icons.gd","city_network.gd","utility_network.gd","zone_models.gd","development.gd","demography.gd","people_view.gd","city_sky.gdshader","facility_models.gd","economy.gd","city_lights.gd","night_lights.gdshader","effluent.gdshader","tool_previews.gd","street_pool.gdshader","vehicle_models.gd","lot_access.gd","civic_catalog.gd","civic_models.gd","civic_services.gd","society.gd","utility_alerts.gd","urban_systems.gd","urban_view.gd"]
 	for name in files:
 		var content := FileAccess.get_file_as_string("res://scripts/"+name)
 		if content.is_empty():
@@ -69,14 +69,22 @@ func _initialize() -> void:
 			push_error("Cannot package facility "+asset);quit(7);return
 		if pack.add_file(prefix+"assets/utilities/"+asset+".scn",model_path)!=OK:
 			quit(7);return
+	# Test-only physical payload proves compatibility above the historical ceiling.
+	if "--test-large" in args:
+		var padding_path:=stage.path_join("large-test.bin")
+		var padding:=FileAccess.open(padding_path,FileAccess.WRITE)
+		var chunk:=PackedByteArray()
+		chunk.resize(1024*1024)
+		for i in range(70):padding.store_buffer(chunk)
+		padding.close()
+		if pack.add_file(prefix+"large-test.bin",padding_path)!=OK:
+			quit(8);return
 	if pack.flush()!=OK:
 		quit(6)
 		return
 	var pf := FileAccess.open(pack_path,FileAccess.READ)
 	var size := pf.get_length()
 	pf.close()
-	if size>64*1024*1024:
-		push_error("Update exceeds compatible-client size limit");quit(8);return
 	var manifest := {"schema":1,"min_base_code":2,"version_code":code,"version":version,"pack_name":pack_name,"entry":prefix+"main.tscn","bytes":size,"sha256":FileAccess.get_sha256(pack_path)}
 	var meta := FileAccess.open(out.path_join("city-update-v%d.json"%code),FileAccess.WRITE)
 	meta.store_string(JSON.stringify(manifest,"\t"))

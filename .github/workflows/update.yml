@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 15
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.19'
-      GAME_VERSION_CODE: '23'
+      GAME_VERSION: '0.19.1'
+      GAME_VERSION_CODE: '24'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -58,42 +58,81 @@ jobs:
           grep -q CITY_V13_SOCIAL_OK build/test.log
           grep -q CITY_V14_UTILITIES_OK build/test.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/import.log build/test.log
-      - name: Pack and verify V0.1.1 compatibility
+      - name: Pack and verify V0.1.1 compatibility through bridge
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           godot --headless --path . --script tools/make_update_pack.gd -- "$GAME_VERSION_CODE" "$GAME_VERSION" "$PWD/build"
-          test "$(stat -c %s "build/city-update-v${GAME_VERSION_CODE}.pck")" -le 67108864
+          # Include the permanent legacy-compatible bridge in future releases too.
+          if [ "$GAME_VERSION_CODE" != 24 ]; then
+            gh release download v0.19.1-bridge --repo "$GITHUB_REPOSITORY" --pattern 'city-update-v24.*' --dir build
+          fi
           git worktree add --detach "$RUNNER_TEMP/city-base" "$OLD_BASE"
           godot --headless --path "$RUNNER_TEMP/city-base" --editor --import --quit 2>&1 | tee build/base-import.log
           test_data="$(mktemp -d)"
-          manifest="$PWD/build/city-update-v${GAME_VERSION_CODE}.json"
-          pack="$PWD/build/city-update-v${GAME_VERSION_CODE}.pck"
+          manifest="$PWD/build/city-update-v24.json"
+          pack="$PWD/build/city-update-v24.pck"
           XDG_DATA_HOME="$test_data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-test.log
-          grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-test.log
+          grep -q "CITY_UPDATE_TEST_OK 0.19.1" build/update-test.log
           grep -q CITY_SELF_TEST_OK build/update-test.log
           XDG_DATA_HOME="$test_data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$manifest" "$pack" 2>&1 | tee build/update-persistence.log
-          grep -q "CITY_UPDATE_TEST_OK $GAME_VERSION" build/update-persistence.log
-          installed="$(find "$test_data" -name "city-update-v${GAME_VERSION_CODE}.pck" -print -quit)"
+          grep -q "CITY_UPDATE_TEST_OK 0.19.1" build/update-persistence.log
+          installed="$(find "$test_data" -name "city-update-v24.pck" -print -quit)"
           test -f "$installed"
           printf corrupt > "$installed"
           XDG_DATA_HOME="$test_data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --self-test 2>&1 | tee build/update-rollback.log
           grep -q CITY_SELF_TEST_OK build/update-rollback.log
           grep -q '启动 V0.1.1' build/update-rollback.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/base-import.log build/update-*.log
-      - name: Verify V0.18 to V0.19 upgrade and old save
+      - name: Verify V0.19 to V0.19.1 upgrade and old save
+        if: env.GAME_VERSION_CODE == '24'
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/city-v09" 9900657866ffa7c7e1099e3f0f8e5d297fd9c61d
+          git worktree add --detach "$RUNNER_TEMP/city-v09" c3cfb2299bf464039073cbe03f8d1c9549582aef
           godot --headless --path "$RUNNER_TEMP/city-v09" --editor --import --quit 2>&1 | tee build/v09-import.log
           mkdir -p "$RUNNER_TEMP/v09-pack"
-          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 22 0.18 "$RUNNER_TEMP/v09-pack"
+          godot --headless --path "$RUNNER_TEMP/city-v09" --script tools/make_update_pack.gd -- 23 0.19 "$RUNNER_TEMP/v09-pack"
           data="$(mktemp -d)"
-          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v22.json" "$RUNNER_TEMP/v09-pack/city-update-v22.pck" 2>&1 | tee build/install-v09.log
-          grep -q 'CITY_UPDATE_TEST_OK 0.18' build/install-v09.log
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$RUNNER_TEMP/v09-pack/city-update-v23.json" "$RUNNER_TEMP/v09-pack/city-update-v23.pck" 2>&1 | tee build/install-v09.log
+          grep -q 'CITY_UPDATE_TEST_OK 0.19' build/install-v09.log
           cp tools/verify_chain.gd "$RUNNER_TEMP/city-base/tools/verify_chain.gd"
-          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v23.json" "$PWD/build/city-update-v23.pck" 2>&1 | tee build/chain.log
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v24.json" "$PWD/build/city-update-v24.pck" 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v09-import.log build/install-v09.log build/chain.log
+      - name: Verify actual package above 64 MiB, restart and rollback
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/large-test"
+          next_code=$((GAME_VERSION_CODE + 1))
+          godot --headless --path . --script tools/make_update_pack.gd -- "$next_code" 0.999.1 "$RUNNER_TEMP/large-test" --test-large
+          cp tools/verify_unlimited.gd "$RUNNER_TEMP/city-base/tools/verify_unlimited.gd"
+          bridge="$PWD/build/city-update-v24"
+          large="$RUNNER_TEMP/large-test/city-update-v${next_code}"
+          data="$(mktemp -d)"
+          for mode in install restart rollback; do
+            if [ "$mode" = rollback ]; then
+              installed="$(find "$data" -name "city-update-v${next_code}.pck" -print -quit)"
+              test -f "$installed"
+              printf corrupt > "$installed"
+            fi
+            XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_unlimited.gd -- "$mode" "$bridge.json" "$bridge.pck" "$large.json" "$large.pck" --require-large 2>&1 | tee "build/large-$mode.log"
+          done
+          grep -q CITY_LARGE_INSTALL_OK build/large-install.log
+          grep -q CITY_LARGE_RESTART_OK build/large-restart.log
+          grep -q CITY_LARGE_ROLLBACK_OK build/large-rollback.log
+          ! grep -E 'SCRIPT ERROR|Parse Error' build/large-*.log
+          # Exercise the actual release package as well, even if it is larger than the bridge.
+          if [ "$GAME_VERSION_CODE" != 24 ]; then
+            data="$(mktemp -d)"
+            actual="$PWD/build/city-update-v${GAME_VERSION_CODE}"
+            for mode in install restart; do
+              XDG_DATA_HOME="$data" timeout 180 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_unlimited.gd -- "$mode" "$bridge.json" "$bridge.pck" "$actual.json" "$actual.pck" 2>&1 | tee "build/actual-$mode.log"
+            done
+            grep -q CITY_LARGE_INSTALL_OK build/actual-install.log
+            grep -q CITY_LARGE_RESTART_OK build/actual-restart.log
+            ! grep -E 'SCRIPT ERROR|Parse Error' build/actual-*.log
+          fi
       - name: Render preview
         run: |
           set -euo pipefail
@@ -103,10 +142,10 @@ jobs:
           cp /tmp/city-menu.png /tmp/city-map.png /tmp/city-river.png /tmp/city-trees.png /tmp/city-build.png /tmp/city-building-close.png /tmp/city-zoning.png /tmp/city-zoned-city.png /tmp/city-utilities.png /tmp/city-construction.png /tmp/city-models-close.png /tmp/city-highway.png /tmp/city-citizens.png /tmp/city-population.png /tmp/city-sunset.png /tmp/city-v08-energy.png /tmp/city-v08-intake.png /tmp/city-v08-outfall.png /tmp/city-v08-recycling.png /tmp/city-v09-finance.png /tmp/city-v091-outfall-flow.png /tmp/city-v091-plume.png /tmp/city-v091-night.png /tmp/city-v091-energy-tools.png /tmp/city-v091-water-tools.png /tmp/city-v091-road-tools.png /tmp/city-v10-civic.png /tmp/city-v10-education.png /tmp/city-v10-sanitation.png /tmp/city-v10-services.png /tmp/city-v13-society.png /tmp/city-v13-citizens.png /tmp/city-v14-alert-close.png /tmp/city-v14-alert-district.png /tmp/city-v14-grid.png /tmp/city-v15-transit.png /tmp/city-v15-lines.png /tmp/city-v15-management.png /tmp/city-v15-stats.png /tmp/city-v17-curved-neighbourhood.png /tmp/city-v17-residential-close.png build/
       - uses: actions/upload-artifact@v4
         with:
-          name: CitySimulator-V0.19-Update
+          name: CitySimulator-Update
           path: |
-            build/city-update-v${{ env.GAME_VERSION_CODE }}.json
-            build/city-update-v${{ env.GAME_VERSION_CODE }}.pck
+            build/city-update-v*.json
+            build/city-update-v*.pck
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -126,10 +165,23 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: CitySimulator-V0.19-Update
+          name: CitySimulator-Update
           path: release
       - name: Publish compatible in-game update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.19-patch-${GITHUB_RUN_NUMBER}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V0.19)" --notes "清运调度中心、车队和完成记录、车辆查询及实时跟随、道路流量详情、车灯与车辆细节、末尾库存清运、任务公平调度、减少服务路径重复计算。兼容旧存档，游戏内更新。仍需手机实测。" release/*
+          set -euo pipefail
+          # Discover version from the published, highest-code manifest; no hard-coded pack limit.
+          manifest="$(find release -name 'city-update-v*.json' | sort -V | tail -1)"
+          code="$(jq -r .version_code "$manifest")"
+          version="$(jq -r .version "$manifest")"
+          tag="v${version}-patch-${GITHUB_RUN_NUMBER}"
+          if [ "$code" = 24 ]; then
+            tag="v0.19.1-bridge"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Permanent bridge already published; leave it immutable."
+              exit 0
+            fi
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V${version})" --notes "取消游戏内更新包固定大小限制。旧 APK 先安装兼容过渡包，后续更新仅受存储及发布渠道实际限制；保留校验、重试和回退。兼容旧存档。仍需手机实测。" release/*

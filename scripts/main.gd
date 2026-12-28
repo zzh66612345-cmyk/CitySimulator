@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.19"
+const VERSION := "0.19.1"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -69,6 +69,23 @@ var tool_previews:Node
 var follow_panel:PanelContainer
 var follow_label:Label
 var follow_clock:=0.0
+const EXTENDED_UPDATER=preload("res://scripts/update_manager.gd")
+var updater:Node
+
+func _setup_updater()->bool:
+	# An installed APK's old autoload cannot be replaced by an ordinary PCK.
+	# Instead keep it as a bootstrap and mount all later content via this node.
+	if UpdateManager.has_method("supports_unlimited_updates"):
+		updater=UpdateManager
+		return false
+	updater=UpdateManager.get_node_or_null("ExtendedUpdateManager")
+	if is_instance_valid(updater):return false
+	updater=EXTENDED_UPDATER.new()
+	updater.name="ExtendedUpdateManager"
+	updater.configure_bridge(UpdateManager.current_code(),UpdateManager.version(),get_script().resource_path.get_base_dir().get_base_dir()+"/main.tscn")
+	UpdateManager.add_child(updater)
+	return true
+
 
 func _ready() -> void:
 	var stored := _read_json(SETTINGS_PATH)
@@ -80,9 +97,13 @@ func _ready() -> void:
 	_log("启动 V"+VERSION)
 	title_theme = _theme()
 	tool_previews=PREVIEWS.new();add_child(tool_previews)
-	UpdateManager.changed.connect(_refresh_update_ui)
+	var new_bridge:=_setup_updater()
+	updater.changed.connect(_refresh_update_ui)
 	show_menu()
-	UpdateManager.mark_ready()
+	if new_bridge:
+		UpdateManager.mark_ready()
+		updater.call_deferred("resume_bridge")
+	else:updater.mark_ready()
 	if "--update-test" in OS.get_cmdline_user_args():
 		call_deferred("_update_test")
 		return
@@ -1393,37 +1414,39 @@ func check_update() -> void:
 	update_progress.custom_minimum_size.y=35
 	col.add_child(update_progress)
 	update_action=_button("检查更新",func():
-		if UpdateManager.state=="available":
-			UpdateManager.download_and_apply()
+		if updater.state=="available":
+			updater.download_and_apply()
 		else:
-			UpdateManager.check_for_update()
+			updater.check_for_update()
 	)
 	col.add_child(update_action)
 	col.add_child(_button("返回",show_settings))
 	_refresh_update_ui()
-	if UpdateManager.state=="idle" or UpdateManager.state=="error" or UpdateManager.state=="current":
-		UpdateManager.check_for_update()
+	if updater.state=="idle" or updater.state=="error" or updater.state=="current":
+		updater.check_for_update()
 
 func _refresh_update_ui() -> void:
 	if not is_instance_valid(update_label) or not is_instance_valid(update_progress) or not is_instance_valid(update_action):
 		return
-	update_label.text=UpdateManager.message if not UpdateManager.message.is_empty() else "当前版本 V"+UpdateManager.version()
-	update_progress.value=UpdateManager.progress*100.0
-	update_progress.visible=UpdateManager.state=="downloading" or UpdateManager.state=="applying"
-	update_action.disabled=UpdateManager.state in ["checking","downloading","applying"]
-	update_action.text="下载并更新" if UpdateManager.state=="available" else "重新检查"
+	update_label.text=updater.message if not updater.message.is_empty() else "当前版本 V"+updater.version()
+	update_progress.value=updater.progress*100.0
+	update_progress.visible=updater.state=="downloading" or updater.state=="applying"
+	update_action.disabled=updater.state in ["checking","downloading","applying"]
+	update_action.text="下载并更新" if updater.state=="available" else "重新检查"
 
 func _update_test() -> void:
 	var args := OS.get_cmdline_user_args()
-	if UpdateManager.current_code()>UpdateManager.base_code:
-		assert(VERSION==UpdateManager.version())
+	var idx := args.find("--update-test")
+	assert(idx>=0 and idx+2<args.size())
+	var manifest=JSON.parse_string(FileAccess.get_file_as_string(args[idx+1]))
+	if updater.state=="booting":return
+	if manifest is Dictionary and updater.current_code()==int(manifest.get("version_code",0)):
+		assert(VERSION==updater.version())
 		assert(scene_mode=="menu")
 		print("CITY_UPDATE_TEST_OK "+VERSION)
 		_self_test()
 		return
-	var idx := args.find("--update-test")
-	assert(idx>=0 and idx+2<args.size())
-	assert(UpdateManager.test_local_pack(args[idx+1],args[idx+2]))
+	assert(updater.test_local_pack(args[idx+1],args[idx+2]))
 
 func _notification(what: int) -> void:
 	if what==NOTIFICATION_APPLICATION_PAUSED and is_instance_valid(camera):

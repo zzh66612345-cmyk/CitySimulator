@@ -7,11 +7,12 @@ var base_version: String = str(ProjectSettings.get_setting("application/config/v
 const SCHEMA := 1
 const BASE_SCENE := "res://main.tscn"
 const ROOT := "user://updates/"
-const POINTER := ROOT+"active.json"
+# New updater uses its own pointer. The older APK retains active.json pointing
+# to a small permanent bridge that can bootstrap this manager on every launch.
+const POINTER := ROOT+"extended-active.json"
 const REPO := "zzh66612345-cmyk/CitySimulator"
 const RELEASES := "https://api.github.com/repos/"+REPO+"/releases?per_page=20"
 const ASSET_PREFIX := "https://github.com/"+REPO+"/releases/download/"
-const MAX_PACK := 64*1024*1024
 
 var state := "idle"
 var message := ""
@@ -21,6 +22,27 @@ var current: Dictionary = {}
 var previous: Dictionary = {}
 var active_request: HTTPRequest
 var progress_time := 0.0
+var bridge_mode := false
+var fallback_scene := BASE_SCENE
+var pointer_ready := false
+var last_received := -1
+var last_activity_ms := 0
+signal transfer_finished(result: int, response_code: int)
+
+func supports_unlimited_updates() -> bool:
+	return true
+
+func configure_bridge(code: int, ver: String, entry: String) -> void:
+	bridge_mode=true
+	base_code=code
+	base_version=ver
+	fallback_scene=entry
+
+func resume_bridge() -> void:
+	# The bridge is already visible. Do not replace it with itself if the
+	# extended pointer is absent, damaged, or an activation was interrupted.
+	if not bridge_mode or pointer_ready:return
+	boot()
 
 func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(ROOT))
@@ -60,7 +82,7 @@ func _valid_manifest(data: Dictionary) -> bool:
 	var ver := str(data.get("version",""))
 	if int(data.get("schema",0))!=SCHEMA or int(data.get("min_base_code",0))>base_code or int(data.get("min_base_code",0))<MIN_BOOTSTRAP_CODE:
 		return false
-	if code<=base_code or code>1000000 or size<=0 or size>MAX_PACK:
+	if code<=base_code or code>1000000 or size<=0:
 		return false
 	if sha.length()!=64 or ver.is_empty() or ver.length()>24:
 		return false
@@ -91,6 +113,7 @@ func _mount(data: Dictionary) -> bool:
 	return ResourceLoader.exists(_entry(code),"PackedScene")
 
 func boot() -> void:
+	pointer_ready=true
 	var data := _read_pointer()
 	var stored = data.get("current",{})
 	var backup = data.get("previous",{})
@@ -103,19 +126,24 @@ func boot() -> void:
 		previous=backup if backup is Dictionary else {}
 		_write_pointer(true)
 		if get_tree().change_scene_to_file(_entry(current_code()))==OK:
+			state="booting"
 			return
 	if backup is Dictionary and not backup.is_empty() and _mount(backup):
 		current=backup
 		previous={}
 		_write_pointer(true)
 		if get_tree().change_scene_to_file(_entry(current_code()))==OK:
+			state="booting"
 			return
 	current={}
 	previous={}
 	_write_pointer(false)
-	get_tree().change_scene_to_file(BASE_SCENE)
+	if not bridge_mode:
+		get_tree().change_scene_to_file(fallback_scene)
 
 func mark_ready() -> void:
+	if not pointer_ready:return
+	if state=="booting":state="idle"
 	_write_pointer(false)
 
 func _set_status(next: String, msg: String) -> void:
@@ -146,7 +174,7 @@ func _json(url: String):
 	return JSON.parse_string((result[3] as PackedByteArray).get_string_from_utf8())
 
 func check_for_update() -> void:
-	if state=="checking" or state=="downloading" or state=="applying":
+	if state in ["checking","downloading","applying","booting"]:
 		return
 	candidate={}
 	progress=0
@@ -188,9 +216,12 @@ func check_for_update() -> void:
 			continue
 		candidate=meta.duplicate(true)
 		candidate["url"]=choice.pack_url
-		_set_status("available","发现 V%s · %.2f MB"%[meta.version,float(meta.bytes)/1048576.0])
+		_set_status("available","发现 V%s · %.2f MiB"%[meta.version,float(meta.bytes)/1048576.0])
 		return
 	_set_status("current","已经是最新兼容版本 V"+version() if choices.is_empty() else "没有可用的兼容更新包。")
+
+func _finish_transfer(result: int, code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
+	transfer_finished.emit(result,code)
 
 func _process(delta: float) -> void:
 	if state!="downloading" or not is_instance_valid(active_request):
@@ -199,7 +230,18 @@ func _process(delta: float) -> void:
 	if progress_time<0.16:
 		return
 	progress_time=0.0
-	progress=clampf(float(active_request.get_downloaded_bytes())/maxf(float(candidate.get("bytes",1)),1.0),0,0.99)
+	var received:=active_request.get_downloaded_bytes()
+	var now:=Time.get_ticks_msec()
+	if received!=last_received:
+		last_received=received
+		last_activity_ms=now
+	elif now-last_activity_ms>120000:
+		# Cancel only after two minutes with no new data; large active downloads
+		# have no total time limit. Resolve the waiting coroutine explicitly.
+		active_request.cancel_request()
+		transfer_finished.emit(HTTPRequest.RESULT_TIMEOUT,0)
+		return
+	progress=clampf(float(received)/maxf(float(candidate.get("bytes",1)),1.0),0,0.99)
 	changed.emit()
 
 func download_and_apply() -> void:
@@ -208,6 +250,15 @@ func download_and_apply() -> void:
 	var data := candidate.duplicate(true)
 	var path := _pack_path(int(data.version_code))
 	var part := path+".part"
+	# Keep the current and rollback packages. Demand only the space needed to
+	# stream the new package plus a small reserve. No application size ceiling.
+	if FileAccess.file_exists(part):DirAccess.remove_absolute(ProjectSettings.globalize_path(part))
+	var directory:=DirAccess.open(ROOT)
+	if directory!=null:
+		var free:=directory.get_space_left()
+		if free>0 and free<int(data.bytes)+8*1024*1024:
+			_set_status("error","剩余空间不足，原版本未改变。")
+			return
 	progress=0
 	_set_status("downloading","正在下载更新包……")
 	for attempt in range(3):
@@ -215,15 +266,19 @@ func download_and_apply() -> void:
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(part))
 		active_request=HTTPRequest.new()
 		active_request.use_threads=true
-		active_request.timeout=90.0
+		active_request.timeout=0.0
 		active_request.body_size_limit=int(data.bytes)
 		active_request.download_file=part
 		add_child(active_request)
+		active_request.request_completed.connect(_finish_transfer,CONNECT_ONE_SHOT)
+		last_received=-1
+		last_activity_ms=Time.get_ticks_msec()
+		progress_time=0.0
 		set_process(true)
 		var err := active_request.request(str(data.url))
 		var success := false
 		if err==OK:
-			var result: Array=await active_request.request_completed
+			var result: Array=await transfer_finished
 			success=result[0]==HTTPRequest.RESULT_SUCCESS and result[1]==200 and _valid_file(data,part)
 		active_request.queue_free()
 		active_request=null
@@ -246,6 +301,7 @@ func download_and_apply() -> void:
 	_set_status("error","更新下载失败，原版本仍可使用。")
 
 func _activate(data: Dictionary) -> bool:
+	pointer_ready=true
 	if int(data.get("version_code",0))<=current_code() or not _mount(data):
 		_set_status("error","更新包不兼容，原版本未改变。")
 		return false
