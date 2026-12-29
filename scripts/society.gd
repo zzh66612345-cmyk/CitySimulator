@@ -348,6 +348,7 @@ func _daily(city,slot:int)->void:
 		if not exists:incidents.append({"kind":"fire","home_key":key,"point":[job.x,job.z],"due":slot+12,"arrival":-1,"facility":""})
 
 func _incidents(city,slot:int)->void:
+	if incidents.is_empty():return
 	var d=city.demography
 	var homes:Dictionary={};var persons:Dictionary={}
 	for id in d.homes:homes[_key(d.homes[id])]=id
@@ -355,10 +356,12 @@ func _incidents(city,slot:int)->void:
 	for h in d.households.values():
 		for p in h.members:persons[int(p.id)]={"p":p,"home":str(h.home)}
 	var capacity:=_capacity(city,false)
+	var assigned:Dictionary={}
 	for car in city.cars:
 		if str(car.get("vehicle_type","")) in ["health","fire","security"]:
 			var depot:String=str(car.get("service_origin",""))
 			if not depot.is_empty():capacity[depot]=maxi(0,int(capacity.get(depot,0))-1)
+			if car.has("incident_id"):assigned[int(car.incident_id)]=str(car.get("trip_target",""))
 	# Earliest deadlines first; remove backwards without invalidating indexes.
 	incidents.sort_custom(func(a,b):return int(a.get("due",0))>int(b.get("due",0)))
 	for i in range(incidents.size()-1,-1,-1):
@@ -376,22 +379,36 @@ func _incidents(city,slot:int)->void:
 					if h.home==id:
 						for p in h.members:p.happy=maxi(0,int(p.happy)-10)
 			event_counts.failed+=1;t.overdue=true
-		if bool(t.get("dispatched",false)):continue
-		var facility:=_facility(city,home,t.kind,capacity)
-		if facility.is_empty():continue
-		if city._dispatch_sample_trip(facility,id,str(t.kind),-1,int(t.id)):
-			t.facility=facility;t.dispatched=true;capacity[facility]-=1
-			if not member.is_empty():member.p.activity="等待救援";member.p.destination=facility
+		# A live assignment prevents duplicate dispatch. If a patient moved,
+		# the original car returns after reaching its old address without clearing the event.
+		if assigned.has(int(t.id)):
+			t.dispatched=str(assigned[int(t.id)])==id
+			continue
+		t.dispatched=false
+		var available:=capacity.duplicate()
+		for attempt in range(3):
+			var facility:=_facility(city,home,t.kind,available)
+			if facility.is_empty():break
+			if city._dispatch_sample_trip(facility,id,str(t.kind),-1,int(t.id)):
+				t.facility=facility;t.dispatched=true;capacity[facility]-=1
+				if not member.is_empty():member.p.activity="等待救援";member.p.destination=facility
+				break
+			available.erase(facility)
 
-func vehicle_arrived(city,id:int)->void:
+func vehicle_arrived(city,id:int,lot:String)->bool:
 	for i in range(incidents.size()):
 		var t:Dictionary=incidents[i]
 		if int(t.get("id",-1))!=id:continue
+		if str(t.get("home",""))!=lot:
+			t.dispatched=false;return false
 		for h in city.demography.households.values():
 			for p in h.members:
-				if int(p.id)==int(t.get("person",-1)):p.sick=0;p.health=mini(100,int(p.health)+12);p.activity="在家"
+				if int(p.id)==int(t.get("person",-1)):
+					if str(h.home)!=lot:t.dispatched=false;return false
+					p.sick=0;p.health=mini(100,int(p.health)+12);p.activity="在家"
 		event_counts[t.kind]=int(event_counts.get(t.kind,0))+1;incidents.remove_at(i)
-		return
+		return true
+	return false
 
 func vehicle_lost(id:int)->void:
 	for t in incidents:

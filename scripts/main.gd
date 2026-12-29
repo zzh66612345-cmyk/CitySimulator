@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.20.1"
+const VERSION := "0.20.2"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -146,6 +146,11 @@ func _preview_v20()->void:
 	await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png("/tmp/city-v20-roads.png")
+	camera.view_mode="street";camera.focus=Vector3(1095,0,-62);camera.distance=70;camera.yaw=0.05;camera.update_pose()
+	await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/city-v202-road-contact.png")
+	camera.view_mode="auto";camera.focus=Vector3(1145,0,135);camera.distance=260;camera.update_pose()
 	pause_menu()
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -2037,6 +2042,9 @@ func _test_v10_civic()->void:
 	assert(c.place_road(Vector2(1220,160),Vector2(1220,-180),"road_small"))
 	var home_id:String=str(c.demography.homes.keys()[0])
 	c.demography.death_events[home_id]=2
+	# This fixture must create a visibly marked pickup, rather than rely on
+	# incidental sub-threshold garbage generated during earlier tests.
+	c.civic.garbage_waiting[home_id]=c.civic.GARBAGE_ALERT_THRESHOLD+12
 	c.civic.last_day=c.demography.day-1;c.civic.day_tick(c)
 
 	assert(not c.civic.orders.is_empty())
@@ -2094,7 +2102,7 @@ func _test_v18_logistics(c)->void:
 	var collected_two:=false
 	var stopped:Dictionary={};var verified_dwell:=0
 	assert(is_equal_approx(c.WASTE_STOP_SECONDS,2.5))
-	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,-1))==0,"An existing truck can carry both small piles")
+	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,-1))==1,"An uncommitted truck must not suppress a visible warning")
 	for i in range(18000):
 		c.traffic_clock+=0.12;c._advance_traffic(0.12)
 		for car in c.cars:
@@ -2139,6 +2147,7 @@ func _test_v18_logistics(c)->void:
 	print("CITY_V20_WASTE_OK")
 	_test_v201_route_pickup(c,depot,index)
 	print("CITY_V201_WASTE_OK")
+	_test_v202_waste(c,depot,index,home,stop)
 	c.civic.restore(previous,c.demography.day);c.civic.rebuild(c)
 	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
 	# Real transfer facility and recycler must accept and process material on a
@@ -2176,6 +2185,43 @@ func _test_v18_logistics(c)->void:
 	c.restore(prior_city)
 	print("CITY_V18_LOGISTICS_OK")
 
+func _test_v202_waste(c,depot:Dictionary,index:int,home:String,stop:String)->void:
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	c.civic.garbage_waiting.clear();c.civic.death_waiting.clear();c.civic.orders.clear()
+	var a:int=c.civic.order_serial+1;c.civic.order_serial+=3
+	c.civic.orders=[{"id":a,"home":home,"facility":depot.key,"kind":"garbage","amount":3,"phase":"queued","created":0},{"id":a+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":28,"phase":"queued","created":10}]
+	c.civic.rebuild(c);c._refresh_city_alerts()
+	assert(not c.civic.needs_collection(home) and c.civic.needs_collection(stop))
+	var marked:=false
+	for warning in c.city_alerts:
+		if warning.kind=="garbage":
+			assert(warning.id!=home)
+			if warning.id==stop:marked=true
+	assert(marked)
+	assert(int(c.civic.waste_dispatch_budget(c).get(depot.key,0))==1)
+	c.civic.fleet_tick(c)
+	assert(c.civic.orders[0].phase=="outbound" and c.civic.orders[0].home==stop)
+	assert(c.cars.size()==1 and str(c.cars[0].trip_target)==stop)
+	assert(not c.civic.pickup_at(c,a+1,home),"Wrong address must not clear the order")
+	var before:int=c.civic.garbage_processed
+	for j in range(18000):
+		c.traffic_clock+=0.12;c._advance_traffic(0.12)
+		for car in c.cars:
+			assert(str(car.get("trip_target",""))!=home,"Unmarked building must not be a stop")
+		if c.civic.garbage_processed==before+28 and c.cars.is_empty():break
+	assert(c.civic.garbage_processed==before+28 and c.cars.is_empty())
+	assert(c.civic.waiting_at(home,"garbage")==3 and not c.civic.needs_collection(stop))
+	c.civic.garbage_waiting[home]=5;c.civic.refresh_waiting()
+	assert(c.civic.needs_collection(home),"Several small batches must combine into one warning")
+	assert(not c._dispatch_sample_trip("m:%d"%index,home,"fire"),"No emergency trip without incident")
+	var point:=Vector2(c.demography.homes[home].x,c.demography.homes[home].z)
+	assert(absf(c._road_y(point,false)-terrain.surface_height_at(point.x,point.y)-0.22)<0.001)
+	var verts:=PackedVector3Array();var triangles:=PackedInt32Array()
+	c._terrain_triangle(point,point+Vector2(14,0),point+Vector2(0,14),false,{},0.13,verts,triangles)
+	assert(verts.size()>3 and triangles.size()==verts.size(),"Junction surface must actually be subdivided")
+	for v in verts:assert(absf(v.y-terrain.surface_height_at(v.x,v.z)-0.35)<0.002)
+	print("CITY_V202_SERVICE_ROAD_OK")
+
 func _test_v201_route_pickup(c,depot:Dictionary,index:int)->void:
 	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
 	c.civic.orders.clear();c.civic.garbage_waiting.clear();c.civic.rebuild(c)
@@ -2205,6 +2251,7 @@ func _test_v201_route_pickup(c,depot:Dictionary,index:int)->void:
 			var leg:int=via_plan.plan.route.size()-1
 			var position:=maxi(0,leg-1)
 			var fake:Dictionary={"service_orders":[order],"target_slot":target_plan.dest,"route":route,"route_pos":position,"distance":float(via_plan.plan.start) if position==0 else 0.0,"destination":float(onward.end),"velocity":0.0}
+			c.civic.refresh_waiting()
 			var picked:Dictionary=c.civic.route_pickup(c,fake)
 			if not picked.is_empty() and int(picked.id)==order+1:
 				found={"id":order,"via":via_id,"target":target_id,"via_plan":via_plan,"target_slot":target_plan.dest,"route":route,"end":onward.end}
@@ -2504,11 +2551,32 @@ func _test_v13_society()->void:
 	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
 	s._incidents(c,s._now(c))
 	assert(int(s.event_counts.health)==handled)
+	var expected_incident:=-1
+	for event in s.incidents:
+		if int(event.get("person",-1))==int(members[0].id):expected_incident=int(event.get("id",-1));break
+	var emergency:Dictionary={}
+	for car in c.cars:
+		if int(car.get("incident_id",-2))==expected_incident:emergency=car;break
+	assert(not emergency.is_empty() and emergency.has("incident_id"))
+	var emergency_id:=int(emergency.incident_id)
+	assert(not s.vehicle_arrived(c,emergency_id,"invalid:lot"))
+	assert(int(s.event_counts.health)==handled and int(members[0].sick)==1)
+	s._incidents(c,s._now(c))
+	var duplicates:=0
+	for car in c.cars:
+		if int(car.get("incident_id",-1))==emergency_id:duplicates+=1
+	assert(duplicates==1)
 	for step in range(10000):
 		if step%40==0:s._incidents(c,s._now(c))
 		c.traffic_clock+=0.1;c._advance_traffic(0.1)
 		if int(s.event_counts.health)>handled and int(members[0].sick)==0:break
 	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach designated resident")
+	var returned:=false
+	for step in range(10000):
+		c.traffic_clock+=0.1;c._advance_traffic(0.1)
+		if emergency not in c.cars:returned=true;break
+	assert(returned,"Emergency vehicle must return to its own depot")
+	print("CITY_V202_EMERGENCY_OK")
 	var saved:Dictionary=c.snapshot()
 	c.restore(saved)
 	assert(c.demography.total==people and c.society.last_hour==int(saved.society.last_hour))

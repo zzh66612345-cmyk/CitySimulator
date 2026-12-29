@@ -161,6 +161,12 @@ var traffic_visual:Node3D
 var signal_heads:Array=[]
 var cars:Array=[]
 var traffic_clock:=0.0
+var traffic_accumulator:=0.0
+const TRAFFIC_STEP:=1.0/30.0
+var traffic_index:Dictionary={}
+var traffic_index_active:=false
+var lighting_refresh_clock:=0.0
+var incident_retry_clock:=0.0
 var traffic_rng:=RandomNumberGenerator.new()
 var sewage_used:=0
 var sewage_capacity:=0
@@ -1415,16 +1421,19 @@ func _refresh_city_alerts()->void:
 	var en_route:Dictionary={}
 	for o in civic.orders:
 		if o.phase=="outbound":en_route[str(o.home)+":"+str(o.kind)]=true
-	for id in civic.targets:
-		for kind in ["garbage","death"]:
-			var n:int=civic.waiting_at(str(id),kind)
-			if n<=0 or (kind=="garbage" and n<8):continue
-			var status:="等待设施或合法往返路线"
-			if en_route.has(str(id)+":"+kind):status="服务车辆正在前往"
-			var capacity:int=civic.summary.get(kind,{}).get("capacity",0)
-			if capacity<=0:status="无可用设施，请建设或扩容"+("垃圾站" if kind=="garbage" else "墓地或火葬场")
-			var w:=_city_warning(str(id),kind,("垃圾积压 %d 单位"%n if kind=="garbage" else "待接运 %d 人"%n)+" · "+status)
-			if not w.is_empty():next.append(w)
+	# Iterate actual pending demand instead of checking every building twice.
+	for key in civic.waiting_totals:
+		var kind:=str(key).get_slice(":",0)
+		var id:=str(key).substr(kind.length()+1)
+		if not civic.targets.has(id):continue
+		var n:int=civic.waiting_at(id,kind)
+		if n<=0 or (kind=="garbage" and not civic.needs_collection(id)):continue
+		var status:="等待设施或合法往返路线"
+		if en_route.has(id+":"+kind):status="服务车辆正在前往"
+		var capacity:int=civic.summary.get(kind,{}).get("capacity",0)
+		if capacity<=0:status="无可用设施，请建设或扩容"+("垃圾站" if kind=="garbage" else "墓地或火葬场")
+		var w:=_city_warning(id,kind,("垃圾积压 %d 单位"%n if kind=="garbage" else "待接运 %d 人"%n)+" · "+status)
+		if not w.is_empty():next.append(w)
 	for t in society.incidents:
 		var id:String=str(t.get("home",""))
 		if id.is_empty():continue
@@ -1461,7 +1470,7 @@ func _box(parent:Node3D,center:Vector3,size:Vector3,color:Color)->MeshInstance3D
 	parent.add_child(node);return node
 
 func _road_y(p:Vector2,bridge:bool,profile:Dictionary={})->float:
-	var h:float=terrain.surface_height_at(p.x,p.y)+0.65
+	var h:float=terrain.surface_height_at(p.x,p.y)+0.22
 	var ground:=h
 	if bridge:
 		var shore:float=absf(p.x-terrain.river_x(p.y))-terrain.river_width(p.y)
@@ -1574,7 +1583,7 @@ func _mesh_surface(parent:Node3D,verts:PackedVector3Array,indices:PackedInt32Arr
 	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr)
 	var node:=MeshInstance3D.new();node.mesh=mesh
 	var mat:=_mat(color,unshaded);mat.cull_mode=BaseMaterial3D.CULL_DISABLED
-	if color in [Color("#444a4d"),Color("#505658"),Color("#bbb9ae"),Color("#b5b4ac"),Color("#9d9e96")] and not unshaded:
+	if color in [Color("#444a4d"),Color("#505658"),Color("#bbb9ae"),Color("#999d91"),Color("#9d9e96")] and not unshaded:
 		if not road_materials.has(color):
 			var texture:=ShaderMaterial.new();texture.shader=CITY_SURFACE;texture.set_shader_parameter("tint",color);texture.set_shader_parameter("grain_strength",0.16);texture.set_shader_parameter("grain_scale",5.0);road_materials[color]=texture
 		node.material_override=road_materials[color]
@@ -1604,35 +1613,73 @@ func _path_band(parent:Node3D,path:Array[Vector2],width:float,color:Color,offset
 		var n0:=_path_normal(path,i);var n1:=_path_normal(path,i+1)
 		for interval in intervals:
 			var base:=verts.size()
+			var across:=maxi(1,ceili(width/2.5))
 			for t in [interval.x,interval.y]:
 				var center:=path[i].lerp(path[i+1],t)
 				var normal:=n0.lerp(n1,t)
-				for side in [-1.0,1.0]:
-					var p:Vector2=center+normal*(offset+width*float(side)*0.5)
+				for k in range(across+1):
+					var p:Vector2=center+normal*(offset+width*(float(k)/across-0.5))
 					verts.append(Vector3(p.x,_road_y(p,bridge,profile)+elevation,p.y))
-			indices.append_array(PackedInt32Array([base,base+2,base+1,base+1,base+2,base+3]))
+			for k in range(across):
+				var v:=base+k;var w:=v+across+1
+				indices.append_array(PackedInt32Array([v,w,v+1,v+1,w,w+1]))
 	_mesh_surface(parent,verts,indices,color,unshaded)
 
-func _road_skirt(path:Array[Vector2],width:float,bridge:bool,profile:Dictionary)->void:
-	# Side faces and a sloped compacted verge anchor the road to the actual terrain.
+# A narrow sloping verge is a real mesh, not a vertical floating slab.
+func _verge_strip(outline:PackedVector2Array,normals:PackedVector2Array,bridge:bool,profile:Dictionary={},elevation:float=0.0)->void:
+	if outline.size()<2:return
 	var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for side in [-1.0,1.0]:
-		for i in range(path.size()-1):
-			var a:=path[i]+_path_normal(path,i)*width*0.5*float(side)
-			var b:=path[i+1]+_path_normal(path,i+1)*width*0.5*float(side)
-			var av:=Vector3(a.x,_road_y(a,bridge,profile)+0.055,a.y)
-			var bv:=Vector3(b.x,_road_y(b,bridge,profile)+0.055,b.y)
-			var ao:=a+_path_normal(path,i)*float(side)*0.60
-			var bo:=b+_path_normal(path,i+1)*float(side)*0.60
-			var ag:=Vector3(ao.x,terrain.surface_height_at(ao.x,ao.y)-0.025,ao.y)
-			var bg:=Vector3(bo.x,terrain.surface_height_at(bo.x,bo.y)-0.025,bo.y)
-			if bridge:
-				ag=av-Vector3.UP*0.58;bg=bv-Vector3.UP*0.58
-			for v in [av,bv,ag,ag,bv,bg]:st.add_vertex(v)
+	for i in range(outline.size()-1):
+		var a:=outline[i];var b:=outline[i+1]
+		var av:=Vector3(a.x,_road_y(a,bridge,profile)+elevation+0.012,a.y)
+		var bv:=Vector3(b.x,_road_y(b,bridge,profile)+elevation+0.012,b.y)
+		var ao:=a+normals[i]*1.25;var bo:=b+normals[i+1]*1.25
+		var ag:=Vector3(ao.x,terrain.surface_height_at(ao.x,ao.y)-0.045,ao.y)
+		var bg:=Vector3(bo.x,terrain.surface_height_at(bo.x,bo.y)-0.045,bo.y)
+		if bridge:ag=av-Vector3.UP*0.48;bg=bv-Vector3.UP*0.48
+		# Match the outer vertex to the real terrain palette and let the
+		# terrain shader blend its noise into the compacted verge.
+		var edge_color:=Color("#858a77")
+		var ga:Color=terrain._terrain_color(ag.x,ag.z,ag.y,Vector3.UP) if not bridge else edge_color
+		var gb:Color=terrain._terrain_color(bg.x,bg.z,bg.y,Vector3.UP) if not bridge else edge_color
+		var vertices:=[av,bv,ag,ag,bv,bg] if (bv-av).cross(ag-av).y<0 else [av,ag,bv,ag,bg,bv]
+		for v in vertices:
+			st.set_color(ga if v==ag else (gb if v==bg else edge_color));st.add_vertex(v)
 	st.generate_normals()
 	var node:=MeshInstance3D.new();node.mesh=st.commit()
-	var mat:=_mat(Color("#89897d") if not bridge else Color("#6d7476"));mat.cull_mode=BaseMaterial3D.CULL_DISABLED
-	node.material_override=mat;node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;visual.add_child(node)
+	if bridge:
+		var mat:=_mat(Color("#6d7476"));mat.cull_mode=BaseMaterial3D.CULL_DISABLED;node.material_override=mat
+	else:node.material_override=terrain.terrain_material
+	node.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;visual.add_child(node)
+
+func _road_skirt(path:Array[Vector2],width:float,bridge:bool,profile:Dictionary)->void:
+	for side in [-1.0,1.0]:
+		var outline:=PackedVector2Array();var normals:=PackedVector2Array()
+		for i in range(path.size()):
+			var n:=_path_normal(path,i)*float(side)
+			outline.append(path[i]+n*width*0.5);normals.append(n.normalized())
+		_verge_strip(outline,normals,bridge,profile)
+
+func _terrain_triangle(a:Vector2,b:Vector2,c:Vector2,bridge:bool,profile:Dictionary,elevation:float,verts:PackedVector3Array,indices:PackedInt32Array)->void:
+	# Subdivide large polygons so T/Y/X junctions and caps follow the same
+	# rendered terrain instead of stretching a plane across hills.
+	if maxf(a.distance_to(b),maxf(b.distance_to(c),c.distance_to(a)))>4.0:
+		var ab:=(a+b)*0.5;var bc:=(b+c)*0.5;var ca:=(c+a)*0.5
+		_terrain_triangle(a,ab,ca,bridge,profile,elevation,verts,indices)
+		_terrain_triangle(ab,b,bc,bridge,profile,elevation,verts,indices)
+		_terrain_triangle(ca,bc,c,bridge,profile,elevation,verts,indices)
+		_terrain_triangle(ab,bc,ca,bridge,profile,elevation,verts,indices)
+		return
+	var base:=verts.size()
+	for q in [a,b,c]:verts.append(Vector3(q.x,_road_y(q,bridge,profile)+elevation,q.y))
+	indices.append_array(PackedInt32Array([base,base+1,base+2]))
+
+func _terrain_polygon(poly:PackedVector2Array,bridge:bool,profile:Dictionary,elevation:float,color:Color)->void:
+	var tris:=Geometry2D.triangulate_polygon(poly)
+	var verts:=PackedVector3Array();var indices:=PackedInt32Array()
+	for k in range(0,tris.size(),3):
+		_terrain_triangle(poly[tris[k]],poly[tris[k+1]],poly[tris[k+2]],bridge,profile,elevation,verts,indices)
+	_mesh_surface(visual,verts,indices,color,false)
 
 func _junction_patch(j:Dictionary)->void:
 	if j.get("through",false) or j.get("arms",[]).size()<2:return
@@ -1642,12 +1689,18 @@ func _junction_patch(j:Dictionary)->void:
 	for surface in [false,true]:
 		var hull:=ROAD_GEOMETRY.junction_outline(j.p,j.arms,reach,surface)
 		if hull.size()<3:continue
-		var indices:=Geometry2D.triangulate_polygon(hull)
-		var verts:=PackedVector3Array()
-		for q in hull:verts.append(Vector3(q.x,_road_y(q,j.bridge)+(0.155 if surface else 0.025),q.y))
 		var color:=Color("#444a4d") if highway else Color("#505658")
-		if not surface:color=Color("#9d9e96") if highway else Color("#b5b4ac")
-		_mesh_surface(visual,verts,indices,color,false)
+		if not surface:color=Color("#9d9e96") if highway else Color("#999d91")
+		_terrain_polygon(hull,j.bridge,{},0.145 if surface else 0.015,color)
+		if not surface and not j.bridge:
+			var outline:=PackedVector2Array();var normals:=PackedVector2Array()
+			for k in range(hull.size()):
+				var a:Vector2=hull[k];var b:Vector2=hull[(k+1)%hull.size()]
+				var steps:=maxi(1,ceili(a.distance_to(b)/2.5))
+				for m in range(steps):
+					var q:=a.lerp(b,float(m)/steps);outline.append(q);normals.append((q-Vector2(j.p)).normalized())
+			outline.append(outline[0]);normals.append(normals[0])
+			_verge_strip(outline,normals,false,{},0.015)
 
 func _road_end(path:Array[Vector2],end:int,d:Dictionary,shoulder:float,highway:bool)->void:
 	var p:=path[end]
@@ -1659,16 +1712,16 @@ func _road_end(path:Array[Vector2],end:int,d:Dictionary,shoulder:float,highway:b
 	var n:=Vector2(-direction.y,direction.x)
 	for top in [false,true]:
 		var half:=float(d.width)*0.5-(shoulder if top else 0.0)
-		var depth:=0.9 if top else 2.0
-		var polygon:=PackedVector2Array()
-		for k in range(13):
-			var a:=PI*float(k)/12.0
+		var depth:=1.1 if top else 2.0
+		var polygon:=PackedVector2Array();var normals:=PackedVector2Array()
+		for k in range(17):
+			var a:=PI*float(k)/16.0
 			polygon.append(p+n*cos(a)*half+direction*sin(a)*depth)
-		var verts:=PackedVector3Array()
-		for q in polygon:verts.append(Vector3(q.x,_road_y(q,false,d)+(0.14 if top else 0.01),q.y))
-		_mesh_surface(visual,verts,Geometry2D.triangulate_polygon(polygon),Color("#444a4d") if top and highway else (Color("#505658") if top else Color("#b5b4ac")),false)
-	# Thin transverse end marking before the rounded curb.
-	_path_band(visual,[p-n*(float(d.width)*0.5-shoulder),p+n*(float(d.width)*0.5-shoulder)],0.26,Color("#b9b9ad"),0,0.26,false,false,false,false,d)
+			normals.append((n*cos(a)+direction*sin(a)).normalized())
+		_terrain_polygon(polygon,false,d,0.13 if top else 0.0,Color("#444a4d") if top and highway else (Color("#505658") if top else Color("#999d91")))
+		if not top:_verge_strip(polygon,normals,false,d)
+	# A restrained end line, level with the pavement.
+	_path_band(visual,[p-n*(float(d.width)*0.5-shoulder),p+n*(float(d.width)*0.5-shoulder)],0.18,Color("#a9ada0"),0,0.18,false,false,false,false,d)
 
 func _plant_batch(points:Array,tree:bool)->void:
 	if points.is_empty():return
@@ -1737,7 +1790,7 @@ func _road_landscape(path:Array[Vector2],d:Dictionary,highway:bool)->void:
 	_plant_batch(bushes,false);_plant_batch(trees,true)
 
 func _road_draw(d:Dictionary)->void:
-	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),5.0)
+	var path:=ROAD_GEOMETRY.densify(ROAD_GEOMETRY.points(d),3.0)
 	var width:float=d.width;var bridge:bool=d.bridge
 	var kind:String=d.kind
 	var highway:bool=ROAD_TYPES[kind].highway
@@ -1748,16 +1801,16 @@ func _road_draw(d:Dictionary)->void:
 		_draw_tunnel(d,path)
 		return
 	_road_skirt(path,width,bridge,d)
-	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#b5b4ac"),0,0,bridge,false,false,false,d)
+	_path_band(visual,path,width,Color("#9d9e96") if highway else Color("#999d91"),0,0,bridge,false,false,false,d)
 	_path_band(visual,path,width-2.0*shoulder,Color("#444a4d") if highway else Color("#505658"),0,0.13,bridge,false,false,false,d)
 	for end in [0,path.size()-1]:_road_end(path,end,d,shoulder,highway)
 	_road_landscape(path,d,highway)
 	var lane_edge:=width*0.5-shoulder-0.22
 	for side in [-1.0,1.0]:
-		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.28,bridge,true,false,false,d)
+		_path_band(visual,path,0.48,Color("#d8d6ce"),side*lane_edge,0.19,bridge,true,false,false,d)
 		if not highway:
 			# Raised curb seam, outside the vehicle surface, follows curved roads.
-			_path_band(visual,path,0.24,Color("#8f9691"),side*(width*0.5-0.18),0.20,bridge,true,false,false,d)
+			_path_band(visual,path,0.24,Color("#8f9691"),side*(width*0.5-0.18),0.10,bridge,true,false,false,d)
 	if kind=="road_one":
 		var distance:=0.0;var next:=13.0
 		for i in range(path.size()-1):
@@ -1766,20 +1819,20 @@ func _road_draw(d:Dictionary)->void:
 				var p:=a.lerp(b,(next-distance)/length)
 				if not _near_junction(p):
 					var dir:Vector2=(b-a).normalized();var right:=Vector2(-dir.y,dir.x)
-					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#d8ca98"),0,0.32,bridge,false,false,false,d)
+					_path_band(visual,[p-dir*2.3,p+dir*2.3],0.45,Color("#d8ca98"),0,0.20,bridge,false,false,false,d)
 					for side in [-1.0,1.0]:
-						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#d8ca98"),0,0.32,bridge,false,false,false,d)
+						_path_band(visual,[p+dir*2.3,p+dir*0.7+right*float(side)*1.1],0.45,Color("#d8ca98"),0,0.20,bridge,false,false,false,d)
 				next+=26.0
 			distance+=length
 	elif lanes==4:
 		for side in [-1.0,1.0]:
-			_path_band(visual,path,0.48,Color("#d8d6ce"),side*(lane_edge*0.52),0.31,bridge,true,false,true,d)
-			_path_band(visual,path,0.33,Color("#d5b65f"),side*0.42,0.29,bridge,true,false,false,d)
+			_path_band(visual,path,0.48,Color("#d8d6ce"),side*(lane_edge*0.52),0.19,bridge,true,false,true,d)
+			_path_band(visual,path,0.33,Color("#d5b65f"),side*0.42,0.19,bridge,true,false,false,d)
 	else:
-		_path_band(visual,path,0.56,Color("#d5b65f"),0,0.29,bridge,true,false,not highway,d)
+		_path_band(visual,path,0.56,Color("#d5b65f"),0,0.19,bridge,true,false,not highway,d)
 	if highway:
 		# Painted shoulder and median visually distinguish limited-access highways.
-		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.30,bridge,true,false,false,d)
+		_path_band(visual,path,0.52,Color("#c4d0d2"),0,0.19,bridge,true,false,false,d)
 	if bridge:
 		var last:=path[0]
 		for p in path:
@@ -1833,14 +1886,14 @@ func _draw_intersection(node_id:int)->void:
 		for k in range(stripes):
 			var offset:float=(float(k)+0.5)*width/stripes-width*0.5
 			var q:=center+normal*offset
-			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#dad8cf"),0,0.38,false,false,false)
+			_path_band(visual,[q-direction*1.4,q+direction*1.4],0.72,Color("#dad8cf"),0,0.20,false,false,false)
 		var line:=center+direction*3.5
 		var incoming:=false
 		for edge_id in network.road_edges.get(arm.road,[]):
 			var edge:Dictionary=network.edges[edge_id]
 			if edge.b==node_id and (network.nodes[edge.a]-p).normalized().dot(direction)>0.92:incoming=true;break
 		if not incoming:continue
-		_path_band(visual,[line-normal*width*0.48,line+normal*(width*0.48 if str(roads[arm.road].kind)=="road_one" else 0.0)],0.38,Color("#d4d1c6"),0,0.38,false)
+		_path_band(visual,[line-normal*width*0.48,line+normal*(width*0.48 if str(roads[arm.road].kind)=="road_one" else 0.0)],0.38,Color("#d4d1c6"),0,0.20,false)
 		var pos:=center-normal*(float(arm.width)*0.5-0.55)+direction*2.2
 		var reach:=maxf(1.7,float(arm.width)*0.28-0.55)
 		if str(roads[arm.road].kind)=="road_one":reach=float(arm.width)*0.5-0.55
@@ -1896,6 +1949,7 @@ func vehicle_details(car:Dictionary)->Dictionary:
 	if kind=="garbage" and car.get("collecting",false) and car.has("parked"):
 		status="路边收集垃圾 · 剩余 %.1f 秒"%maxf(0.0,WASTE_STOP_SECONDS-float(car.parked))
 	elif kind=="garbage" and car.get("retire_at_bay",false) and not car.has("parked"):status="返回设施卸货" if float(car.velocity)>=0.5 else "返场途中 · 等待通行"
+	elif kind in ["health","fire","security"] and car.get("retire_at_bay",false):status="事件已处理 · 返回原站"
 	var loaded:=0;var requested:=0;var queued:=0
 	for o in civic.orders:
 		if int(o.id) in car.get("service_orders",[]):
@@ -2021,7 +2075,7 @@ func _redraw_traffic_batch()->void:
 				if night_amount>0.28:
 					_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(side*half_width,light_y,half_length+0.025),Vector3(0.34,0.15,0.05),Color("#fff4c9"));lamps+=1
 				_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(side*half_width,light_y,-half_length-0.025),Vector3(0.30,0.15,0.05),Color("#ff5840") if float(car.velocity)<1.0 else Color("#9f392e"));lamps+=1
-		if kind in ["health","fire","security"] and car.get("service_sample",false) and not car.has("parked"):
+		if kind in ["health","fire","security"] and car.has("incident_id") and not car.has("parked"):
 			var flash:=posmod(floori(traffic_clock*3.0),2)
 			_vehicle_part(vehicle_batches.lamps,lamps,b,p+b*Vector3(0,2.83 if large else 1.64,half_length*0.30 if large else 0.0),Vector3(0.82,0.14,0.28),Color("#ff4a37") if flash==0 else Color("#47acff"));lamps+=1
 		if kind in ["bus","truck","fire","garbage","health","death","van","suv"]:
@@ -2109,9 +2163,16 @@ func _spawn_traffic(preserved:Array=[])->void:
 			cars[-1].color=old.color;cars[-1].lane=old.lane;cars[-1].velocity=old.velocity;_position_car(cars[-1])
 	_redraw_traffic_batch()
 
+func _index_traffic_car(car:Dictionary,edge_id:int)->void:
+	if not traffic_index.has(edge_id):traffic_index[edge_id]=[]
+	if car not in traffic_index[edge_id]:traffic_index[edge_id].append(car)
+
+func _edge_cars(edge_id:int)->Array:
+	return traffic_index.get(edge_id,[]) if traffic_index_active else cars
+
 func _lane_clear(edge_id:int,distance:float,except:Dictionary={},lane:int=-1)->bool:
-	for c in cars:
-		if c==except or c.has("parked"):continue
+	for c in _edge_cars(edge_id):
+		if c==except or c.has("parked") or c.get("retired",false):continue
 		if int(c.edge)==edge_id and absf(float(c.distance)-distance)<10.0:
 			if lane<0 or int(c.lane)==lane or c.has("lane_change"):return false
 		if not c.turn.is_empty() and int(c.turn.next)==edge_id and absf(float(c.turn.entry)-distance)<10.0:return false
@@ -2320,6 +2381,7 @@ func _begin_departure(car:Dictionary,plan:Dictionary,target:String="")->bool:
 	if path.is_empty():return false
 	if not target.is_empty():car.target_slot=target;_claim_slot(target,car)
 	car.access=path;car.erase("parked")
+	if traffic_index_active:_index_traffic_car(car,first)
 	return true
 
 # Insert an on-route stop without dropping the primary assignment. Both bays
@@ -2368,7 +2430,8 @@ func _complete_parking(car:Dictionary,key:String)->void:
 	_park_at_slot(car,key)
 	if car.has("service_order"):
 		if car.get("retire_at_bay",false):
-			for oid in car.get("service_orders",[car.service_order]):civic.arrived(self,int(oid))
+			for oid in car.get("service_orders",[car.service_order]):civic.arrived(self,int(oid),false)
+			civic.refresh_after_service(self)
 			car.erase("service_order");car.erase("service_orders")
 		else:
 			# The truck has reached the loading bay but only collects after stopping.
@@ -2382,6 +2445,7 @@ func _release_junction(car:Dictionary)->void:
 
 func _retire_car(i:int)->void:
 	var car:Dictionary=cars[i];_release_junction(car)
+	if traffic_index_active:car.retired=true
 	if car.has("service_order"):
 		for oid in car.get("service_orders",[car.service_order]):civic.lost_vehicle(int(oid))
 	if car.has("incident_id"):society.vehicle_lost(int(car.incident_id))
@@ -2398,6 +2462,10 @@ func _travel_progress(car:Dictionary)->void:
 	car.trip.progress=maxf(float(car.trip.progress),minf(0.999,d/maxf(1.0,float(car.route_length))))
 
 func _advance_traffic(delta:float)->void:
+	traffic_index.clear();traffic_index_active=true
+	for c in cars:
+		_index_traffic_car(c,int(c.edge))
+		if not c.turn.is_empty():_index_traffic_car(c,int(c.turn.next))
 	for i in range(cars.size()-1,-1,-1):
 		var car:Dictionary=cars[i]
 		var edge:Dictionary=network.edges[int(car.edge)]
@@ -2415,10 +2483,15 @@ func _advance_traffic(delta:float)->void:
 				var dwell:=WASTE_STOP_SECONDS if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order") else 4.0
 				if float(car.parked)>=dwell:
 					if car.get("collecting",false):
-						civic.arrived(self,int(car.service_order));car.erase("collecting")
-						if str(car.get("vehicle_type",""))=="garbage":civic.collect_same_lot(self,car)
+						var lot:=str(parking_slots.get(str(car.current_slot),{}).get("lot",""))
+						if civic.pickup_at(self,int(car.service_order),lot):
+							if str(car.get("vehicle_type",""))=="garbage":civic.collect_same_lot(self,car)
+						else:
+							civic.lost_vehicle(int(car.service_order));car.service_orders.erase(int(car.service_order))
+							car.finish_run=true
+						car.erase("collecting");civic.refresh_after_service(self)
 					if car.get("responding",false):
-						society.vehicle_arrived(self,int(car.incident_id));car.erase("incident_id");car.erase("responding");_refresh_city_alerts()
+						society.vehicle_arrived(self,int(car.incident_id),str(parking_slots.get(str(car.current_slot),{}).get("lot","")));car.erase("incident_id");car.erase("responding");_refresh_city_alerts()
 					var source:=str(car.current_slot)
 					if car.has("waste_resume") and _resume_waste_primary(car,source):continue
 					if str(car.get("vehicle_type",""))=="garbage" and car.has("service_order") and not car.get("finish_run",false):
@@ -2525,8 +2598,8 @@ func _advance_traffic(delta:float)->void:
 			if next>=0 and dir.cross(_direction(next)) < -0.18:desired=0
 		if wide and not car.local and next>=0 and dir.dot(_direction(next))>0.96:
 			# On highways, overtake a slower lead vehicle only when the adjacent lane is clear.
-			for other in cars:
-				if other==car or int(other.edge)!=int(car.edge) or int(other.lane)!=int(car.lane):continue
+			for other in _edge_cars(int(car.edge)):
+				if other==car or other.get("retired",false) or int(other.edge)!=int(car.edge) or int(other.lane)!=int(car.lane):continue
 				var gap:=float(other.distance)-float(car.distance)
 				if gap>5.0 and gap<35.0 and float(other.velocity)<float(edge.speed)*0.70:
 					desired=1-int(car.lane);break
@@ -2552,8 +2625,8 @@ func _advance_traffic(delta:float)->void:
 				elif float(car.distance)>=stop-0.8:
 					junction_owner[node]=car.body.get_instance_id();car.reserved=node
 			if int(car.reserved)!=node and float(car.distance)<stop:limit=minf(limit,stop)
-		for other in cars:
-			if other==car or other.has("parked") or int(other.edge)!=int(car.edge):continue
+		for other in _edge_cars(int(car.edge)):
+			if other==car or other.get("retired",false) or other.has("parked") or int(other.edge)!=int(car.edge):continue
 			if int(ROAD_TYPES[roads[edge.road].kind].lanes)==4 and int(other.lane)!=int(car.lane) and not car.has("lane_change") and not other.has("lane_change"):continue
 			var gap:=float(other.distance)-float(car.distance)
 			if gap>0:limit=minf(limit,maxf(float(car.distance),float(other.distance)-(12.0 if str(other.get("vehicle_type","")) in ["truck","bus","garbage","fire"] or str(car.get("vehicle_type","")) in ["truck","bus","garbage","fire"] else 6.5)))
@@ -2571,7 +2644,7 @@ func _advance_traffic(delta:float)->void:
 			if next>=0:
 				if (signalized or junction) and int(car.reserved)!=node:car.velocity=0.0;continue
 				if not network.legal_transition(int(car.edge),next):_retire_car(i);continue
-				car.turn=_make_turn(car,next,trim_in,trim_out);car.erase("next")
+				car.turn=_make_turn(car,next,trim_in,trim_out);car.erase("next");_index_traffic_car(car,next)
 			elif car.has("bus_id"):
 				var l:Dictionary=urban.lines.get(car.bus_id,{})
 				if l.is_empty() or not l.active:_retire_car(i);continue
@@ -2585,6 +2658,8 @@ func _advance_traffic(delta:float)->void:
 				commuters_finished+=1;_retire_car(i)
 			elif not car.local or car.has("shuttle"):_retire_car(i)
 			else:car.velocity=0.0
+
+	traffic_index_active=false;traffic_index.clear()
 
 func _sync_commuters()->void:
 	# Sample a bounded number of actual workers, never invent trips in an empty city.
@@ -2670,6 +2745,7 @@ func service_plan(source:String,target:String,free_only:bool=true,dedicated:bool
 
 func _dispatch_sample_trip(source:String,target:String,kind:String,order_id:int=-1,incident_id:int=-1)->bool:
 	if cars.size()>=58:return false
+	if kind in ["health","fire","security"] and incident_id<0:return false
 	var choice:=service_plan(source,target)
 	if choice.is_empty():return false
 	var origin:String=choice.origin;var dest:String=choice.dest
@@ -2689,8 +2765,7 @@ func _sync_trade_traffic()->void:
 	var budget:=2
 	for trip in society.delivered_trips:
 		if trip.mode=="service":
-			if _dispatch_sample_trip(str(trip.source_id),str(trip.target_id),str(trip.service)):budget-=1
-			continue
+			continue # Emergency vehicles are dispatched exclusively by society.incidents.
 		if budget<=0 or cars.size()>=48:break
 		var source:String=str(trip.get("source_id",society.live.get(trip.get("source",""),"")))
 		var target:String=str(trip.get("target_id",society.live.get(trip.get("target",""),"")))
@@ -2720,6 +2795,7 @@ func _sync_trade_traffic()->void:
 			else:_retire_car(cars.size()-1)
 
 func _tick_utilities()->void:
+	utility_clock=0.0
 	var before_social:int=society.last_hour
 	society.tick(self)
 	if society.last_hour>before_social:_sync_trade_traffic()
@@ -2781,6 +2857,7 @@ func _process(delta:float)->void:
 	if simulation_paused or time_speed==0:return
 	urban.weather_amount=move_toward(urban.weather_amount,urban.weather_target,minf(delta,0.1)*0.035*time_speed)
 	var elapsed:=minf(delta,0.25)*time_speed
+	lighting_refresh_clock+=delta;incident_retry_clock+=delta
 	traffic_spawn_clock+=elapsed
 	development_clock+=elapsed
 	if development_clock>=0.55:
@@ -2792,12 +2869,15 @@ func _process(delta:float)->void:
 		demography.tick(seconds,development.plots,false)
 		civic.day_tick(self)
 		civic.fleet_tick(self)
+		if incident_retry_clock>=0.8 and society.incidents.any(func(t):return not t.get("dispatched",false)):
+			incident_retry_clock=0.0;society._incidents(self,society._now(self))
 		_refresh_city_alerts()
 		if demography.arrivals_changed:commute_rebuild=true
 		_sync_local_traffic()
 		if economy.slot(demography)>economy.last_slot:_tick_utilities()
 		_sync_commuters()
-		update_night_lighting(night_amount)
+		if lighting_refresh_clock>=1.0:
+			lighting_refresh_clock=0.0;update_night_lighting(night_amount)
 		if not inspected_plot.is_empty():_inspect_plot()
 		else:changed.emit()
 	utility_clock+=elapsed
@@ -2813,12 +2893,18 @@ func _process(delta:float)->void:
 	for mat in effluent_materials:mat.set_shader_parameter("flow_time",effluent_time)
 	if is_instance_valid(people):people.draw_frame(minf(delta,0.15)*time_speed,city_camera,demography,network,terrain,population_clock,traffic_clock,junction_owner)
 	if network.edges.is_empty():return
-	for step in range(time_speed):
-		traffic_clock+=minf(delta,0.1)
-		_advance_traffic(minf(delta,0.1))
-	for head in signal_heads:
-		var state:int=network.signal_state(head.node,head.dir,traffic_clock)
-		head.green.visible=state==2;head.amber.visible=state==1;head.red.visible=state==0
+	# Fixed simulation steps: avoid 3 expensive full traffic sweeps per
+	# rendered frame at 3x. Bound catch-up to prevent a slow-frame spiral.
+	traffic_accumulator=minf(traffic_accumulator+minf(delta,0.1)*time_speed,TRAFFIC_STEP*6.0)
+	var steps:=0
+	while traffic_accumulator>=TRAFFIC_STEP and steps<4:
+		traffic_accumulator-=TRAFFIC_STEP;steps+=1
+		traffic_clock+=TRAFFIC_STEP;_advance_traffic(TRAFFIC_STEP)
+	if steps>0:
+		for head in signal_heads:
+			var state:int=network.signal_state(head.node,head.dir,traffic_clock)
+			if int(head.get("last_state",-1))==state:continue
+			head.last_state=state;head.green.visible=state==2;head.amber.visible=state==1;head.red.visible=state==0
 	traffic_render_clock+=delta
 	if traffic_render_clock>=traffic_render_interval:traffic_render_clock=0.0;_redraw_traffic_batch()
 
@@ -3097,7 +3183,7 @@ func _building_draw(d:Dictionary,index:int)->void:
 		var front:=p+facing*size.y*0.5
 		var roadside:Vector2=Vector2(face.nearest)-facing*(float(face.road_width)*0.5+0.4)
 		if front.distance_to(roadside)>1.0 and (roadside-front).dot(facing)>0:
-			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),2.8 if kind=="house" else 5.0,Color("#a5a8a0"),0,-0.39,false)
+			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),2.8 if kind=="house" else 5.0,Color("#a5a8a0"),0,-0.13,false)
 		var marker_color:=Color("#47b98b") if supplied[index] else Color("#e6b15a")
 		_box(info_visual,Vector3(p.x,deck+(18 if kind!="factory" else 28),p.y),Vector3(4,3,4),marker_color)
 
@@ -3136,7 +3222,7 @@ func _draw_facility(d:Dictionary,index:int,p:Vector2,angle:float,face:Dictionary
 		var front:=p+toward*size.y*0.5
 		var roadside:Vector2=Vector2(face.nearest)-toward*(float(face.road_width)*0.5+0.4)
 		if front.distance_to(roadside)>1.0 and (roadside-front).dot(toward)>0:
-			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),4.2,Color("#9c9f97"),0,-0.39,false)
+			_path_band(visual,ROAD_GEOMETRY.densify([front,roadside]),4.2,Color("#9c9f97"),0,-0.13,false)
 	var marker_node:=_box(info_visual,Vector3(p.x,deck+(80 if kind=="wind" else 18),p.y),Vector3(3,2.5,3),Color("#53bd87") if utilities.facility_state.get(index,{}).get("active",false) else Color("#e1b15e"))
 	facility_markers[index]=marker_node
 
@@ -3281,7 +3367,7 @@ func _rebuild()->void:
 					preserve.append({"point":Vector2(pos.x,pos.z),"dir":dir,"color":car.color,"lane":car.lane,"velocity":car.velocity})
 		civic.reset_fleet();society.reset_fleet()
 		parents.append(traffic_visual);cars.clear();junction_owner.clear();people.agents.clear();local_traffic_size=0
-		parking_owner.clear();parked_registry.clear();resident_cars_seeded=false;traffic_spawn_clock=2.5
+		parking_owner.clear();parked_registry.clear();resident_cars_seeded=false;traffic_spawn_clock=2.5;traffic_accumulator=0.0
 		demography.blocked_access.clear()
 		for trip in demography.pending:
 			if float(trip.progress)<1.0:trip.dispatched=false;trip.progress=0.0;trip.wait=0.0
