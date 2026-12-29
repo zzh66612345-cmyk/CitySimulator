@@ -100,8 +100,14 @@ func restore(data:Dictionary,day:int)->void:
 
 func _select(city,home:Dictionary,ids:Array,amount:int,advance:bool)->int:
 	if amount<=0:return 0
-	# Small quantities may be queued for capacity accounting, but only visible
-	# warnings trigger vehicle stops. Existing queued saves remain compatible.
+	# Do not reserve landfill space for tiny unmarked piles. New raw waste
+	# may join a previously queued pile once their shared total reaches the marker.
+	if advance and not ids.is_empty() and facilities[ids[0]].service=="garbage" and amount<GARBAGE_ALERT_THRESHOLD:
+		var total:=amount
+		for o in orders:
+			if o.kind=="garbage" and o.phase!="returning" and not o.get("transfer",false) and str(o.home)==str(home.id):total+=int(o.amount)
+			if total>=GARBAGE_ALERT_THRESHOLD:break
+		if total<GARBAGE_ALERT_THRESHOLD:return 0
 	var position:=Vector2(float(home.x),float(home.z))
 	var remaining:=amount
 	var candidates:Array=[]
@@ -157,6 +163,14 @@ func rebuild(city,advance:bool=false)->void:
 	for service in DATA.SERVICE_NAMES:
 		by_service[service]=[]
 		summary[service]={"capacity":0,"need":0,"served":0}
+	# Upgrade old saves without discarding any garbage: tiny queued orders
+	# become raw waiting quantities, releasing unnecessary storage reservations.
+	refresh_waiting()
+	for i in range(orders.size()-1,-1,-1):
+		var o:Dictionary=orders[i]
+		if o.phase=="queued" and o.kind=="garbage" and not o.get("transfer",false) and not needs_collection(str(o.home)):
+			garbage_waiting[o.home]=int(garbage_waiting.get(o.home,0))+int(o.amount)
+			failed_dispatch.erase(int(o.id));orders.remove_at(i)
 	var reserved:Dictionary={}
 	for order in orders:reserved[order.facility]=int(reserved.get(order.facility,0))+int(order.amount)
 	for index in range(city.buildings.size()):

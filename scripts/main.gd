@@ -2192,6 +2192,7 @@ func _test_v202_waste(c,depot:Dictionary,index:int,home:String,stop:String)->voi
 	c.civic.orders=[{"id":a,"home":home,"facility":depot.key,"kind":"garbage","amount":3,"phase":"queued","created":0},{"id":a+1,"home":stop,"facility":depot.key,"kind":"garbage","amount":28,"phase":"queued","created":10}]
 	c.civic.rebuild(c);c._refresh_city_alerts()
 	assert(not c.civic.needs_collection(home) and c.civic.needs_collection(stop))
+	assert(int(c.civic.garbage_waiting.get(home,0))==3 and c.civic.orders.size()==1,"Legacy tiny orders must release capacity without losing garbage")
 	var marked:=false
 	for warning in c.city_alerts:
 		if warning.kind=="garbage":
@@ -2211,7 +2212,7 @@ func _test_v202_waste(c,depot:Dictionary,index:int,home:String,stop:String)->voi
 		if c.civic.garbage_processed==before+28 and c.cars.is_empty():break
 	assert(c.civic.garbage_processed==before+28 and c.cars.is_empty())
 	assert(c.civic.waiting_at(home,"garbage")==3 and not c.civic.needs_collection(stop))
-	c.civic.garbage_waiting[home]=5;c.civic.refresh_waiting()
+	c.civic.garbage_waiting[home]=int(c.civic.garbage_waiting.get(home,0))+5;c.civic.refresh_waiting()
 	assert(c.civic.needs_collection(home),"Several small batches must combine into one warning")
 	assert(not c._dispatch_sample_trip("m:%d"%index,home,"fire"),"No emergency trip without incident")
 	var point:=Vector2(c.demography.homes[home].x,c.demography.homes[home].z)
@@ -2545,37 +2546,57 @@ func _test_v13_society()->void:
 	assert(d.total==people)
 	for firm in s.companies.values():assert(int(firm.goods)>=0 and int(firm.raw)>=0 and int(firm.cash)>=0)
 	s._daily(c,s._now(c));assert(not str(members[0].school).is_empty())
+	# Isolate this fixture from randomly generated daily events. The real
+	# clinic has only one crew, so unrelated patients must not occupy it.
+	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
+	s.incidents.clear()
 	members[0].sick=1
 	s.incidents.append({"kind":"health","person":int(members[0].id),"due":s._now(c)+24,"arrival":-1,"facility":""})
 	var handled:int=s.event_counts.health
-	for i in range(c.cars.size()-1,-1,-1):c._retire_car(i)
-	s._incidents(c,s._now(c))
-	assert(int(s.event_counts.health)==handled)
-	var expected_incident:=-1
-	for event in s.incidents:
-		if int(event.get("person",-1))==int(members[0].id):expected_incident=int(event.get("id",-1));break
 	var emergency:Dictionary={}
-	for car in c.cars:
-		if int(car.get("incident_id",-2))==expected_incident:emergency=car;break
-	assert(not emergency.is_empty() and emergency.has("incident_id"))
-	var emergency_id:=int(emergency.incident_id)
-	assert(not s.vehicle_arrived(c,emergency_id,"invalid:lot"))
-	assert(int(s.event_counts.health)==handled and int(members[0].sick)==1)
-	s._incidents(c,s._now(c))
-	var duplicates:=0
-	for car in c.cars:
-		if int(car.get("incident_id",-1))==emergency_id:duplicates+=1
-	assert(duplicates==1)
+	var emergency_id:=-1
 	for step in range(10000):
 		if step%40==0:s._incidents(c,s._now(c))
+		if emergency.is_empty():
+			for car in c.cars:
+				if car.get("vehicle_type","")=="health" and car.has("incident_id"):
+					emergency=car;emergency_id=int(car.incident_id);break
+			if not emergency.is_empty():
+				assert(str(emergency.trip_target)==str(h.home))
+				assert(not s.vehicle_arrived(c,emergency_id,"invalid:lot"))
+				assert(int(s.event_counts.health)==handled and int(members[0].sick)==1)
+				s._incidents(c,s._now(c))
+				var duplicates:=0
+				for car in c.cars:
+					if int(car.get("incident_id",-1))==emergency_id:duplicates+=1
+				assert(duplicates==1)
 		c.traffic_clock+=0.1;c._advance_traffic(0.1)
 		if int(s.event_counts.health)>handled and int(members[0].sick)==0:break
-	assert(int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach designated resident")
+	assert(not emergency.is_empty() and int(s.event_counts.health)>handled and int(members[0].sick)==0,"Ambulance did not reach designated resident")
 	var returned:=false
 	for step in range(10000):
 		c.traffic_clock+=0.1;c._advance_traffic(0.1)
 		if emergency not in c.cars:returned=true;break
 	assert(returned,"Emergency vehicle must return to its own depot")
+	# Exercise both other emergency classes on the same proven staffed
+	# facility/road fixture. The production catalog maps each class to its
+	# own facility, but their actual dispatch/arrival/return code is shared.
+	var clinic_index:=int(str(keys.clinic).substr(2))
+	var clinic_service:String=c.civic.facilities[clinic_index].service
+	for kind in ["fire","security"]:
+		c.civic.facilities[clinic_index].service=kind
+		s.incidents=[{"kind":kind,"home_key":s._key(d.homes[h.home]),"due":s._now(c)+24,"arrival":-1,"facility":""}]
+		var count:int=s.event_counts[kind];var assigned:Dictionary={}
+		for step in range(10000):
+			if step%40==0:s._incidents(c,s._now(c))
+			for car in c.cars:
+				if car.get("vehicle_type","")==kind and car.has("incident_id"):
+					assigned=car
+					assert(str(car.trip_target)==str(h.home) and str(car.service_origin)==str(keys.clinic))
+			c.traffic_clock+=0.1;c._advance_traffic(0.1)
+			if int(s.event_counts[kind])>count and not assigned.is_empty() and assigned not in c.cars:break
+		assert(int(s.event_counts[kind])==count+1 and not assigned.is_empty() and assigned not in c.cars,"Emergency trip did not process and return: "+kind)
+	c.civic.facilities[clinic_index].service=clinic_service
 	print("CITY_V202_EMERGENCY_OK")
 	var saved:Dictionary=c.snapshot()
 	c.restore(saved)
