@@ -145,6 +145,11 @@ var commuters_started:=0
 var commuters_finished:=0
 var commuters_walked:=0
 var zone_buckets:Dictionary={}
+var zone_sides:Dictionary={}
+var queued_visual:MeshInstance3D
+var queued_signature:=-1
+var zone_commit_ms:=0.0
+var zone_local_commits:=0
 var pointer_before:Dictionary={}
 var zones:Dictionary={}
 var zone_cells:Array=[]
@@ -232,6 +237,8 @@ func _ready()->void:
 	zone_visual=Node3D.new();add_child(zone_visual)
 	finished_visual=Node3D.new();zone_visual.add_child(finished_visual)
 	site_visual=Node3D.new();zone_visual.add_child(site_visual)
+	queued_visual=MeshInstance3D.new();queued_visual.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;zone_visual.add_child(queued_visual)
+	var queue_mat:=StandardMaterial3D.new();queue_mat.albedo_color=Color("#8d9871");queue_mat.roughness=0.96;queue_mat.cull_mode=BaseMaterial3D.CULL_DISABLED;queued_visual.material_override=queue_mat
 	traffic_visual=Node3D.new();add_child(traffic_visual)
 	access_visual=Node3D.new();add_child(access_visual)
 	pollution_visual=Node3D.new();add_child(pollution_visual)
@@ -501,6 +508,7 @@ func zone_pointer_down(p:Vector2)->void:
 func zone_pointer_move(p:Vector2)->void:
 	if not zone_active:return
 	var before:=zone_pending.size()
+	if zone_mode=="fill" and before>0:return
 	if zone_mode=="brush" and zone_last!=null:
 		var from:Vector2=zone_last
 		var n:=mini(80,maxi(1,ceili(from.distance_to(p)/4.0)))
@@ -523,19 +531,19 @@ func _collect_zone(p:Vector2)->void:
 	if zone_mode=="fill":
 		if not zone_pending.is_empty():return
 		# Flood only the selected road-side connected block, stopping at missing cells.
-		var neighbours:Dictionary={}
-		for c in zone_cells:
-			if c.road==cell.road and c.side==cell.side:neighbours[Vector2i(c.station,c.row)]=c
-		var queue:Array[Vector2i]=[Vector2i(cell.station,cell.row)]
-		var visited:Dictionary={}
+		var neighbours:Dictionary=zone_sides.get("%d:%d"%[cell.road,cell.side],{})
+		var first:=Vector2i(cell.station,cell.row)
+		var queue:Array[Vector2i]=[first]
+		var visited:Dictionary={first:true}
 		var head:=0
 		while head<queue.size():
 			var k:=queue[head];head+=1
-			if visited.has(k) or not neighbours.has(k):continue
-			visited[k]=true
+			if not neighbours.has(k):continue
 			var item:Dictionary=neighbours[k]
 			zone_pending[item.id]=item
-			for offset in [Vector2i.LEFT,Vector2i.RIGHT,Vector2i.UP,Vector2i.DOWN]:queue.append(k+offset)
+			for offset in [Vector2i.LEFT,Vector2i.RIGHT,Vector2i.UP,Vector2i.DOWN]:
+				var next:Vector2i=k+offset
+				if not visited.has(next) and neighbours.has(next):visited[next]=true;queue.append(next)
 	else:zone_pending[cell.id]=cell
 
 func zone_pointer_up(p:Vector2)->void:
@@ -562,7 +570,7 @@ func zone_pointer_up(p:Vector2)->void:
 			if old.has(cell):
 				prior_plots[id]=plot.duplicate(true);break
 	history.append({"kind":"zone","old":old,"prior_plots":prior_plots})
-	_rebuild()
+	_rebuild_zones(old,prior_plots)
 	_set_status("已规划 %d 格 · 建筑将分批开工"%old.size())
 
 func zone_abort()->void:
@@ -735,7 +743,7 @@ func _update_committed_grid()->void:
 	if not is_instance_valid(committed_grid):return
 	committed_grid.visible=(is_road_tool() and road_structure=="surface") or is_zone_tool() or BUILD_TYPES.has(tool)
 	if not committed_grid.visible:
-		zone_cells.clear();zone_buckets.clear();committed_grid.mesh=null;committed_lot_count=0;return
+		zone_cells.clear();zone_buckets.clear();zone_sides.clear();committed_grid.mesh=null;committed_lot_count=0;return
 	lot_builder.prepare(roads)
 	lot_builder.zone_colors.clear()
 	for id in zones:lot_builder.zone_colors[id]=ZONE_TYPES.get(zones[id].kind,Color.WHITE)
@@ -744,11 +752,14 @@ func _update_committed_grid()->void:
 		if str(roads[i].get("structure","surface"))!="surface":continue
 		lot_builder.add_path(ROAD_GEOMETRY.points(roads[i]),float(roads[i].width),i,buildings,str(roads[i].kind))
 	zone_cells=lot_builder.cells.duplicate(true)
-	zone_buckets.clear()
+	zone_buckets.clear();zone_sides.clear()
 	for cell in zone_cells:
 		var key:=_zone_key(cell.center)
 		if not zone_buckets.has(key):zone_buckets[key]=[]
 		zone_buckets[key].append(cell)
+		var side_key:="%d:%d"%[cell.road,cell.side]
+		if not zone_sides.has(side_key):zone_sides[side_key]={}
+		zone_sides[side_key][Vector2i(cell.station,cell.row)]=cell
 	committed_lot_count=lot_builder.cell_count
 	committed_grid.mesh=lot_builder.mesh()
 
@@ -1231,15 +1242,17 @@ func undo()->void:
 		if not tolls.is_empty():funds+=int(tolls.pop_back().cost)
 		_rebuild();_set_status("已撤销收费站");return
 	if action is Dictionary and action.get("kind","")=="zone":
+		var affected:Dictionary={};var dirty_changes:Dictionary={}
+		for id in action.old:dirty_changes[id]=zones.get(id,action.old[id])
 		for id in development.plots.keys():
 			for cell in development.plots[id].cells:
 				if action.old.has(cell):
-					development.plots.erase(id);break
+					affected[id]=development.plots[id];development.plots.erase(id);break
 		for id in action.get("prior_plots",{}):development.plots[id]=action.prior_plots[id]
 		for id in action.old:
 			if action.old[id]==null:zones.erase(id)
 			else:zones[id]=action.old[id]
-		_rebuild();_set_status("已撤销分区");return
+		_rebuild_zones(dirty_changes,affected,true);_set_status("已撤销分区");return
 	var kind:String=str(action)
 	var target:Array=roads if kind=="road" else (pipes if kind=="pipe" else (power_lines if kind=="power_line" else buildings))
 	if not target.is_empty():
@@ -1269,7 +1282,7 @@ func restore(data:Dictionary)->void:
 	demography.restore(data.get("demography",{}))
 	economy.restore(data.get("economy",{}),demography)
 	civic.restore(data.get("civic",{}),demography.day)
-	society.restore(data.get("society",{}))
+	society.restore(data.get("society",{}));demography.market_signals=society.market_signals.duplicate()
 	urban.restore(data.get("urban",{}));terrain.restore_edits(data.get("terrain_edits",[]))
 	time_speed=clampi(int(data.get("time_speed",1)),0,3)
 	fuel_billed_hour=int(data.get("fuel_billed_hour",-1));fuel_enabled=bool(data.get("fuel_enabled",true))
@@ -2829,11 +2842,84 @@ func advance_development(seconds:float,ignore_demand:bool=true)->void:
 		changed.emit()
 	if not inspected_plot.is_empty():_inspect_plot()
 
+# Zoning changes do not alter roads, signals, active traffic, or manual
+# buildings. Reuse the already validated road-cell geometry and only recolor.
+func _recolor_zone_grid()->void:
+	if not committed_grid.visible or committed_grid.mesh==null or zone_cells.is_empty():return
+	var arrays:Array=committed_grid.mesh.surface_get_arrays(0)
+	var vertices:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+	if vertices.size()!=zone_cells.size()*5:
+		_update_committed_grid();return
+	var colors:=PackedColorArray();colors.resize(vertices.size())
+	for i in range(zone_cells.size()):
+		var id:String=zone_cells[i].id
+		var color:Color=ZONE_TYPES.get(zones[id].kind,Color.WHITE) if zones.has(id) else Color(0.81,0.92,0.79,0.0)
+		for j in range(5):colors[i*5+j]=color
+	arrays[Mesh.ARRAY_COLOR]=colors
+	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays);committed_grid.mesh=mesh
+
+func _rebuild_zones(changes:Dictionary,previous:Dictionary,undoing:bool=false)->void:
+	var started:=Time.get_ticks_usec()
+	var scope:Dictionary={};var dirty:=Rect2();var has_dirty:=false;var dirty_complete:=true
+	for id in changes:
+		var parts:=str(id).split(":")
+		if parts.size()==4:scope[parts[0]+":"+parts[1]]=true
+		var z:Variant=zones.get(id,changes[id])
+		if z==null:dirty_complete=false;continue
+		var pt:=Vector2(z.x,z.z)
+		var rect:=Rect2(pt,Vector2.ZERO).grow(float(z.size)*0.5+5.0)
+		dirty=dirty.merge(rect) if has_dirty else rect;has_dirty=true
+	var completed_changed:=false
+	for p in previous.values():
+		if development.stage(p)==4:completed_changed=true;break
+	development.reconcile(zones,roads,false,scope);queued_signature=-1
+	# Undo may restore a completed parcel as well as remove one.
+	if undoing and not completed_changed:
+		for p in development.plots.values():
+			if development.stage(p)!=4:continue
+			for cell in p.cells:
+				if changes.has(cell):completed_changed=true;break
+			if completed_changed:break
+	if completed_changed:
+		_calculate_water();_refresh_utility_overlays();commute_rebuild=true
+	else:demography._stats(development.plots)
+	_redraw_development(completed_changed)
+	_recolor_zone_grid()
+	var all_buildings:=buildings.duplicate()
+	for z in zones.values():all_buildings.append({"x":z.x,"z":z.z,"radius":float(z.size)*0.5})
+	terrain.clear_construction(roads,all_buildings,dirty if has_dirty and dirty_complete else Rect2())
+	zone_local_commits+=1;zone_commit_ms=float(Time.get_ticks_usec()-started)/1000.0
+	changed.emit()
+
+func _redraw_queued(plots:Dictionary)->void:
+	# Keep future sites inexpensive: one ground-colored mesh for all reserved
+	# parcels, rather than foundations and landscaping for every unstarted lot.
+	var signature:=hash(plots.keys())
+	if signature==queued_signature:return
+	queued_signature=signature
+	var vertices:=PackedVector3Array();var indices:=PackedInt32Array()
+	for p in plots.values():
+		var poly:PackedVector2Array=ACCESS.polygon(p)
+		if poly.size()<3:continue
+		# Shrink slightly so adjacent plots remain readable from the street.
+		var center:=Vector2(p.x,p.z);var base:=vertices.size()
+		for v in poly:
+			var q:=v.lerp(center,0.045)
+			vertices.append(Vector3(q.x,terrain.surface_height_at(q.x,q.y)+0.045,q.y))
+		for i in Geometry2D.triangulate_polygon(poly):indices.append(base+i)
+	if indices.is_empty():queued_visual.mesh=null;return
+	var arr:=[];arr.resize(Mesh.ARRAY_MAX);arr[Mesh.ARRAY_VERTEX]=vertices;arr[Mesh.ARRAY_INDEX]=indices
+	var normals:=PackedVector3Array();normals.resize(vertices.size());normals.fill(Vector3.UP);arr[Mesh.ARRAY_NORMAL]=normals
+	var mesh:=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arr);queued_visual.mesh=mesh
+
 func _redraw_development(redraw_complete:bool=true)->void:
 	# Ongoing construction does not recreate the completed city every tick.
-	var staged:Dictionary={}
+	var staged:Dictionary={};var queued:Dictionary={}
 	for id in development.plots:
-		if development.stage(development.plots[id])<4:staged[id]=development.plots[id]
+		var stage:=development.stage(development.plots[id])
+		if stage==0:queued[id]=development.plots[id]
+		elif stage<4:staged[id]=development.plots[id]
+	_redraw_queued(queued)
 	for node in site_visual.get_children():
 		site_visual.remove_child(node);node.queue_free()
 	zone_models.draw(site_visual,staged,development)
@@ -3344,7 +3430,6 @@ func _draw_pollution()->void:
 func _refresh_utility_overlays()->void:
 	for n in pipe_visual.get_children():pipe_visual.remove_child(n);n.queue_free()
 	for i in range(roads.size()):_draw_utility_road(i)
-	for wire in power_lines:_draw_power_line(wire)
 	for j in range(pipes.size()):
 		var d:Dictionary=pipes[j]
 		_ribbon(pipe_visual,_vec(d.a),_vec(d.b),4.2,Color("#4adac9") if powered_pipes[j] else Color("#8daab3"),0,1.9,false,true)
@@ -3380,7 +3465,7 @@ func _rebuild()->void:
 		network.rebuild(roads,junctions)
 		urban.rebuild_lines(self)
 	commute_rebuild=true
-	development.reconcile(zones,roads,migrating_zones);migrating_zones=false
+	development.reconcile(zones,roads,migrating_zones);migrating_zones=false;queued_signature=-1
 	_calculate_water()
 	signal_heads.clear();wind_rotors.clear();facility_markers.clear();outfall_sites.clear();manual_windows.clear();civic_windows.clear()
 	for road in roads:_road_draw(road)

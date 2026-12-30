@@ -29,7 +29,7 @@ func _cells(zones:Dictionary,road:int,side:int,station:int,cols:int,rows:int,kin
 
 # Form a parcel from the precise outside edges of its contiguous roadside cells.
 # This is deliberately derived from station IDs, not from a world-axis rectangle.
-static func parcel_geometry(plot:Dictionary,road:Dictionary)->Dictionary:
+static func parcel_geometry(plot:Dictionary,road:Dictionary,cached_stations:Array[Vector2]=[])->Dictionary:
 	var first:=str(plot.cells[0]).split(":")
 	if first.size()!=4:return {}
 	var side:=float(first[1]);var start:=int(first[2]);var finish:=start;var last_row:=0
@@ -37,7 +37,7 @@ static func parcel_geometry(plot:Dictionary,road:Dictionary)->Dictionary:
 		var parts:=str(cell).split(":")
 		finish=maxi(finish,int(parts[2]));last_row=maxi(last_row,int(parts[3]))
 	var size:=float(plot.size)
-	var stations:=LOTS._stations(GEO.points(road),size)
+	var stations:=cached_stations if not cached_stations.is_empty() else LOTS._stations(GEO.points(road),size)
 	if start<0 or finish+1>=stations.size():return {}
 	var front:Array[Vector2]=[];var rear:Array[Vector2]=[]
 	var edge:=float(road.width)*0.5+0.65
@@ -88,17 +88,19 @@ static func parcel_geometry(plot:Dictionary,road:Dictionary)->Dictionary:
 	for point in polygon:encoded.append([point.x,point.y])
 	return {"shape":encoded,"front_count":front.size(),"fit":{"x":center.x,"z":center.y,"width":best.size.x,"depth":best.size.y,"rotation":ang}}
 
-func _adapt_geometry(plot:Dictionary,roads:Array)->void:
+func _adapt_geometry(plot:Dictionary,roads:Array,cache:Dictionary={})->void:
 	if plot.cells.is_empty():return
 	var r:=int(plot.road)
 	if r<0 or r>=roads.size():return
 	# Existing IDs, simulation capacities and construction progress remain unchanged.
-	var geometry:=parcel_geometry(plot,roads[r])
+	var key:="%d:%.2f"%[r,float(plot.size)]
+	if not cache.has(key):cache[key]=LOTS._stations(GEO.points(roads[r]),float(plot.size))
+	var geometry:=parcel_geometry(plot,roads[r],cache[key])
 	for k in geometry:plot[k]=geometry[k]
 
-func reconcile(zones:Dictionary,roads:Array,legacy:bool=false)->void:
+func reconcile(zones:Dictionary,roads:Array,legacy:bool=false,scope:Dictionary={})->void:
 	# Keep completed and in-progress lots stable unless underlying cells are re-zoned.
-	var taken:Dictionary={}
+	var taken:Dictionary={};var station_cache:Dictionary={}
 	for id in plots.keys():
 		var plot:Dictionary=plots[id]
 		var valid:=int(plot.road)<roads.size() and int(plot.road)>=0
@@ -108,12 +110,13 @@ func reconcile(zones:Dictionary,roads:Array,legacy:bool=false)->void:
 		if not valid:plots.erase(id)
 		else:
 			for cell in plot.cells:taken[cell]=true
-			if not plot.has("shape"):_adapt_geometry(plot,roads)
+			if not plot.has("shape"):_adapt_geometry(plot,roads,station_cache)
 	# Only actual road-frontage cells start a parcel; never create a landlocked house.
 	var fronts:Array=[]
 	for id in zones:
 		var parts:=str(id).split(":")
 		if parts.size()!=4 or int(parts[3])!=0:continue
+		if not scope.is_empty() and not scope.has(parts[0]+":"+parts[1]):continue
 		var road:=int(parts[0])
 		if road<0 or road>=roads.size() or str(roads[road].kind).begins_with("highway"):continue
 		fronts.append({"id":id,"road":road,"side":int(parts[1]),"station":int(parts[2])})
@@ -147,7 +150,7 @@ func reconcile(zones:Dictionary,roads:Array,legacy:bool=false)->void:
 		var duration:=rng.randf_range(17.0,26.0) if not high else rng.randf_range(30.0,48.0)
 		serial+=1
 		plots[f.id]={"kind":kind,"road":f.road,"cells":best,"x":center.x,"z":center.y,"rotation":z.rotation,"width":cols*size,"depth":rows*size,"size":size,"variant":variant,"duration":duration,"progress":1.0 if legacy else 0.0,"started":legacy,"order":serial}
-		_adapt_geometry(plots[f.id],roads)
+		_adapt_geometry(plots[f.id],roads,station_cache)
 	_counts()
 
 func stage(plot:Dictionary)->int:

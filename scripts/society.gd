@@ -23,6 +23,8 @@ var school_waiting:=0
 var event_counts:Dictionary={"health":0,"security":0,"fire":0,"failed":0}
 var route_cache:Dictionary={}
 var delivered_trips:Array=[]
+var market_signals:Dictionary={}
+var market_samples:=0
 
 func _init()->void:rng.seed=491425
 func _key(p:Dictionary)->String:return "%s:%.2f:%.2f"%[p.kind,float(p.x),float(p.z)]
@@ -36,6 +38,7 @@ func _service(city,id:String)->bool:
 func reconcile(city)->void:
 	var d=city.demography
 	d.market_pressure=roundi(30.0*float(last.get("unmet",0))/maxf(1.0,float(last.get("demand",0))))
+	d.market_signals=market_signals.duplicate()
 	live.clear();staff.clear();route_cache.clear()
 	for id in d.workplaces:
 		var p:Dictionary=d.workplaces[id]
@@ -257,6 +260,8 @@ func _market(city,slot:int)->void:
 		for p in h.members:wallet+=int(p.wallet)
 		var need:int=h.members.size()
 		_record("demand",need)
+		var affordable:=mini(need,wallet/7)
+		_record("affordable",affordable)
 		var bought:=0
 		for key in nearby:
 			if bought>=need:break
@@ -273,6 +278,9 @@ func _market(city,slot:int)->void:
 				if float(p.age)>=18 and int(slot%24)>=17 and int(slot%24)<=21:
 					p.activity="购物";p.destination=live[key];break
 		if bought<need:_record("unmet",need-bought)
+		if need>affordable:_record("unaffordable",need-affordable)
+		if affordable>bought:
+			_record("access_shortfall" if nearby.is_empty() else "stock_shortfall",affordable-bought)
 		for p in h.members:
 			p.happy=clampi(int(p.happy)+(1 if bought==need else -1),0,100)
 	for key in live:
@@ -417,6 +425,15 @@ func vehicle_lost(id:int)->void:
 func reset_fleet()->void:
 	for t in incidents:t.dispatched=false;t.arrival=-1
 
+func _observe_market()->void:
+	var need:=int(last.get("demand",0))
+	if need<=0:return
+	var affordable:=int(last.get("affordable",0))
+	var measurements:Dictionary={"affordability":float(affordable)/need,"access_gap":float(last.get("access_shortfall",0))/maxi(1,affordable),"stock_gap":float(last.get("stock_shortfall",0))/maxi(1,affordable)}
+	for key in measurements:
+		market_signals[key]=measurements[key] if market_samples==0 else lerpf(float(market_signals.get(key,measurements[key])),float(measurements[key]),0.24)
+	market_samples+=1
+
 func tick(city)->void:
 	var now:=_now(city)
 	if last_hour<0:reconcile(city)
@@ -428,6 +445,8 @@ func tick(city)->void:
 		last={"demand":0,"sold":0,"unmet":0,"produced":0,"import":0,"export":0,"local":0,"commercial_sales":0,"industrial_sales":0,"cancelled":0}
 		_settle_shipments(city,slot)
 		_market(city,slot)
+		_observe_market()
+		city.demography.market_signals=market_signals.duplicate()
 		if int(slot/24)>last_day:
 			last_day=int(slot/24);_daily(city,slot)
 		_incidents(city,slot)
@@ -435,11 +454,12 @@ func tick(city)->void:
 	reconcile(city)
 
 func snapshot()->Dictionary:
-	return {"companies":companies.duplicate(true),"shipments":shipments.duplicate(true),"incidents":incidents.duplicate(true),"incident_serial":incident_serial,"last_hour":last_hour,"last_day":last_day,"last":last.duplicate(),"totals":totals.duplicate(),"school_counts":school_counts.duplicate(),"school_waiting":school_waiting,"event_counts":event_counts.duplicate(),"serial":serial,"rng":str(rng.state)}
+	return {"companies":companies.duplicate(true),"shipments":shipments.duplicate(true),"incidents":incidents.duplicate(true),"incident_serial":incident_serial,"last_hour":last_hour,"last_day":last_day,"last":last.duplicate(),"totals":totals.duplicate(),"school_counts":school_counts.duplicate(),"school_waiting":school_waiting,"event_counts":event_counts.duplicate(),"market_signals":market_signals.duplicate(),"market_samples":market_samples,"serial":serial,"rng":str(rng.state)}
 func restore(data:Dictionary)->void:
 	companies=data.get("companies",{}).duplicate(true);shipments=data.get("shipments",[]).duplicate(true);incidents=data.get("incidents",[]).duplicate(true);incident_serial=int(data.get("incident_serial",0));reset_fleet()
 	last_hour=int(data.get("last_hour",-1));last_day=int(data.get("last_day",-1));last=data.get("last",{}).duplicate();totals=data.get("totals",{}).duplicate()
 	school_counts=data.get("school_counts",{}).duplicate();school_waiting=int(data.get("school_waiting",0));event_counts=data.get("event_counts",{"health":0,"security":0,"fire":0,"failed":0}).duplicate();serial=int(data.get("serial",0))
+	market_signals=data.get("market_signals",{}).duplicate();market_samples=int(data.get("market_samples",0))
 	rng.seed=491425
 	if data.has("rng"):rng.state=int(str(data.rng))
 	delivered_trips.clear()

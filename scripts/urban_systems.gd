@@ -282,7 +282,7 @@ func _property_day(city)->bool:
 		var available:bool=service[0] and service[1] and service[2]
 		var resident:bool=str(z.kind).begins_with("res")
 		var cap:=int(d.homes.get(id,{}).get("capacity",0)) if resident else int(d.workplaces.get(id,{}).get("capacity",0))
-		var people:=int(d.resident_count.get(id,0)) if resident else int(city.society.staff.get(id,0))
+		var people:=int(d.resident_count.get(id,0)) if resident else int(d.staff_counts.get(id,0))
 		var coverage:Dictionary=city.civic.home_service.get(id,{})
 		var pollution:float=city.utilities.air_pollution_at(position)
 		var value:=36.0+(20.0 if available else -16.0)+float(coverage.get("health",0))*9+float(coverage.get("security",0))*7-22.0*pollution
@@ -297,6 +297,9 @@ func _property_day(city)->bool:
 		value-=maxf(0.0,tax-10.0)*1.6
 		state.value=clampi(roundi(value),0,100)
 		var occupancy:=float(people)/maxi(1,cap)
+		var educated:=int(d.educated_home.get(id,0)) if resident else int(d.educated_job.get(id,0))
+		var skilled_share:=float(educated)/maxi(1,people)
+		var happy:=int(d.home_happiness.get(id,75)) if resident else 75
 		var firm:Dictionary=city.society.companies.get(city.society._key(z),{})
 		var failed_firm:=not firm.is_empty() and int(firm.get("closed_until",0))>_now(city)
 		state.vacancy_days=int(state.get("vacancy_days",0))+1 if people==0 else 0
@@ -309,8 +312,20 @@ func _property_day(city)->bool:
 		else:state.good_days=0;state.bad_days=maxi(0,int(state.bad_days)-1)
 		if not state.abandoned and int(state.bad_days)>=5 and people==0:state.abandoned=true;changed=true
 		if state.abandoned and available and demanded>=20 and not failed_firm and int(state.good_days)>=3:state.abandoned=false;state.good_days=0;changed=true
-		if not state.abandoned and int(state.good_days)>=4 and int(state.value)>=64 and int(state.level)<3:
-			state.level+=1;state.good_days=0;changed=true
+		var healthy_business:=resident or (not failed_firm and not firm.is_empty() and int(firm.get("cash",0))>=maxi(20,people*3))
+		var upgrade_quality:=available and int(state.value)>=64 and occupancy>=0.60 and happy>=60 and healthy_business
+		# Higher levels require at least some skilled occupants/workers. Keep
+		# the existing three-level progression and artwork compatible.
+		if int(state.level)>=2 and skilled_share<0.22:upgrade_quality=false
+		state.quality_days=int(state.get("quality_days",0))+1 if upgrade_quality else 0
+		var distressed:=not available or failed_firm or happy<45 or (occupancy<0.35 and demanded<20)
+		state.distress_days=int(state.get("distress_days",0))+1 if distressed else maxi(0,int(state.get("distress_days",0))-1)
+		if not state.abandoned and int(state.quality_days)>=4 and int(state.level)<3:
+			state.level+=1;state.quality_days=0;changed=true
+		if not state.abandoned and int(state.level)>1 and int(state.distress_days)>=6:
+			var lower:Dictionary=z.duplicate();lower.level=int(state.level)-1
+			var safe:bool=not resident or (people<=d._home_capacity(lower) and int(d.family_count.get(id,0))<=maxi(1,ceili(float(d._home_capacity(lower))/4.0)))
+			if safe:state.level-=1;state.distress_days=0;changed=true
 		z.level=int(state.level);z.abandoned=bool(state.abandoned)
 		live[id]=state
 	property=live

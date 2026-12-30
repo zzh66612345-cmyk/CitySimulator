@@ -139,11 +139,13 @@ func refresh_edit_mesh()->void:
 	terrain_tiles=0
 	_build_terrain()
 	for g in tree_groups:
+		g.erase("cleared")
 		for i in range(g.transforms.size()):
 			var tr:Transform3D=g.transforms[i]
 			tr.origin.y=surface_height_at(tr.origin.x,tr.origin.z);g.transforms[i]=tr
 		# Existing groups are refreshed by clear_construction, including exact LOD.
 	for g in ground_groups:
+		g.erase("cleared")
 		for i in range(g.transforms.size()):
 			var tr:Transform3D=g.transforms[i]
 			tr.origin.y=surface_height_at(tr.origin.x,tr.origin.z);g.transforms[i]=tr
@@ -357,7 +359,7 @@ func _is_cleared(p:Vector2,buckets:Dictionary)->bool:
 		elif p.distance_to(e.a)<float(e.r):return true
 	return false
 
-func clear_construction(roads:Array,buildings:Array) -> void:
+func clear_construction(roads:Array,buildings:Array,dirty:Rect2=Rect2()) -> void:
 	if roads.is_empty() and buildings.is_empty() and not had_clearance:return
 	had_clearance=not roads.is_empty() or not buildings.is_empty()
 	var buckets:Dictionary={}
@@ -376,13 +378,33 @@ func clear_construction(roads:Array,buildings:Array) -> void:
 		var bounds:=Rect2(p,Vector2.ZERO).grow(r)
 		_insert_clear(buckets,{"a":p,"r":r,"bounds":bounds},bounds)
 	for group in tree_groups:
+		# Only touch GPU instance transforms whose clearance state actually changed.
+		var reset:bool=not group.has("cleared")
+		if reset:
+			var state:=PackedByteArray();state.resize(group.transforms.size());state.fill(0);group.cleared=state
+		if not reset and dirty.has_area() and not dirty.intersects(Rect2(Vector2(group.center)-Vector2(250,250),Vector2(500,500)),true):continue
+		var state:PackedByteArray=group.cleared
 		for j in range(group.transforms.size()):
-			var tr:Transform3D=group.transforms[j]
-			if _is_cleared(Vector2(tr.origin.x,tr.origin.z),buckets):tr.origin.y=-500
+			var tr:Transform3D=group.transforms[j];var pt:=Vector2(tr.origin.x,tr.origin.z)
+			if not reset and dirty.has_area() and not dirty.has_point(pt):continue
+			var cleared:=int(_is_cleared(pt,buckets))
+			if not reset and int(state[j])==cleared:continue
+			state[j]=cleared
+			if cleared!=0:tr.origin.y=-500
 			group.far.multimesh.set_instance_transform(j,tr)
 			group.near.multimesh.set_instance_transform(j,tr)
+		group.cleared=state
 	for group in ground_groups:
+		var reset:bool=not group.has("cleared")
+		if reset:
+			var state:=PackedByteArray();state.resize(group.transforms.size());state.fill(0);group.cleared=state
+		var state:PackedByteArray=group.cleared
 		for j in range(group.transforms.size()):
-			var tr:Transform3D=group.transforms[j]
-			if _is_cleared(Vector2(tr.origin.x,tr.origin.z),buckets):tr.origin.y=-500
+			var tr:Transform3D=group.transforms[j];var pt:=Vector2(tr.origin.x,tr.origin.z)
+			if not reset and dirty.has_area() and not dirty.has_point(pt):continue
+			var cleared:=int(_is_cleared(pt,buckets))
+			if not reset and int(state[j])==cleared:continue
+			state[j]=cleared
+			if cleared!=0:tr.origin.y=-500
 			group.instance.multimesh.set_instance_transform(j,tr)
+		group.cleared=state

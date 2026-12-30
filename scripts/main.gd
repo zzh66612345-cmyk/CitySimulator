@@ -8,7 +8,7 @@ const FONT = preload("res://assets/ui-font.otf")
 const SAVE_PATH := "user://city-save.json"
 const SETTINGS_PATH := "user://settings.json"
 const LOG_PATH := "user://city.log"
-const VERSION := "0.20.2"
+const VERSION := "0.21"
 const CIVIC_DATA=preload("res://scripts/civic_catalog.gd")
 const CIVIC_MODELS=preload("res://scripts/civic_models.gd")
 const PREVIEWS=preload("res://scripts/tool_previews.gd")
@@ -109,7 +109,9 @@ func _ready() -> void:
 	if "--update-test" in OS.get_cmdline_user_args():
 		call_deferred("_update_test")
 		return
-	if "--self-test" in OS.get_cmdline_user_args():
+	if "--v21-test" in OS.get_cmdline_user_args():
+		call_deferred("_focused_v21_test")
+	elif "--self-test" in OS.get_cmdline_user_args():
 		call_deferred("_self_test")
 	elif "--v10-test" in OS.get_cmdline_user_args():
 		call_deferred("_focused_v10_test")
@@ -1020,7 +1022,7 @@ func show_population()->void:
 			grid.add_child(_label(str(value),17))
 	col.add_child(_label("儿童 %d · 青少年 %d · 成年 %d · 老年 %d    男 %d · 女 %d"%[d.ages.x,d.ages.y,d.ages.z,d.ages.w,d.sexes.x,d.sexes.y],18))
 	col.add_child(_label("就业 %d/%d · 岗位 %d · 健康 %d%% · 幸福度 %d%%"%[d.employed,d.working,d.jobs,d.average_health,d.satisfaction],18))
-	col.add_child(_label("迁入 %d · 迁出 %d · 出生 %d · 死亡 %d"%[d.moved_in,d.moved_out,d.births,d.deaths],18))
+	col.add_child(_label("迁入 %d · 迁出 %d · 出生 %d · 死亡 %d · 市内迁居 %d 户"%[d.moved_in,d.moved_out,d.births,d.deaths,int(d.lifecycle.get("relocated",0))],18))
 	col.add_child(_label("外部入口 %d · 等待出发 %d 户 · 行驶途中 %d 户"%[d.gateway_count,d.queued_arrivals,d.traveling_arrivals],18))
 	col.add_child(_label("结婚 %d · 独立成家 %d · 退休 %d · 毕业 %d"%[d.lifecycle.marriages,d.lifecycle.independent,d.lifecycle.retirements,d.lifecycle.graduates],18))
 	col.add_child(_label("住宅需求 %d%% · 商业 %d%% · 工业 %d%%"%[d.demand.x,d.demand.y,d.demand.z],18))
@@ -1600,7 +1602,82 @@ func _notification(what: int) -> void:
 		else:
 			confirm_exit()
 
+func _test_v21_demand()->void:
+	var demo=preload("res://scripts/demography.gd")
+	var sample:Dictionary={"population":400,"labor":220,"employed":170,"educated":80,"operational_jobs":170,"happiness":85,"free_homes":10,"commercial":20,"unemployed_basic":25,"unemployed_skilled":25}
+	var baseline:Dictionary=demo.estimate_demand(sample)
+	var changed:=sample.duplicate();changed.operational_jobs=300;changed.employed=215;changed.unemployed_basic=3;changed.unemployed_skilled=2
+	var with_work:Dictionary=demo.estimate_demand(changed)
+	assert(with_work.migration>baseline.migration and with_work.scores.res_low>=baseline.scores.res_low)
+	assert(with_work.scores.ind_low<baseline.scores.ind_low and with_work.scores.office<baseline.scores.office)
+	changed.free_homes=500;changed.free_low=240;changed.free_high=260
+	var with_homes:Dictionary=demo.estimate_demand(changed)
+	assert(with_homes.scores.res_low<with_work.scores.res_low and with_homes.scores.res_high<with_work.scores.res_high)
+	changed=sample.duplicate();changed.future_com=130
+	assert(demo.estimate_demand(changed).scores.com_low<baseline.scores.com_low)
+	changed=sample.duplicate();changed.access_gap=0.8
+	assert(demo.estimate_demand(changed).scores.com_low>baseline.scores.com_low)
+	changed=sample.duplicate();changed.affordability=0.2
+	assert(demo.estimate_demand(changed).scores.com_low<baseline.scores.com_low)
+	var market=preload("res://scripts/society.gd").new()
+	market.last={"demand":100,"affordable":60,"access_shortfall":15,"stock_shortfall":30}
+	market._observe_market()
+	assert(is_equal_approx(market.market_signals.affordability,0.6) and is_equal_approx(market.market_signals.access_gap,0.25) and is_equal_approx(market.market_signals.stock_gap,0.5))
+	var restored=preload("res://scripts/society.gd").new();restored.restore(market.snapshot())
+	assert(restored.market_signals==market.market_signals and restored.market_samples==1)
+	# Actual assignment: preserve jobs; block disconnected, offline and unqualified work.
+	var workforce=demo.new()
+	var skilled:Dictionary=workforce._person(30.0,0);skilled.education=3;skilled.job="office"
+	var basic:Dictionary=workforce._person(30.0,1);basic.education=1;basic.job="offline"
+	var child:Dictionary=workforce._person(12.0,0);child.job="near"
+	workforce.homes={"home":{"x":0.0,"z":0.0,"commute":1}}
+	workforce.households={"one":{"home":"home","members":[skilled,basic,child]}}
+	workforce.workplaces={"office":{"kind":"office","x":40.0,"z":0.0,"commute":1,"capacity":1,"operational":true},"near":{"kind":"shop","x":80.0,"z":0.0,"commute":1,"capacity":1,"operational":true},"offline":{"kind":"factory","x":1.0,"z":0.0,"commute":1,"capacity":4,"operational":false},"disconnected":{"kind":"factory","x":2.0,"z":0.0,"commute":2,"capacity":4,"operational":true}}
+	workforce._assign_jobs()
+	assert(skilled.job=="office" and basic.job=="near" and child.job=="")
+	workforce.closed_jobs={"near":true};workforce._assign_jobs()
+	assert(skilled.job=="office" and basic.job=="")
+	print("CITY_V21_DEMAND_OK")
+
+func _test_v21_zone_fill(target:Dictionary)->void:
+	var c=construction
+	var road_children:Array=[]
+	for child in c.visual.get_children():road_children.append(child.get_instance_id())
+	var road_edges:int=c.network.edges.size()
+	var before:int=c.zone_local_commits
+	var started:=Time.get_ticks_usec()
+	c.zone_pointer_down(target.center);c.zone_pointer_up(target.center)
+	var elapsed:=float(Time.get_ticks_usec()-started)/1000.0
+	assert(c.zone_local_commits==before+1)
+	assert(c.network.edges.size()==road_edges and c.visual.get_child_count()==road_children.size())
+	for i in range(road_children.size()):assert(c.visual.get_child(i).get_instance_id()==road_children[i])
+	assert(c.zones.size()>1 and c.development.plots.size()>1 and c.queued_visual.mesh!=null)
+	var saved:Dictionary=c.zones.duplicate(true)
+	started=Time.get_ticks_usec();c._rebuild()
+	var full:=float(Time.get_ticks_usec()-started)/1000.0
+	assert(c.zones==saved)
+	print("CITY_V21_FILL_OK cells=%d parcels=%d total_ms=%.2f local_ms=%.2f full_rebuild_ms=%.2f"%[c.zones.size(),c.development.plots.size(),elapsed,c.zone_commit_ms,full])
+
+func _focused_v21_test()->void:
+	_test_v21_demand()
+	start_game({})
+	assert(construction.place_road(Vector2(800,-300),Vector2(1400,-300),"road_small"))
+	_select_category("building");construction.select_tool("res_high");construction.set_zone_mode("fill")
+	var target:Dictionary={}
+	for cell in construction.zone_cells:
+		if cell.road==0:target=cell;break
+	assert(not target.is_empty())
+	_test_v21_zone_fill(target)
+	assert(save_game())
+	var count:int=construction.zones.size()
+	show_menu();load_game()
+	assert(construction.zones.size()==count and construction.queued_visual.mesh!=null)
+	construction.undo();assert(construction.zones.is_empty())
+	print("CITY_V21_FOCUSED_OK")
+	get_tree().quit()
+
 func _self_test() -> void:
+	_test_v21_demand()
 	assert(scene_mode=="menu")
 	start_game({})
 	assert(terrain.terrain_tiles==36)
@@ -1693,7 +1770,7 @@ func _self_test() -> void:
 	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
 	assert(construction.zones.size()==1 and construction.development.plots.is_empty())
 	construction.set_zone_mode("fill");construction.select_tool("res_high")
-	construction.zone_pointer_down(target.center);construction.zone_pointer_up(target.center)
+	_test_v21_zone_fill(target)
 	assert(construction.zones.size()>1)
 	assert(construction.development.plots.size()>1 and construction.development.plots.size()<construction.zones.size())
 	for plot in construction.development.plots.values():
@@ -3000,7 +3077,7 @@ func show_layers()->void:
 
 func show_demands()->void:
 	var d=construction.demography
-	var col:=_new_dialog(650,520)
+	var col:=_new_dialog(720,600)
 	col.add_child(_label("城市建设需求",30))
 	for i in range(6):
 		var key:String=["res_low","res_high","com_low","com_high","ind_low","office"][i]
@@ -3008,7 +3085,10 @@ func show_demands()->void:
 		var name_label:=_label(["低密住宅","高密住宅","低密商业","高密商业","工业","办公"][i],20);name_label.custom_minimum_size.x=120;row.add_child(name_label)
 		var bar:=ProgressBar.new();bar.max_value=100;bar.value=d.zone_demand[key];bar.custom_minimum_size=Vector2(300,26);bar.size_flags_horizontal=Control.SIZE_EXPAND_FILL
 		var fill:=StyleBoxFlat.new();fill.bg_color=construction.ZONE_TYPES[key];bar.add_theme_stylebox_override("fill",fill);row.add_child(bar)
-	var info:=_label("住宅由空置、人口和城市规模驱动；商业由消费和供给驱动；工业、办公由就业和教育驱动。",17);info.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;col.add_child(info)
+	var f:Dictionary=d.demand_factors
+	col.add_child(_label("当前空余住宅 %d 人 · 空余岗位 %d · 失业率 %d%%"%[d.housing_available(),int(f.get("jobs_open",0)),roundi(float(f.get("unemployment",0.0))*100)],18))
+	col.add_child(_label("消费支付能力 %d%% · 商店可达缺口 %d%% · 缺货 %d%%"%[roundi(float(f.get("affordability",1.0))*100),roundi(float(f.get("access_gap",0.0))*100),roundi(float(f.get("stock_gap",0.0))*100)],17))
+	var info:=_label("需求随入住、就业、消费、学历及已规划供应变化；需求高并不保证建筑立即开工。",17);info.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART;col.add_child(info)
 	col.add_child(_button("关闭",close_dialog))
 
 func show_news()->void:

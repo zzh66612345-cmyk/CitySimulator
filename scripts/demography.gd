@@ -53,6 +53,14 @@ var service_budget:Dictionary={}
 var initialized:=false
 var closed_jobs:Dictionary={}
 var market_pressure:=0
+var market_signals:Dictionary={}
+var demand_factors:Dictionary={}
+var staff_counts:Dictionary={}
+var educated_home:Dictionary={}
+var educated_job:Dictionary={}
+var employment_by_component:Dictionary={}
+var operational_jobs:=0
+var migration_factor:=1.0
 var transit_links:Dictionary={}
 var urban_ref:RefCounted
 var district_bonuses:Dictionary={}
@@ -115,10 +123,10 @@ func _home_capacity(p:Dictionary)->int:
 func _job_capacity(p:Dictionary)->int:
 	if CIVIC_DATA.has(str(p.kind)):return int(CIVIC_DATA.TYPES[p.kind].jobs)
 	match str(p.kind):
-		"com_low":return maxi(2,roundi(float(p.get("cells",[0]).size())*2.0))
-		"com_high":return maxi(4,roundi(float(p.get("cells",[0]).size())*5.0))
+		"com_low":return maxi(2,roundi(float(p.get("cells",[0]).size())*2.0*(1.0+0.12*(int(p.get("level",1))-1))))
+		"com_high":return maxi(4,roundi(float(p.get("cells",[0]).size())*5.0*(1.0+0.12*(int(p.get("level",1))-1))))
 		"office":return maxi(3,roundi(float(p.get("cells",[0]).size())*4.0*(1.0+0.12*(int(p.get("level",1))-1))))
-		"ind_low":return maxi(4,roundi(float(p.get("cells",[0]).size())*3.0))
+		"ind_low":return maxi(4,roundi(float(p.get("cells",[0]).size())*3.0*(1.0+0.12*(int(p.get("level",1))-1))))
 		"shop":return 8
 		"factory":return 18
 	return 0
@@ -133,31 +141,38 @@ func reconcile(plots:Dictionary,buildings:Array,network,utilities,active_plots:D
 		var hc:=_home_capacity(p);var jc:=_job_capacity(p)
 		var service:Array=utilities.zone_service.get(id,[false,false,false])
 		if hc>0:_add_home(id,p,hc,network,service,utilities.polluted_road(int(p.road)),utilities.air_pollution_at(Vector2(p.x,p.z)))
-		if jc>0 and not bool(p.get("abandoned",false)):_add_job(id,p,jc,network)
+		if jc>0 and not bool(p.get("abandoned",false)):_add_job(id,p,jc,network,service)
 		if hc>0 and bool(p.get("abandoned",false)):homes[id].eligible=false
 	for i in range(buildings.size()):
 		var p:Dictionary=buildings[i].duplicate();p.road=network.nearest(Vector2(p.x,p.z),float(p.radius)+55,true)
 		var id:="m:%d"%i
 		if p.kind=="house":_add_home(id,p,12,network,utilities.manual_service[i],utilities.polluted_manual(i),utilities.air_pollution_at(Vector2(p.x,p.z)))
 		var jc:=_job_capacity(p)
-		if jc>0 and (not CIVIC_DATA.has(str(p.kind)) or (utilities.manual_service[i][0] and utilities.manual_service[i][1] and utilities.manual_service[i][2])):_add_job(id,p,jc,network)
+		if jc>0 and (not CIVIC_DATA.has(str(p.kind)) or (utilities.manual_service[i][0] and utilities.manual_service[i][1] and utilities.manual_service[i][2])):_add_job(id,p,jc,network,utilities.manual_service[i])
 	for id in homes:
 		var h:Dictionary=homes[id]
 		h.load_people=int(loads.get(id,0))
 		var road:int=h.road
 		h.water_group=utilities.manual_water_group[int(str(id).substr(2))] if str(id).begins_with("m:") else (utilities.road_water_group[road] if road>=0 else -1)
-	# A demolished home is not a ghost resident: move the household, or leave the city.
-	for id in households.keys():
-		if not homes.has(households[id].home):
-			moved_out+=households[id].members.size();households.erase(id)
-	# Capacity can shrink when a dense zone is replaced by a smaller one.
-	var occupied:Dictionary={}
-	for id in households.keys():
+	# First preserve valid residents, then relocate displaced households to a
+	# genuinely vacant connected unit. Only households that cannot fit leave.
+	var occupied:Dictionary={};var units_used:Dictionary={};var displaced:Array=[]
+	for id in households:
 		var h:Dictionary=households[id]
-		var occupied_now:int=int(occupied.get(h.home,0))+h.members.size()
-		if occupied_now>int(homes[h.home].capacity):
-			moved_out+=h.members.size();households.erase(id)
-		else:occupied[h.home]=occupied_now
+		if not homes.has(h.home) or int(occupied.get(h.home,0))+h.members.size()>int(homes[h.home].capacity):
+			displaced.append(id);continue
+		occupied[h.home]=int(occupied.get(h.home,0))+h.members.size()
+		units_used[h.home]=int(units_used.get(h.home,0))+1
+	for id in displaced:
+		var h:Dictionary=households[id];var chosen:=""
+		for target in homes:
+			var site:Dictionary=homes[target]
+			if not site.eligible or int(units_used.get(target,0))>=int(site.units) or int(occupied.get(target,0))+h.members.size()>int(site.capacity):continue
+			chosen=target;break
+		if chosen.is_empty():moved_out+=h.members.size();households.erase(id)
+		else:
+			h.home=chosen;occupied[chosen]=int(occupied.get(chosen,0))+h.members.size();units_used[chosen]=int(units_used.get(chosen,0))+1
+			lifecycle["relocated"]=int(lifecycle.get("relocated",0))+1;_life_event("市内搬家",h.members[0])
 	for i in range(pending.size()-1,-1,-1):
 		var trip:Dictionary=pending[i]
 		if not homes.has(trip.home) or homes[trip.home].route.size()<2 or int(occupied.get(trip.home,0))+trip.members.size()>int(homes[trip.home].capacity):
@@ -174,38 +189,103 @@ func _add_home(id:String,p:Dictionary,cap:int,network,service:Array,polluted:boo
 	var route:Array[Vector2]=network.arrival_route(road,Vector2(p.x,p.z))
 	homes[id]={"id":id,"kind":p.kind,"capacity":cap,"units":maxi(1,ceili(float(cap)/4.0)),"x":p.x,"z":p.z,"road":road,"rotation":p.get("rotation",0.0),"width":p.get("width",22.0),"depth":p.get("depth",22.0),"service":service,"component":network.component(road),"commute":network.commute_component(road,Vector2(p.x,p.z)),"route":route,"polluted":polluted,"air_pollution":air_pollution,"eligible":route.size()>1 and service[0] and service[1] and service[2] and not blocked_access.has(id)}
 
-func _add_job(id:String,p:Dictionary,cap:int,network)->void:
-	workplaces[id]={"id":id,"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road}
+func _add_job(id:String,p:Dictionary,cap:int,network,service:Array=[true,true,true])->void:
+	workplaces[id]={"id":id,"capacity":cap,"kind":p.kind,"x":p.x,"z":p.z,"component":network.component(int(p.road)),"commute":network.commute_component(int(p.road),Vector2(p.x,p.z)),"road":p.road,"operational":service.size()>=3 and service[0] and service[1] and service[2]}
 
 func _commute_ok(home:Dictionary,job:Dictionary)->bool:
 	var a:=int(home.get("commute",-1));var b:=int(job.get("commute",-2))
 	return a>=0 and b>=0 and (a==b or (transit_links.has("%d:%d"%[a,b]) and urban_ref!=null and not urban_ref.line_for(Vector2(home.x,home.z),Vector2(job.x,job.z)).is_empty()))
 
 func _assign_jobs()->void:
-	var free:Dictionary={}
-	for id in workplaces:free[id]=0 if closed_jobs.has(id) else workplaces[id].capacity
+	var free:Dictionary={};var by_component:Dictionary={};var searching:Array=[]
+	for id in workplaces:
+		var job:Dictionary=workplaces[id]
+		free[id]=0 if closed_jobs.has(id) or not job.get("operational",true) else int(job.capacity)
+		if int(free[id])<=0 or int(job.commute)<0:continue
+		if not by_component.has(job.commute):by_component[job.commute]=[]
+		by_component[job.commute].append(id)
+	# Keep existing eligible jobs before distributing vacancies to new arrivals.
 	for h in households.values():
 		var home:Dictionary=homes.get(h.home,{})
 		if home.is_empty():continue
 		for person in h.members:
 			var age:float=person.age
 			var selected:String=person.get("job","")
-			if age<18 or age>=65:selected=""
-			elif not workplaces.has(selected) or int(free.get(selected,0))<=0 or not _commute_ok(home,workplaces[selected]):
-				selected=""
-				var best:=INF
-				for id in workplaces:
-					if int(free[id])<=0 or not _commute_ok(home,workplaces[id]):continue
-					var job:Dictionary=workplaces[id]
-					var dist:=Vector2(home.x,home.z).distance_squared_to(Vector2(job.x,job.z))
-					if job.kind=="office" and int(person.education)<2:continue
-					if int(person.education)>=2 and (CIVIC_DATA.has(job.kind) or job.kind in ["com_high","office"]):dist*=0.65
-					elif int(person.education)<2 and CIVIC_DATA.has(job.kind):dist*=1.8
-					if dist<best:best=dist;selected=id
-			person.job=selected
+			if age<18 or age>=65:person.job=""
+			elif workplaces.has(selected) and int(free.get(selected,0))>0 and _commute_ok(home,workplaces[selected]) and (workplaces[selected].kind!="office" or int(person.education)>=2):
+				free[selected]=int(free[selected])-1
+			else:
+				person.job="";searching.append({"person":person,"home":home})
 			if not workplaces.has(str(person.get("school",""))):person.school=""
 			if not workplaces.has(str(person.get("destination",""))):person.destination=""
-			if not selected.is_empty():free[selected]=int(free[selected])-1
+	for entry in searching:
+		var person:Dictionary=entry.person;var home:Dictionary=entry.home
+		var selected:="";var best:=INF
+		# Jobs on other disconnected road networks cannot consume search time.
+		var groups:Array=[home.commute]
+		if urban_ref!=null and not transit_links.is_empty():
+			for group in by_component:
+				if group!=home.commute and transit_links.has("%d:%d"%[int(home.commute),int(group)]):groups.append(group)
+		for group in groups:
+			for id in by_component.get(group,[]):
+				if int(free[id])<=0 or not _commute_ok(home,workplaces[id]):continue
+				var job:Dictionary=workplaces[id]
+				if job.kind=="office" and int(person.education)<2:continue
+				var dist:=Vector2(home.x,home.z).distance_squared_to(Vector2(job.x,job.z))
+				if int(person.education)>=2 and (CIVIC_DATA.has(job.kind) or job.kind in ["com_high","office"]):dist*=0.65
+				elif int(person.education)<2 and CIVIC_DATA.has(job.kind):dist*=1.8
+				if dist<best:best=dist;selected=id
+		person.job=selected
+		if not selected.is_empty():free[selected]=int(free[selected])-1
+
+# Original balanced-economy model (not imported game formulas). Inputs are
+# real supply/occupancy, productive jobs and observed purchasing shortfalls.
+static func estimate_demand(m:Dictionary)->Dictionary:
+	var population:=float(m.get("population",0));var labor:=float(m.get("labor",0))
+	var workers:=float(m.get("employed",0));var pending_workers:=float(m.get("pending_workers",0))
+	var unemployment:=maxf(0.0,labor-workers)/maxf(1.0,labor)
+	var job_slots:=float(m.get("operational_jobs",0));var future_jobs:=float(m.get("future_jobs",0))
+	var job_open:=maxf(0.0,job_slots-workers-pending_workers)
+	var urbanity:=clampf(population/1500.0,0,1)
+	var happiness:=clampf(float(m.get("happiness",75))/100.0,0,1)
+	var attraction:=clampf(0.38+happiness*0.50+minf(0.5,job_open/maxf(8.0,labor*0.25))-unemployment*0.75,0.18,1.45)
+	if population<40:attraction=maxf(attraction,0.85)
+	var residential_need:=maxf(12.0,population*0.12+job_open*1.7)
+	var empty:=float(m.get("free_homes",0))+float(m.get("future_homes",0))
+	var r:=clampi(roundi(24.0+66.0*(residential_need-empty)/residential_need+22.0*(attraction-0.8)),0,100)
+	if population==0:r=clampi(roundi(88.0-empty*2.5),0,100)
+	var high_share:=lerpf(0.15,0.64,urbanity)
+	var low_r:=clampi(r+roundi((0.5-high_share)*28),0,100)
+	var high_r:=clampi(r+roundi((high_share-0.5)*28),0,100)
+	if float(m.get("free_low",0))>residential_need*(1.0-high_share):low_r=mini(low_r,12)
+	if float(m.get("free_high",0))>residential_need*high_share:high_r=mini(high_r,12)
+	var commercial:=float(m.get("commercial",0))+float(m.get("future_com",0))
+	var commerce_target:=maxf(3.0,population*0.13)
+	var access_gap:=clampf(float(m.get("access_gap",0.0)),0,1)
+	var stock_gap:=clampf(float(m.get("stock_gap",0.0)),0,1)
+	var affordability:=clampf(float(m.get("affordability",1.0)),0,1)
+	var c:=clampi(roundi(12.0+76.0*(commerce_target-commercial)/commerce_target+access_gap*22.0-stock_gap*10.0-(1.0-affordability)*18.0),0,100)
+	if population==0:c=clampi(roundi(28.0-commercial*5.0),0,100)
+	var vacancy_pressure:=float(m.get("commercial_vacancies",0))/maxf(1.0,commercial)
+	if commercial>=commerce_target*0.7 and vacancy_pressure>0.35:c=mini(c,12)
+	var skill:=float(m.get("educated",0))/maxf(1.0,labor)
+	var available_unskilled:=float(m.get("unemployed_basic",0))
+	var available_skilled:=float(m.get("unemployed_skilled",0))
+	var job_shortage:=maxf(0.0,labor+pending_workers+maxf(2.0,labor*0.07)-job_slots-future_jobs)
+	var vacant_basic:=float(m.get("basic_vacancies",0))+float(m.get("future_ind",0))+float(m.get("future_com",0))*0.7
+	var vacant_office:=float(m.get("office_vacancies",0))+float(m.get("future_office",0))
+	var basic_gap:=maxf(0.0,available_unskilled+available_skilled*0.30-vacant_basic)
+	var skilled_gap:=maxf(0.0,available_skilled+pending_workers*skill*0.5-vacant_office-float(m.get("commercial_vacancies",0))*0.45)
+	var i:=clampi(roundi(8.0+74.0*basic_gap/maxf(5.0,labor*0.25)+30.0*job_shortage/maxf(6.0,labor*0.20)+stock_gap*16.0*minf(1.0,basic_gap/5.0)),0,100)
+	var office:=clampi(roundi(4.0+82.0*skilled_gap/maxf(5.0,labor*0.20)+24.0*job_shortage/maxf(6.0,labor*0.20)*skill),0,100)
+	if population<40:
+		i=maxi(i,clampi(roundi(30.0-(job_slots+future_jobs)*1.5),0,30))
+		office=maxi(office,clampi(roundi(16.0-(job_slots+future_jobs)*1.5),0,16))
+	if basic_gap<=0 and job_shortage<=0 and population>=40:i=mini(i,12)
+	if skilled_gap<=0 and population>=40:office=mini(office,12)
+	var com_high:=clampi(c-12+roundi(urbanity*20+skill*10),0,100)
+	var com_low:=clampi(c+roundi((1.0-urbanity)*5),0,100)
+	return {"scores":{"res_low":low_r,"res_high":high_r,"com_low":com_low,"com_high":com_high,"ind_low":i,"office":office},"migration":attraction,"jobs_open":roundi(job_open),"job_gap":roundi(job_shortage),"unemployment":unemployment,"housing_need":roundi(residential_need),"commercial_need":roundi(commerce_target),"basic_gap":roundi(basic_gap),"skilled_gap":roundi(skilled_gap),"access_gap":access_gap,"stock_gap":stock_gap,"affordability":affordability}
 
 func _stats(active_plots:Dictionary)->void:
 	total=0;working=0;employed=0;capacity=0;accessible_capacity=0;jobs=0;ages=Vector4i.ZERO
@@ -214,6 +294,8 @@ func _stats(active_plots:Dictionary)->void:
 	queued_arrivals=0;traveling_arrivals=0;pending_people=0;sexes=Vector2i.ZERO;planned_capacity=0
 	var health:=0.0
 	var happiness:=0.0
+	staff_counts.clear();educated_home.clear();educated_job.clear();employment_by_component.clear()
+	var educated:=0;var unemployed_basic:=0;var unemployed_skilled:=0;var pending_workers:=0
 	for id in homes:
 		var h:Dictionary=homes[id]
 		capacity+=int(h.capacity)
@@ -235,7 +317,14 @@ func _stats(active_plots:Dictionary)->void:
 			ages[group]+=1
 			if group==2:
 				working+=1
-				if not str(p.job).is_empty():employed+=1
+				var trained:=int(p.get("education",0))>=2
+				if trained:educated+=1;educated_home[h.home]=int(educated_home.get(h.home,0))+1
+				var job_id:=str(p.get("job",""))
+				if workplaces.has(job_id) and not closed_jobs.has(job_id) and workplaces[job_id].get("operational",true):
+					employed+=1;staff_counts[job_id]=int(staff_counts.get(job_id,0))+1
+					if trained:educated_job[job_id]=int(educated_job.get(job_id,0))+1
+				elif trained:unemployed_skilled+=1
+				else:unemployed_basic+=1
 			home_happiness[h.home]=float(home_happiness.get(h.home,0))+float(p.happy)
 			happiness+=float(p.happy);health+=float(p.health);sexes[clampi(int(p.sex),0,1)]+=1
 	for t in pending:
@@ -245,17 +334,27 @@ func _stats(active_plots:Dictionary)->void:
 			reserved_families[t.home]=int(reserved_families.get(t.home,0))+1
 			reserved_people[t.home]=int(reserved_people.get(t.home,0))+n
 			pending_people+=n
+			for person in t.members:
+				if float(person.get("age",30))>=18 and float(person.get("age",30))<65:pending_workers+=1
 			if bool(t.get("dispatched",false)):traveling_arrivals+=1
 			else:queued_arrivals+=1
 	for id in homes:
 		var h:Dictionary=homes[id]
 		if h.eligible and _available_units(id)>0:housing[h.kind].available+=mini(maxi(0,int(vacancy[id])),_available_units(id)*4)
-	var commercial_jobs:=0;var industry_jobs:=0;var office_jobs:=0
+	var commercial_jobs:=0;var commercial_vacancies:=0;var basic_vacancies:=0;var office_vacancies:=0
+	operational_jobs=0
 	for p in workplaces.values():
-		jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
-		if str(p.kind).begins_with("com") or p.kind=="shop":commercial_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
-		elif p.kind=="office":office_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
-		elif not CIVIC_DATA.has(str(p.kind)):industry_jobs+=0 if closed_jobs.has(p.id) else int(p.capacity)
+		var cap:=int(p.capacity)
+		var open:bool=not closed_jobs.has(p.id) and p.get("operational",true) and int(p.commute)>=0
+		var vacant:=maxi(0,cap-int(staff_counts.get(p.id,0))) if open else 0
+		jobs+=cap if not closed_jobs.has(p.id) else 0
+		if open:
+			operational_jobs+=cap
+			employment_by_component[p.commute]=int(employment_by_component.get(p.commute,0))+vacant
+		if str(p.kind).begins_with("com") or p.kind=="shop":
+			commercial_jobs+=cap;commercial_vacancies+=vacant;basic_vacancies+=vacant
+		elif p.kind=="office":office_vacancies+=vacant
+		else:basic_vacancies+=vacant
 	var future_homes:=0;var future_com:=0;var future_ind:=0;var future_office:=0
 	for p in active_plots.values():
 		if float(p.progress)>=1.0:continue
@@ -265,22 +364,14 @@ func _stats(active_plots:Dictionary)->void:
 		if str(p.kind).begins_with("com"):future_com+=_job_capacity(p)
 		if p.kind=="ind_low":future_ind+=_job_capacity(p)
 		if p.kind=="office":future_office+=_job_capacity(p)
-	var free_home:=maxi(0,accessible_capacity-total+future_homes+roundi(float(maxi(0,capacity-accessible_capacity))*0.35))
-	var r:=clampi(roundi(92.0-float(free_home)*0.9+float(total)*0.11),0,100)
-	var c:=clampi(roundi(32.0+float(total)*0.65-float(commercial_jobs+future_com)*2.1)+market_pressure,0,100)
-	var i:=clampi(roundi(28.0+float(working)*0.8-float(industry_jobs+future_ind)*2.0),0,100)
-	if total>=MAX_RESIDENTS:r=0
-	demand=Vector3i(r,c,i)
 	for id in home_happiness:home_happiness[id]=roundi(float(home_happiness[id])/maxi(1,int(resident_count[id])))
-	var urbanization:=clampf(float(total)/1500.0,0,1)
-	var educated:=0
-	for h in households.values():
-		for p in h.members:
-			if int(p.education)>=2 and float(p.age)>=18 and float(p.age)<65:educated+=1
-	var skill:=float(educated)/maxi(1,working)
-	zone_demand={"res_low":clampi(r+10-roundi(urbanization*24),0,100),"res_high":clampi(r-8+roundi(urbanization*25),0,100),"com_low":c,"com_high":clampi(c-10+roundi(urbanization*20),0,100),"ind_low":i,"office":clampi(roundi(10.0+float(educated)*1.6+float(total)*0.025-float(office_jobs+future_office)*1.7+skill*12),0,100)}
 	satisfaction=roundi(happiness/total) if total>0 else 75
 	average_health=roundi(health/total) if total>0 else 100
+	demand_factors=estimate_demand({"population":total,"labor":working,"employed":employed,"educated":educated,"pending_workers":pending_workers,"operational_jobs":operational_jobs,"happiness":satisfaction,"free_homes":housing_available(),"free_low":int(housing.get("res_low",{}).get("available",0))+int(housing.get("house",{}).get("available",0)),"free_high":int(housing.get("res_high",{}).get("available",0)),"future_homes":future_homes,"commercial":commercial_jobs,"future_com":future_com,"future_ind":future_ind,"future_office":future_office,"future_jobs":future_com+future_ind+future_office,"commercial_vacancies":commercial_vacancies,"basic_vacancies":basic_vacancies,"office_vacancies":office_vacancies,"unemployed_basic":unemployed_basic,"unemployed_skilled":unemployed_skilled,"access_gap":market_signals.get("access_gap",0.0),"stock_gap":market_signals.get("stock_gap",0.0),"affordability":market_signals.get("affordability",1.0)})
+	zone_demand=demand_factors.scores
+	migration_factor=float(demand_factors.migration)
+	if total+pending_people>=MAX_RESIDENTS:zone_demand.res_low=0;zone_demand.res_high=0
+	demand=Vector3i(maxi(zone_demand.res_low,zone_demand.res_high),maxi(zone_demand.com_low,zone_demand.com_high),maxi(zone_demand.ind_low,zone_demand.office))
 
 func _available_units(id:String)->int:
 	# Existing saves may contain more families than the new unit estimate. Keep
@@ -477,8 +568,8 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 	var free:=0
 	for id in homes:
 		if homes[id].eligible:free+=maxi(0,int(vacancy.get(id,0)))
-	var limit:=clampi(6+ceili(float(free)/65.0),8,36)
-	var interval:=lerpf(2.2,0.55,clampf(float(free)/320.0,0.0,1.0))
+	var limit:=clampi(roundi((6.0+ceilf(float(free)/65.0))*migration_factor),4,36)
+	var interval:=lerpf(2.2,0.55,clampf(float(free)/320.0,0.0,1.0))/maxf(0.18,migration_factor)
 	if tick_clock>=interval and pending.size()<limit and total+pending_people<MAX_RESIDENTS:
 		tick_clock=0.0
 		var best:=""
@@ -487,6 +578,7 @@ func tick(seconds:float,active_plots:Dictionary,advance_pending:bool=true)->void
 		for id in homes:
 			if homes[id].eligible and int(vacancy.get(id,0))>0 and _available_units(id)>0 and not arrival_cooldown.has(id) and int(reserved_families.get(id,0))<clampi(ceili(float(homes[id].units)/14.0),1,3) and _entry_people(id,budget)>0:
 				var rank:=float(vacancy[id])/maxf(1.0,float(homes[id].capacity))*100.0-float(homes[id].route.size())*0.15
+				rank+=minf(35.0,float(employment_by_component.get(homes[id].commute,0))*2.2)+float(home_happiness.get(id,75))*0.15
 				if rank>score:best=id;score=rank
 		if not best.is_empty():
 			var h:Dictionary=homes[best]

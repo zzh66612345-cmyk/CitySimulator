@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 30
     env:
       GODOT_VERSION: '4.5.1'
-      GAME_VERSION: '0.20.2'
-      GAME_VERSION_CODE: '27'
+      GAME_VERSION: '0.21'
+      GAME_VERSION_CODE: '28'
       OLD_BASE: '00681f5cf64f90b244470657d6a94413eaa9ddef'
     steps:
       - uses: actions/checkout@v5
@@ -51,6 +51,8 @@ jobs:
           grep -q CITY_V201_WASTE_OK build/test.log
           grep -q CITY_V202_SERVICE_ROAD_OK build/test.log
           grep -q CITY_V202_EMERGENCY_OK build/test.log
+          grep -q CITY_V21_DEMAND_OK build/test.log
+          grep -q CITY_V21_FILL_OK build/test.log
           grep -q CITY_THROUGH_TRAFFIC_OK build/test.log
           grep -q CITY_V08_FACILITIES_OK build/test.log
           grep -q CITY_V09_ECONOMY_COMMUTE_OK build/test.log
@@ -116,19 +118,19 @@ jobs:
           XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v${GAME_VERSION_CODE}.json" "$PWD/build/city-update-v${GAME_VERSION_CODE}.pck" 24 2>&1 | tee build/chain.log
           grep -q CITY_CHAIN_TEST_OK build/chain.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/bridge-save.log build/chain.log
-      - name: Verify V0.20.1 to V0.20.2 upgrade and existing city
+      - name: Verify V0.20.2 to V0.21 upgrade and existing city
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/v20-pack"
-          gh release download v0.20.1-patch-30 --repo "$GITHUB_REPOSITORY" --pattern 'city-update-v26.*' --dir "$RUNNER_TEMP/v20-pack"
+          gh release download v0.20.2-patch-32 --repo "$GITHUB_REPOSITORY" --pattern 'city-update-v27.*' --dir "$RUNNER_TEMP/v20-pack"
           data="$(mktemp -d)"
           XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" -- --update-test "$PWD/build/city-update-v24.json" "$PWD/build/city-update-v24.pck" 2>&1 | tee build/v20-bridge.log
           grep -q CITY_SELF_TEST_OK build/v20-bridge.log
-          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$RUNNER_TEMP/v20-pack/city-update-v26.json" "$RUNNER_TEMP/v20-pack/city-update-v26.pck" 24 2>&1 | tee build/v20-install.log
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$RUNNER_TEMP/v20-pack/city-update-v27.json" "$RUNNER_TEMP/v20-pack/city-update-v27.pck" 24 2>&1 | tee build/v20-install.log
           grep -q CITY_CHAIN_TEST_OK build/v20-install.log
-          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v${GAME_VERSION_CODE}.json" "$PWD/build/city-update-v${GAME_VERSION_CODE}.pck" 26 2>&1 | tee build/v20-upgrade.log
+          XDG_DATA_HOME="$data" timeout 420 godot --headless --path "$RUNNER_TEMP/city-base" --script tools/verify_chain.gd -- "$PWD/build/city-update-v${GAME_VERSION_CODE}.json" "$PWD/build/city-update-v${GAME_VERSION_CODE}.pck" 27 2>&1 | tee build/v20-upgrade.log
           grep -q CITY_CHAIN_TEST_OK build/v20-upgrade.log
           ! grep -E 'SCRIPT ERROR|Parse Error' build/v20-*.log
       - name: Verify actual package above 64 MiB, restart and rollback
@@ -219,4 +221,4 @@ jobs:
               exit 0
             fi
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V${version})" --notes "垃圾警告与清运统一阈值、按积压精准派车、停靠2.5秒、沿途清运、满载返场；警车消防车救护车按真实事件出车、到达处置并返站；贴地道路、路口和末端修整；交通模拟及灯光刷新优化。保留现有系统。兼容旧存档，保留 V0.19.1 过渡更新及不限固定包大小机制。仍需手机实测。" release/*
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "城市模拟器(V${version})" --notes "分区涂满局部更新、轻量待建地块与植被差量更新；人口家庭、实际岗位、消费供需与六类建设需求联动，建筑经营质量与升级降级优化。保留现有系统。兼容旧存档，保留 V0.19.1 过渡更新及不限固定包大小机制。仍需手机实测。" release/*
